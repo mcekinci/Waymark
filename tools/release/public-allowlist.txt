@@ -293,6 +293,7 @@ build-wayremove.cmd
 build-waysense.cmd
 build-windows-recovery.cmd
 build-winpe-tools.cmd
+docs/images/waymark-banner.png
 release-notes/0.9.7.5.txt
 release-notes/0.9.7.6.txt
 release-notes/0.9.7.7.txt

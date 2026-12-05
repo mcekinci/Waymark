@@ -1,5 +1,7 @@
 # Waymark Suite
 
+![Waymark: Windows diagnostics, repair and disk recovery for technicians](docs/images/waymark-banner.png)
+
 Waymark Home brings together Windows diagnostics, maintenance and recovery tools for x64 and x86. Open Waymark.exe from the complete portable package, or start Waymark after installing it with Setup.
 
 - **WayFile** copies and compares files in two panes.
