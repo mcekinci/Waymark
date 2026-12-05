@@ -20,6 +20,8 @@ Use **Preferences** to repair portable files or remove the unpacked copy from th
 
 ## Downloads
 
+Get the files from the [latest release](https://github.com/mcekinci/Waymark/releases/latest).
+
 - **Setup**: `Waymark-Setup-<version>.exe` installs Waymark like any Windows program.
 - **Portable**: `Waymark-Suite-<version>.zip` holds one `Waymark.exe` that unpacks its
   tools to `%LOCALAPPDATA%\Waymark` on the PC when it starts.
@@ -50,11 +52,12 @@ in Waymark PE and WinPE.
 ## Build on Windows
 
 Use Visual Studio 2022 Build Tools with the Desktop development with C++
-workload and a Windows SDK, plus Python 3.11 or later. From this directory:
+workload and a Windows SDK, plus Python 3.11 or later. From this directory in
+Command Prompt:
 
 ```cmd
-build-review-native.cmd X64 "%CD%\build\Review"
-build-review-native.cmd X86 "%CD%\build\Review"
+.\build-review-native.cmd X64 "%CD%\build\Review"
+.\build-review-native.cmd X86 "%CD%\build\Review"
 python tools/release/safe-suites.py X64 --review build/Review
 python tools/release/safe-suites.py X86 --review build/Review
 tools\release\build-files.cmd X64 "%CD%\build\Review\WayFile\X64"
@@ -126,12 +129,10 @@ keeps detailed logs under `%LOCALAPPDATA%\Waymark\Logs\PEBuilder`. See the [PE b
 for command-line input, the Secure Boot option and recovery features that
 depend on the target hardware or offline Windows installation.
 
-Unsigned executable downloads may show a Microsoft Defender SmartScreen
-warning. Verify the source and published checksums before running them.
-
 ## Feedback and contributing
 
-Bug reports, ideas and pull requests are welcome. Open an
+Bug reports, ideas and pull requests are welcome. Share ideas and questions in
+[Discussions](https://github.com/mcekinci/Waymark/discussions). For a bug, open an
 [issue](https://github.com/mcekinci/Waymark/issues) with the Waymark version, the
 Windows version, what you did and what happened. Leave out personal data such as
 user names, serial numbers and Wi-Fi names. For a security problem, especially one
