@@ -1,0 +1,28 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include "process_connections.hpp"
+#pragma comment(lib,"iphlpapi.lib")
+#pragma comment(lib,"ws2_32.lib")
+namespace processes_ui {namespace {
+Cell address(int family,const void* bytes,DWORD scope,DWORD port){wchar_t buffer[64]{};if(!InetNtopW(family,bytes,buffer,64))return {L"Address unavailable",Knowledge::Failed,static_cast<DWORD>(WSAGetLastError()),false};std::wstring text=buffer;if(family==AF_INET6){if(scope)text+=L"%"+std::to_wstring(scope);text=L"["+text+L"]";}const auto number=((port&255)<<8)|((port>>8)&255);return {text+L":"+std::to_wstring(number),Knowledge::Known,0,false};}
+const wchar_t* tcpState(DWORD state){switch(state){case MIB_TCP_STATE_CLOSED:return L"Closed";case MIB_TCP_STATE_LISTEN:return L"Listening";case MIB_TCP_STATE_SYN_SENT:return L"SYN sent";case MIB_TCP_STATE_SYN_RCVD:return L"SYN received";case MIB_TCP_STATE_ESTAB:return L"Established";case MIB_TCP_STATE_FIN_WAIT1:return L"FIN wait 1";case MIB_TCP_STATE_FIN_WAIT2:return L"FIN wait 2";case MIB_TCP_STATE_CLOSE_WAIT:return L"Close wait";case MIB_TCP_STATE_CLOSING:return L"Closing";case MIB_TCP_STATE_LAST_ACK:return L"Last ACK";case MIB_TCP_STATE_TIME_WAIT:return L"Time wait";case MIB_TCP_STATE_DELETE_TCB:return L"Deleting";default:return L"Unknown TCP state";}}
+template<class Table,class Read,class Emit>DWORD table(Read read,Emit emit,const std::shared_ptr<Operation>& operation){constexpr DWORD limit=16*1024*1024;DWORD size=0;auto error=read(nullptr,&size);if(error!=ERROR_INSUFFICIENT_BUFFER&&error!=NO_ERROR)return error;
+ for(unsigned attempt=0;attempt<3;++attempt){if(operation&&operation->cancelled())return ERROR_CANCELLED;if(size<offsetof(Table,table)||size>limit)return ERROR_INVALID_DATA;std::vector<BYTE> bytes(size);error=read(bytes.data(),&size);if(error==ERROR_INSUFFICIENT_BUFFER)continue;if(error)return error;if(operation&&operation->cancelled())return ERROR_CANCELLED;if(size>bytes.size()||size<offsetof(Table,table))return ERROR_INVALID_DATA;auto value=reinterpret_cast<const Table*>(bytes.data());if(value->dwNumEntries>(size-offsetof(Table,table))/sizeof(value->table[0]))return ERROR_INVALID_DATA;for(DWORD i=0;i<value->dwNumEntries;++i){if(operation&&operation->cancelled())return ERROR_CANCELLED;if(!emit(value->table[i]))return ERROR_MORE_DATA;}return NO_ERROR;
+ }return ERROR_MORE_DATA;
+}
+}
+PaneData processConnections(Identity id,const std::shared_ptr<Operation>& operation){PaneData out;out.target=id;out.pane=Pane::Tcp;out.sampledMs=GetTickCount64();out.source=L"Read-only owning-PID TCP and UDP endpoint tables";out.columns={L"Protocol",L"Local endpoint",L"Remote endpoint",L"State"};out.limit=L"";out.state=Knowledge::Known;
+ if(operation&&operation->cancelled()){out.state=Knowledge::Stale;out.error=ERROR_CANCELLED;return out;}if(!id.pid||!id.creation){out.state=Knowledge::Stale;out.error=ERROR_INVALID_PARAMETER;return out;}
+ const auto add=[&](const wchar_t* protocol,Cell local,Cell remote,const wchar_t* state){if(out.rows.size()>=100000)return false;out.rows.push_back({{{protocol,Knowledge::Known,0,false},std::move(local),std::move(remote),{state,Knowledge::Known,0,false}}, {}});return true;};
+ const auto record=[&](const wchar_t* label,DWORD error){if(!error)return;if(!out.error)out.error=error;out.limit+=L"\r\n"+std::wstring(label)+L" query incomplete (Windows error "+std::to_wstring(error)+L").";out.state=error==ERROR_CANCELLED?Knowledge::Stale:Knowledge::Failed;};
+ record(L"TCP4",table<MIB_TCPTABLE_OWNER_PID>([](PVOID data,PDWORD size){return GetExtendedTcpTable(data,size,FALSE,AF_INET,TCP_TABLE_OWNER_PID_ALL,0);},[&](const MIB_TCPROW_OWNER_PID& row){return row.dwOwningPid!=id.pid||add(L"TCP4",address(AF_INET,&row.dwLocalAddr,0,row.dwLocalPort),row.dwState==MIB_TCP_STATE_LISTEN?Cell{L"Not applicable",Knowledge::Known,0,false}:address(AF_INET,&row.dwRemoteAddr,0,row.dwRemotePort),tcpState(row.dwState));},operation));
+ if(operation&&operation->cancelled()){out.state=Knowledge::Stale;out.error=ERROR_CANCELLED;return out;}
+ record(L"TCP6",table<MIB_TCP6TABLE_OWNER_PID>([](PVOID data,PDWORD size){return GetExtendedTcpTable(data,size,FALSE,AF_INET6,TCP_TABLE_OWNER_PID_ALL,0);},[&](const MIB_TCP6ROW_OWNER_PID& row){return row.dwOwningPid!=id.pid||add(L"TCP6",address(AF_INET6,row.ucLocalAddr,row.dwLocalScopeId,row.dwLocalPort),row.dwState==MIB_TCP_STATE_LISTEN?Cell{L"Not applicable",Knowledge::Known,0,false}:address(AF_INET6,row.ucRemoteAddr,row.dwRemoteScopeId,row.dwRemotePort),tcpState(row.dwState));},operation));
+ if(operation&&operation->cancelled()){out.state=Knowledge::Stale;out.error=ERROR_CANCELLED;return out;}
+ record(L"UDP4",table<MIB_UDPTABLE_OWNER_PID>([](PVOID data,PDWORD size){return GetExtendedUdpTable(data,size,FALSE,AF_INET,UDP_TABLE_OWNER_PID,0);},[&](const MIB_UDPROW_OWNER_PID& row){return row.dwOwningPid!=id.pid||add(L"UDP4",address(AF_INET,&row.dwLocalAddr,0,row.dwLocalPort),{L"Not applicable",Knowledge::Known,0,false},L"Bound endpoint");},operation));
+ if(operation&&operation->cancelled()){out.state=Knowledge::Stale;out.error=ERROR_CANCELLED;return out;}
+ record(L"UDP6",table<MIB_UDP6TABLE_OWNER_PID>([](PVOID data,PDWORD size){return GetExtendedUdpTable(data,size,FALSE,AF_INET6,UDP_TABLE_OWNER_PID,0);},[&](const MIB_UDP6ROW_OWNER_PID& row){return row.dwOwningPid!=id.pid||add(L"UDP6",address(AF_INET6,row.ucLocalAddr,row.dwLocalScopeId,row.dwLocalPort),{L"Not applicable",Knowledge::Known,0,false},L"Bound endpoint");},operation));
+ if(out.state==Knowledge::Known&&out.rows.empty())out.limit=L"This process has no network connections.";return out;
+}
+}

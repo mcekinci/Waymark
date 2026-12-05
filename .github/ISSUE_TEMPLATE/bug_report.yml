@@ -1,0 +1,60 @@
+name: Bug report
+description: Something in Waymark does not work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Leave out personal data such as user names, serial numbers and Wi-Fi names.
+        For a security problem, use the Security tab instead (see SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Waymark version
+      placeholder: 0.9.7.7
+    validations:
+      required: true
+  - type: dropdown
+    id: edition
+    attributes:
+      label: Edition
+      options:
+        - Setup
+        - Portable
+        - Portable Plain
+        - Waymark PE
+        - File Manager
+    validations:
+      required: true
+  - type: input
+    id: tool
+    attributes:
+      label: Tool
+      placeholder: WayDisk, WayNet, Home, ...
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2 x64
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did
+      description: The steps that lead to the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or log lines
+      description: Optional. Check them for personal data first.

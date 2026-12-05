@@ -1,0 +1,448 @@
+// WaySense: live temperatures, clocks, load, power and battery figures with min / max / average, the last minute as a
+// trend line, a CSV log and a plain-text report. It reads what Windows exposes, plus the processor's
+// own sensors through PawnIO when the technician agrees to install it (as in WDIAG); it loads no motherboard sensor
+// driver, so fans and board voltages are not shown. Nothing is written to the hardware.
+#define UNICODE
+#define _UNICODE
+#define NOMINMAX
+#include "waysense_sources.hpp"
+#include "native_ui.hpp"
+#include "bench_log.hpp"
+#include "pe_keyboard.hpp"
+#include "atomic_text_save.hpp"
+#include <array>
+#include <atomic>
+#include <iterator>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+namespace {
+using namespace waysense;
+enum {idHeading=10,idSubtitle,idPause,idReset,idSummary,idBanner,idPawn,idListTitle,idList,idSave,idLog,idStatus,idClose,idTimeline,idSeries,idLogInterval,idDevice=40};
+enum Column {SensorColumn,NowColumn,MinColumn,MaxColumn,AverageColumn,TrendColumn,Columns};
+constexpr ULONGLONG CsvIntervals[]={1000,5000,15000,60000};
+constexpr UINT TickReady=WM_APP+1,PawnDone=WM_APP+2;
+const wchar_t* const Subtitle=L"Live temperatures, clocks, load, power and battery wear.";
+
+struct Row {bool header=false;std::size_t index=0;}; // header: index into the board's groups; else into its rows
+struct App {
+ HWND timeline=nullptr,series=nullptr,logInterval=nullptr;
+ std::array<HWND,6> devices{};int device=0,timelineX=-1;
+ std::vector<std::pair<std::wstring,std::wstring>> seriesKeys;
+ HWND window=nullptr,heading=nullptr,subtitle=nullptr,pause=nullptr,reset=nullptr,summary=nullptr,banner=nullptr,pawn=nullptr,listTitle=nullptr,list=nullptr,save=nullptr,log=nullptr,status=nullptr,close=nullptr;
+ HIMAGELIST rows=nullptr;bool preview=false,reduced=false,paused=false,pawnReady=false,installing=false;
+ Board board;std::vector<Row> view;std::vector<std::wstring> missing;ULONGLONG since=0;
+ // Shared with the worker.
+ std::mutex lock;std::condition_variable wake;std::vector<Reading> tick;std::vector<std::wstring> tickMissing;bool tickReady=false,tickPawn=false;
+ std::thread worker;std::atomic<bool> stop{false},hold{false},wantPawn{false},retryPawn{false};std::wstring pawnFolder;
+ // The install thread publishes its result before notifying the window. Shutdown joins it before cleanup.
+ std::thread installer;std::atomic<bool> installDone{false};bool installOk=false,installedHere=false;std::wstring installWhy;
+ Log csv;HANDLE csvFile=INVALID_HANDLE_VALUE;std::wstring csvPath;std::size_t csvLines=0;ULONGLONG csvInterval=1000,csvNext=0;
+ std::wstring message;ULONGLONG messageUntil=0;
+} app;
+
+COLORREF strongTone(int level){COLORREF tint,strong;ui::tone(level,tint,strong);return strong;}
+void words(HDC dc,const std::wstring& value,RECT r,HFONT font,COLORREF colour,UINT align){auto old=SelectObject(dc,font);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,colour);DrawTextW(dc,value.c_str(),-1,&r,align|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);SelectObject(dc,old);}
+void setLabel(HWND w,const std::wstring& value){wchar_t current[512]{};GetWindowTextW(w,current,512);if(value!=current)SetWindowTextW(w,value.c_str());}
+std::wstring clockNow(){SYSTEMTIME t{};GetLocalTime(&t);wchar_t b[32];swprintf_s(b,L"%04u-%02u-%02u %02u:%02u:%02u",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);return b;}
+std::wstring stampName(){std::wstring s=bench_log::now();for(auto& ch:s)if(ch==L':'||ch==L' ')ch=L'-';return s;}
+std::wstring computerName(){wchar_t c[MAX_COMPUTERNAME_LENGTH+1]{};DWORD n=MAX_COMPUTERNAME_LENGTH+1;GetComputerNameW(c,&n);return c;}
+void say(const std::wstring& text,ULONGLONG ms=8000){app.message=text;app.messageUntil=GetTickCount64()+ms;}
+
+// PawnIO ships with WDIAG in Apps\Legacy\X64\PawnIO; WaySense runs from Apps\Support\<arch>. A copy beside WaySense wins.
+std::wstring findPawnFolder(){
+ const auto here=pawnio::folder();if(here.size()<7||pawnio::shipped(here))return here;
+ const auto legacy=here.substr(0,here.size()-7)+L"..\\..\\Legacy\\X64\\PawnIO\\";wchar_t full[MAX_PATH*2]{};
+ const DWORD n=GetFullPathNameW(legacy.c_str(),static_cast<DWORD>(std::size(full)),full,nullptr);return n&&n<std::size(full)&&pawnio::shipped(full)?std::wstring(full):here;}
+bool canInstallPawn(){
+#ifdef _WIN64
+ static const bool elevated=ui::elevated();
+ return !app.preview&&!app.reduced&&!app.pawnReady&&!app.installing&&elevated&&!pawnio::present()&&pawnio::shipped(app.pawnFolder);
+#else
+ return false;
+#endif
+}
+
+// ---- worker: one tick a second ----
+void work(HWND target){
+ Sources s(app.reduced);s.pawnFolder=app.pawnFolder;s.wantPawn=app.wantPawn;
+ while(!app.stop){
+  if(app.retryPawn.exchange(false)){s.wantPawn=app.wantPawn;s.retryPawn();}
+  if(!app.hold){auto readings=s.tick();auto missing=s.missing();
+   {std::lock_guard<std::mutex> g(app.lock);app.tick=std::move(readings);app.tickMissing=std::move(missing);app.tickPawn=s.pawnReady();app.tickReady=true;}
+   PostMessageW(target,TickReady,0,0);}
+  std::unique_lock<std::mutex> g(app.lock);app.wake.wait_for(g,std::chrono::seconds(1),[]{return app.stop.load()||app.retryPawn.load();});
+ }
+}
+void stopWorker(){if(!app.worker.joinable())return;{std::lock_guard<std::mutex> g(app.lock);app.stop=true;}app.wake.notify_all();app.worker.join();}
+
+// ---- list model ----
+void rebuildView(){
+ const auto& rows=app.board.rows();const auto& groups=app.board.groups();std::vector<Row> v;
+ constexpr const wchar_t* prefixes[]={L"CPU",L"GPU",L"Drive",L"Battery"};
+ if(app.device==5){for(std::size_t i=0;i<app.board.events().size();++i)v.push_back({false,i});}
+ else for(std::size_t g=0;g<groups.size();++g){
+  const auto matches=[&](int device){return groups[g].rfind(prefixes[device],0)==0;};
+  if(app.device<4?!matches(app.device):(matches(0)||matches(1)||matches(2)||matches(3)))continue;
+  v.push_back({true,g});for(std::size_t i=0;i<rows.size();++i)if(rows[i].group==groups[g])v.push_back({false,i});}
+ const bool grew=v.size()!=app.view.size();app.view=std::move(v);
+ if(grew)ListView_SetItemCountEx(app.list,static_cast<int>(app.view.size()),LVSICF_NOSCROLL|LVSICF_NOINVALIDATEALL);
+ InvalidateRect(app.list,nullptr,FALSE);
+}
+std::wstring cell(const Row& r,int col){
+ if(app.device==5){const auto& e=app.board.events()[app.board.events().size()-1-r.index];return col==SensorColumn?e.time+L"  ·  "+e.description:L"";}
+ if(r.header)return col==SensorColumn?app.board.groups()[r.index]:L"";
+ const auto& s=app.board.rows()[r.index];
+ if(s.kind==Kind::Flag&&col>=MinColumn)return col==TrendColumn?flagHistory(s):L"";
+ switch(col){case SensorColumn:return s.name;case NowColumn:return s.fresh?format(s.kind,s.last):L"—";case MinColumn:return format(s.kind,s.low);case MaxColumn:return format(s.kind,s.high);
+  case AverageColumn:return s.count?format(s.kind,s.average()):L"—";default:return L"";}
+}
+void drawTrend(HDC dc,RECT plot,const Series& s,double span){
+ if(s.history.empty()||span<=0.0||plot.right<=plot.left||plot.bottom<=plot.top)return;
+ double lo=s.history.front().value,hi=lo;
+ for(const auto& point:s.history){lo=std::min(lo,point.value);hi=std::max(hi,point.value);}
+ if(s.fresh){lo=std::min(lo,s.last);hi=std::max(hi,s.last);}
+ if(hi-lo<1e-9){lo-=1;hi+=1;}
+ const int width=plot.right-plot.left,height=plot.bottom-plot.top;
+ const auto pointAt=[&](double at,double value){
+  return POINT{plot.left+static_cast<LONG>(width*at/span),plot.bottom-static_cast<LONG>(height*(value-lo)/(hi-lo))};
+ };
+ std::vector<POINT> points;points.reserve(s.history.size()+1);
+ for(const auto& p:s.history)points.push_back(pointAt(p.at,p.value));
+ if(s.fresh)points.push_back(pointAt(span,s.last));
+ const int level=s.level();const COLORREF colour=level>=2?strongTone(level):s.fresh?ui::accent:ui::muted;
+ HPEN pen=CreatePen(PS_SOLID,std::max(1,ui::d(1)),colour);auto old=SelectObject(dc,pen);
+ if(points.size()>1)Polyline(dc,points.data(),static_cast<int>(points.size()));
+ const auto last=points.back();ui::roundRect(dc,{last.x-2,last.y-2,last.x+3,last.y+3},2,colour,CLR_NONE);
+ SelectObject(dc,old);DeleteObject(pen);
+}
+LRESULT drawRow(NMLVCUSTOMDRAW* c){
+ if(c->nmcd.dwDrawStage==CDDS_PREPAINT)return CDRF_NOTIFYITEMDRAW;
+ if(ui::highContrast)return CDRF_DODEFAULT;
+ const auto row=static_cast<std::size_t>(c->nmcd.dwItemSpec);if(row>=app.view.size())return CDRF_DODEFAULT;const auto& r=app.view[row];HDC dc=c->nmcd.hdc;
+ if(c->nmcd.dwDrawStage==CDDS_ITEMPREPAINT){
+  if(!r.header)return CDRF_NOTIFYSUBITEMDRAW;
+  RECT b{};ListView_GetItemRect(app.list,static_cast<int>(row),&b,LVIR_BOUNDS);HBRUSH back=CreateSolidBrush(ui::tintSoft());FillRect(dc,&b,back);DeleteObject(back);
+  words(dc,app.board.groups()[r.index],RECT{b.left+ui::d(8),b.top,b.right-ui::d(8),b.bottom},ui::strong,ui::ink,DT_LEFT|DT_VCENTER);return CDRF_SKIPDEFAULT;}
+ if(c->nmcd.dwDrawStage!=(CDDS_ITEMPREPAINT|CDDS_SUBITEM)||r.header)return CDRF_DODEFAULT;
+ const int col=c->iSubItem;
+ RECT b{};if(!ListView_GetSubItemRect(app.list,static_cast<int>(row),col,LVIR_BOUNDS,&b))return CDRF_DODEFAULT;if(col==0)b.right=b.left+ListView_GetColumnWidth(app.list,0);
+ const bool sel=ListView_GetItemState(app.list,static_cast<int>(row),LVIS_SELECTED)!=0;HBRUSH back=CreateSolidBrush(sel?ui::tintAccent():ui::white);FillRect(dc,&b,back);DeleteObject(back);
+ RECT t=b;t.left+=ui::d(col==0?20:8);t.right-=ui::d(8);
+ if(app.device==5){words(dc,cell(r,col),t,ui::body,ui::ink,DT_LEFT|DT_VCENTER);return CDRF_SKIPDEFAULT;}
+ const auto& s=app.board.rows()[r.index];const int level=s.level();
+ if(col==TrendColumn){
+  if(s.kind==Kind::Flag)words(dc,cell(r,col),t,ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
+  else{InflateRect(&t,-ui::d(3),-ui::d(6));drawTrend(dc,t,s,app.board.elapsed());}
+  return CDRF_SKIPDEFAULT;
+ }
+ if(col==NowColumn)words(dc,cell(r,col),t,level>=2?ui::strong:ui::body,!s.fresh?ui::muted:level>=2?strongTone(level):ui::ink,DT_RIGHT|DT_VCENTER);
+ else if(col==MaxColumn){const int peak=waysense::level(s.limit,s.limit.low?s.low:s.high);words(dc,cell(r,col),t,ui::body,peak>=2?strongTone(peak):ui::muted,DT_RIGHT|DT_VCENTER);}
+ else words(dc,cell(r,col),t,ui::body,col==SensorColumn&&s.fresh?ui::ink:ui::muted,col==SensorColumn?DT_LEFT|DT_VCENTER:DT_RIGHT|DT_VCENTER);
+ return CDRF_SKIPDEFAULT;
+}
+
+// ---- summary and banner ----
+const Series* findFirst(const wchar_t* prefix,const wchar_t* name){
+ for(const auto& s:app.board.rows())if(s.fresh&&s.group.rfind(prefix,0)==0&&s.name==name)return &s;
+ return nullptr;
+}
+void drawSummary(HDC dc,RECT area){
+ HBRUSH ground=CreateSolidBrush(ui::ground);FillRect(dc,&area,ground);DeleteObject(ground);
+ struct Tile {const Series* reading;const wchar_t* label;};
+ const auto* gpu=findFirst(L"GPU",L"Load");
+ const auto* clock=findFirst(L"CPU",L"Clock (average)");
+ const auto* power=findFirst(L"CPU",L"Package power");
+ const std::array<Tile,6> tiles{{
+  {app.board.hottest(L"CPU"),L"CPU temperature"},{findFirst(L"CPU",L"Load (total)"),L"CPU load"},
+  {power?power:findFirst(L"System",L"Memory in use"),power?L"CPU package power":L"Memory in use"},
+  {gpu?gpu:app.board.hottest(L"GPU"),gpu?L"GPU load":L"GPU temperature"},
+  {findFirst(L"Battery",L"Charge"),L"Battery charge"},{app.board.hottest(L"Drive"),L"Hottest drive"}
+ }};
+ const int count=static_cast<int>(std::count_if(tiles.begin(),tiles.end(),[](const auto& tile){return tile.reading!=nullptr;}));
+ if(!count)return;
+ const int gap=ui::d(7),width=(area.right-area.left-gap*(count-1))/count;
+ int shown=0;
+ for(const auto& tile:tiles){
+  if(!tile.reading)continue;
+  const auto& s=*tile.reading;
+  RECT box{area.left+shown*(width+gap),area.top,area.left+shown*(width+gap)+width,area.bottom};++shown;
+  ui::roundRect(dc,box,ui::d(8),ui::white,ui::hairline());
+  words(dc,tile.label,{box.left+ui::d(9),box.top+ui::d(5),box.right-ui::d(7),box.top+ui::d(24)},ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
+  const auto value=format(s.kind,s.last)+(s.kind==Kind::Load&&s.group.rfind(L"CPU",0)==0&&clock?L" · "+format(clock->kind,clock->last):L"");
+  words(dc,value,{box.left+ui::d(9),box.top+ui::d(23),box.right-ui::d(7),box.top+ui::d(51)},ui::section,s.level()>=2?strongTone(s.level()):ui::ink,DT_LEFT|DT_VCENTER);
+  drawTrend(dc,{box.left+ui::d(10),box.top+ui::d(60),box.right-ui::d(10),box.bottom-ui::d(9)},s,app.board.elapsed());
+ }
+}
+const Series* selectedSeries(){
+ const auto i=SendMessageW(app.series,CB_GETCURSEL,0,0);
+ if(i<0||static_cast<std::size_t>(i)>=app.seriesKeys.size())return nullptr;
+ const auto& names=app.seriesKeys[static_cast<std::size_t>(i)];return app.board.find(names.first,names.second);
+}
+void refreshSeries(){
+ std::vector<std::pair<std::wstring,std::wstring>> available;
+ for(const auto& s:app.board.rows())if(s.kind!=Kind::Flag)available.emplace_back(s.group,s.name);
+ if(available==app.seriesKeys)return;
+ const auto i=SendMessageW(app.series,CB_GETCURSEL,0,0);
+ const auto prior=i>=0&&static_cast<std::size_t>(i)<app.seriesKeys.size()?app.seriesKeys[static_cast<std::size_t>(i)]:std::pair<std::wstring,std::wstring>{};
+ app.seriesKeys=std::move(available);
+ SendMessageW(app.series,WM_SETREDRAW,FALSE,0);SendMessageW(app.series,CB_RESETCONTENT,0,0);
+ int index=0,pick=0;
+ for(const auto& names:app.seriesKeys){
+  const auto label=names.first+L" / "+names.second;
+  SendMessageW(app.series,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label.c_str()));
+  if(names==prior||((prior.first.empty())&&names.second==L"Load (total)"))pick=index;
+  ++index;
+ }
+ SendMessageW(app.series,CB_SETCURSEL,pick,0);SendMessageW(app.series,WM_SETREDRAW,TRUE,0);InvalidateRect(app.series,nullptr,FALSE);
+}
+void drawTimeline(HDC dc,RECT box){
+ HBRUSH back=CreateSolidBrush(ui::white);FillRect(dc,&box,back);DeleteObject(back);
+ RECT plot{box.left+ui::d(12),box.top+ui::d(10),box.right-ui::d(12),box.bottom-ui::d(24)};
+ ui::roundRect(dc,plot,ui::d(6),ui::tintSoft(),ui::hairline());
+ const auto* s=selectedSeries();const double span=app.board.elapsed();
+ if(!s||s->history.empty()){words(dc,L"Waiting for readings…",plot,ui::captionFont,ui::muted,DT_CENTER|DT_VCENTER);return;}
+ RECT trace=plot;InflateRect(&trace,-ui::d(5),-ui::d(9));
+ drawTrend(dc,trace,*s,span);
+ words(dc,L"Session start",{plot.left,plot.bottom,plot.right,box.bottom},ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
+ words(dc,span<60.0?number(span,0)+L" s":number(span/60.0,1)+L" min",{plot.left,plot.bottom,plot.right,box.bottom},ui::captionFont,ui::muted,DT_RIGHT|DT_VCENTER);
+ if(app.timelineX<trace.left||app.timelineX>trace.right||trace.right<=trace.left)return;
+ const double at=span*(app.timelineX-trace.left)/(trace.right-trace.left);
+ auto point=std::lower_bound(s->history.begin(),s->history.end(),at,[](const auto& p,double t){return p.at<t;});
+ if(point==s->history.end()||(point!=s->history.begin()&&std::prev(point)->at+point->at>2*at))--point;
+ Sample inspected=*point;
+ if(s->fresh&&std::fabs(span-at)<std::fabs(inspected.at-at))inspected={span,s->last};
+ const LONG x=trace.left+static_cast<LONG>((trace.right-trace.left)*inspected.at/std::max(0.001,span));
+ HPEN guide=CreatePen(PS_SOLID,1,ui::accent);auto old=SelectObject(dc,guide);
+ MoveToEx(dc,x,trace.top,nullptr);LineTo(dc,x,trace.bottom);SelectObject(dc,old);DeleteObject(guide);
+ const int width=ui::d(174);
+ const LONG left=std::clamp(x+ui::d(8)+width<=plot.right?x+ui::d(8):x-ui::d(8)-width,plot.left,plot.right-width);
+ RECT tip{left,plot.top+ui::d(3),left+width,plot.top+ui::d(28)};
+ ui::roundRect(dc,tip,ui::d(6),ui::white,ui::hairline());
+ words(dc,number(inspected.at,0)+L" s  |  "+format(s->kind,inspected.value),tip,ui::strong,ui::ink,DT_CENTER|DT_VCENTER);
+}
+LRESULT CALLBACK timelineProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR){
+ if(m==WM_MOUSEMOVE||m==WM_MOUSELEAVE){
+  if(m==WM_MOUSEMOVE){TRACKMOUSEEVENT leave{sizeof(leave),TME_LEAVE,w,0};TrackMouseEvent(&leave);}
+  const int x=m==WM_MOUSEMOVE?static_cast<short>(LOWORD(b)):-1;
+  if(x!=app.timelineX){app.timelineX=x;InvalidateRect(w,nullptr,FALSE);}
+ }
+ return DefSubclassProc(w,m,a,b);
+}
+void drawBanner(HDC dc,RECT area){
+ const auto& rows=app.board.rows();const int worst=app.board.worst();const Series* top=nullptr;
+ for(const auto& s:rows)if(s.level()==worst&&worst>=2&&(!top||s.last>top->last))top=&s;
+ std::wstring headline=rows.empty()?L"Reading sensors…":top?top->group+L": "+top->name+L" at "+format(top->kind,top->last)+(top&&top->limit.low?(worst==3?L", below its limit":L", getting low"):worst==3?L", over its limit":L", running high"):L"All readings are within their limits";
+ if(app.paused)headline=L"Paused · "+headline;
+ std::wstring rest;
+ if(!app.pawnReady&&!app.missing.empty())rest=app.missing.front()+(canInstallPawn()?L". Install PawnIO to add it.":L".");
+ if(top&&top->name==L"Battery health")headline=L"Battery health "+format(top->kind,top->last)+L" of design capacity";
+ ui::banner(dc,area,rows.empty()?0:worst>=2?worst:1,headline,ui::ground,ui::d(30));
+ words(dc,rest,RECT{area.left+ui::d(50),area.top+ui::d(28),area.right-ui::d(12),area.bottom-ui::d(6)},ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
+}
+
+void layout();
+void status(){
+ std::wstring s;
+ if(!app.message.empty()&&GetTickCount64()<app.messageUntil)s=app.message;
+ else if(app.installing)s=L"Installing PawnIO…";
+ else if(app.csvFile!=INVALID_HANDLE_VALUE)s=L"Logging every second to "+app.csvPath+L" ("+std::to_wstring(app.csvLines)+L" samples)";
+ else{std::size_t live=0;for(const auto& r:app.board.rows())live+=r.fresh;s=std::to_wstring(live)+L" sensors read every second";
+  if(bench_log::lastFolder().empty())s+=L" · choose a report folder in Waymark to save or log";}
+ setLabel(app.status,s);
+}
+void refresh(){
+ rebuildView();refreshSeries();for(HWND w:{app.summary,app.banner,app.timeline})InvalidateRect(w,nullptr,FALSE);
+ const bool folder=!bench_log::lastFolder().empty(),hasRows=!app.board.rows().empty();
+ EnableWindow(app.save,hasRows);EnableWindow(app.log,(folder&&hasRows)||app.csvFile!=INVALID_HANDLE_VALUE);
+ const bool showPawn=canInstallPawn();if(showPawn!=(IsWindowVisible(app.pawn)!=FALSE)){ShowWindow(app.pawn,showPawn?SW_SHOWNA:SW_HIDE);layout();}
+ status();
+}
+
+// ---- tick, CSV and report ----
+bool writeUtf8(HANDLE f,const std::wstring& text){const int n=WideCharToMultiByte(CP_UTF8,0,text.c_str(),static_cast<int>(text.size()),nullptr,0,nullptr,nullptr);if(n<=0)return true;
+ std::string b(static_cast<std::size_t>(n),'\0');WideCharToMultiByte(CP_UTF8,0,text.c_str(),static_cast<int>(text.size()),b.data(),n,nullptr,nullptr);DWORD wrote=0;return WriteFile(f,b.data(),static_cast<DWORD>(n),&wrote,nullptr)&&wrote==static_cast<DWORD>(n);}
+void stopLog(bool failed=false){
+ if(app.csvFile==INVALID_HANDLE_VALUE)return;CloseHandle(app.csvFile);app.csvFile=INVALID_HANDLE_VALUE;setLabel(app.log,L"Log to CSV");EnableWindow(app.logInterval,TRUE);
+ if(!app.preview)bench_log::append(bench_log::lastFolder(),{bench_log::now(),L"WaySense",L"Sensor log",app.csvPath,L"",L"",std::to_wstring(app.csvLines)+L" lines"});
+ say(failed?L"The log stopped: writing to "+app.csvPath+L" failed":L"Log saved to "+app.csvPath+L" ("+std::to_wstring(app.csvLines)+L" lines)",10000);
+}
+void startLog(){
+ if(app.board.rows().empty())return;
+ const auto folder=bench_log::lastFolder();if(folder.empty()||!bench_log::plainFolder(folder)){say(L"Choose a report folder in Waymark first");status();return;}
+ app.csvPath=folder+(folder.back()==L'\\'?L"":L"\\")+L"WaySense-log-"+stampName()+L".csv";
+ app.csvFile=CreateFileW(app.csvPath.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+ if(app.csvFile==INVALID_HANDLE_VALUE){say(L"Could not create "+app.csvPath);status();return;}
+ const auto interval=SendMessageW(app.logInterval,CB_GETCURSEL,0,0);
+ app.csvInterval=interval>=0&&interval<static_cast<LRESULT>(std::size(CsvIntervals))?CsvIntervals[interval]:CsvIntervals[0];
+ app.csvNext=GetTickCount64();app.csvLines=0;if(!writeUtf8(app.csvFile,L"\xFEFF"+app.csv.start(app.board))){stopLog(true);return;}
+ EnableWindow(app.logInterval,FALSE);setLabel(app.log,L"Stop log");status();
+}
+void applyTick(){
+ std::vector<Reading> readings;{std::lock_guard<std::mutex> g(app.lock);if(!app.tickReady)return;readings=std::move(app.tick);app.missing=app.tickMissing;app.pawnReady=app.tickPawn;app.tickReady=false;}
+ if(app.paused)return;
+ const auto stamp=clockNow();app.board.update(readings,static_cast<double>(GetTickCount64()-app.since)/1000.0,stamp.substr(11));
+ const auto now=GetTickCount64();
+ if(app.csvFile!=INVALID_HANDLE_VALUE&&now>=app.csvNext){
+  app.csvNext+=((now-app.csvNext)/app.csvInterval+1)*app.csvInterval;
+  if(writeUtf8(app.csvFile,app.csv.line(app.board,stamp)))++app.csvLines;else stopLog(true);
+ }
+ refresh();
+}
+bool copyText(const std::wstring& text){if(!OpenClipboard(app.window))return false;EmptyClipboard();const auto bytes=(text.size()+1)*sizeof(wchar_t);HGLOBAL h=GlobalAlloc(GMEM_MOVEABLE,bytes);bool ok=false;if(h){if(void* p=GlobalLock(h)){memcpy(p,text.c_str(),bytes);GlobalUnlock(h);ok=SetClipboardData(CF_UNICODETEXT,h)!=nullptr;}if(!ok)GlobalFree(h);}CloseClipboard();return ok;}
+void saveReport(){
+ const auto text=report(app.board,app.missing,bench_log::now(),computerName(),static_cast<double>(GetTickCount64()-app.since)/1000.0);
+ const auto folder=bench_log::lastFolder();std::wstring outcome;
+ if(!folder.empty()&&bench_log::plainFolder(folder)){const auto path=folder+(folder.back()==L'\\'?L"":L"\\")+L"WaySense-report-"+stampName()+L".txt";
+  if(atomic_text_save::save(path,L"\xFEFF"+text,atomic_text_save::Mode::CreateOnly)){if(!app.preview)bench_log::append(folder,{bench_log::now(),L"WaySense",L"Report",path,L"",L"",std::to_wstring(app.board.worst()>=3?1:0)+L" over the limit"});outcome=L"Report saved to "+path;}}
+ if(outcome.empty())outcome=copyText(text)?L"Report copied to the clipboard":L"Could not save or copy the report";
+ say(outcome);status();
+}
+
+// ---- PawnIO, with the technician's consent (as in WDIAG) ----
+void askPawn(){
+ if(!canInstallPawn())return;
+ TASKDIALOG_BUTTON buttons[]={{401,L"Install PawnIO and show the processor's sensors\nA signed driver, installed in a few seconds. WaySense removes it when it closes unless you keep it."},{402,L"Not now\nEverything else is still shown."}};
+ TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=app.window;c.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_USE_COMMAND_LINKS|TDF_SIZE_TO_CONTENT;c.pszWindowTitle=L"WaySense";c.pszMainIcon=TD_INFORMATION_ICON;
+ c.pszMainInstruction=L"Show the processor temperature, power and throttling?";c.pszContent=L"Windows does not report them without a driver. PawnIO is the free, signed driver that LibreHardwareMonitor also uses; WaySense only reads the processor's sensors through it.";
+ c.pszVerificationText=L"Keep PawnIO installed on this PC";c.cButtons=2;c.pButtons=buttons;c.nDefaultButton=401;
+ int pressed=IDCANCEL;BOOL keep=FALSE;if(FAILED(ui::taskDialog(&c,&pressed,nullptr,&keep))||pressed!=401)return;
+ app.installing=true;refresh();const HWND target=app.window;const auto folder=app.pawnFolder;const bool kept=keep!=FALSE;
+ try{
+  app.installer=std::thread([target,folder,kept]{
+   {
+    pawnio::Gate gate;
+    if(gate.acquire(0)==WAIT_OBJECT_0){
+     bool installed=false;
+     app.installOk=pawnio::install(kept,app.installWhy,folder,&installed);
+     if(installed&&!kept)app.installedHere=true;
+    }else{
+     app.installOk=false;app.installWhy=L"PawnIO is busy; try again after diagnostics finish";
+    }
+   }
+   app.installDone=true;PostMessageW(target,PawnDone,0,0);
+  });
+ }catch(const std::system_error&){app.installing=false;say(L"Could not start the PawnIO installer",12000);refresh();}
+}
+void pawnDone(){
+ if(!app.installDone.exchange(false))return;
+ app.installer.join();app.installing=false;
+ if(app.installOk){app.wantPawn=true;{std::lock_guard<std::mutex> g(app.lock);app.retryPawn=true;}app.wake.notify_all();say(L"PawnIO is ready; the processor's sensors appear in a moment");}
+ else say(L"PawnIO could not be installed: "+app.installWhy,12000);
+ refresh();
+}
+
+// ---- window ----
+void layout(){
+ RECT c{};GetClientRect(app.window,&c);const int w=MulDiv(c.right,96,static_cast<int>(ui::dpi)),h=MulDiv(c.bottom,96,static_cast<int>(ui::dpi)),pad=16,gap=8;
+ ui::place(ui::brandControl,16,11,28,28);ui::place(app.heading,52,10,110,30);ui::place(app.pause,w-pad-100,10,100,30);ui::place(app.reset,w-pad-100-gap-100,10,100,30);
+ const int subtitleRight=w-pad-208-12;SIZE need{};{HDC dc=GetDC(app.subtitle);auto old=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(app.subtitle,WM_GETFONT,0,0)));GetTextExtentPoint32W(dc,Subtitle,static_cast<int>(wcslen(Subtitle)),&need);SelectObject(dc,old);ReleaseDC(app.subtitle,dc);}
+ ShowWindow(app.subtitle,ui::d(subtitleRight-170)>=need.cx?SW_SHOWNA:SW_HIDE);ui::place(app.subtitle,170,10,std::max(1,subtitleRight-170),30);
+ const bool pawn=IsWindowVisible(app.pawn)!=FALSE;
+ ui::place(app.summary,pad,48,w-2*pad,89);ui::place(app.banner,pad,143,w-2*pad-(pawn?150+gap:0),49);if(pawn)ui::place(app.pawn,w-pad-150,151,150,32);
+ const int bar=h-58,top=355,bottom=bar-10;ui::actionBar(app.window,bar);ui::place(app.save,pad,h-45,112,32);ui::place(app.log,pad+120,h-45,112,32);ui::place(app.close,w-pad-90,h-45,90,32);
+ ui::place(app.logInterval,pad+239,h-45,70,140);
+ ui::place(app.status,pad+321,h-45,std::max(1,w-pad-100-(pad+321)),32);
+ ui::clearCards(app.window);ui::card(app.window,pad,200,w-2*pad,145);ui::card(app.window,pad,top,w-2*pad,bottom-top);
+ ui::place(app.listTitle,pad+13,207,160,26);ui::place(app.series,pad+170,207,w-pad*2-183,220);
+ ui::place(app.timeline,pad+8,239,w-2*pad-16,99);
+ int deviceX=pad+8;
+ for(std::size_t i=0;i<app.devices.size();++i){if(app.reduced&&i==1)continue;
+  ui::place(app.devices[i],deviceX,top+7,84,28);deviceX+=89;
+ }
+ ui::place(app.list,pad+8,top+42,w-2*pad-16,std::max(1,bottom-top-50));
+ const int room=w-2*pad-16-MulDiv(ui::scrollbarWidth(app.list),96,static_cast<int>(ui::dpi))-6;const bool wide=room>=820;const int fixed[]={105,96,96,wide?98:0,wide?175:140};int used=0;for(int f:fixed)used+=f;
+ ListView_SetColumnWidth(app.list,0,ui::d(app.device==5?room:std::max(140,room-used)));
+ for(int i=0;i<5;++i)ListView_SetColumnWidth(app.list,i+1,app.device==5?0:ui::d(fixed[i]));
+ LVCOLUMNW header{};header.mask=LVCF_TEXT;header.pszText=const_cast<wchar_t*>(app.device==5?L"Time and session event":L"Sensor");ListView_SetColumn(app.list,0,&header);
+ ui::laidOut(app.window);
+}
+HWND makeList(HWND w){
+ HWND list=CreateWindowExW(0,WC_LISTVIEWW,L"Sensors",WS_CHILD|WS_VISIBLE|WS_TABSTOP|LVS_REPORT|LVS_OWNERDATA|LVS_SINGLESEL|LVS_SHOWSELALWAYS|LVS_SHAREIMAGELISTS|LVS_NOSORTHEADER,0,0,1,1,w,(HMENU)(INT_PTR)idList,nullptr,nullptr);
+ SendMessageW(list,WM_SETFONT,(WPARAM)ui::body,FALSE);ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);int i=0;
+ for(const auto* head:{L"Sensor",L"Now",L"Min",L"Max",L"Average",L"Session"}){LVCOLUMNW col{};col.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT;col.fmt=i>0&&i<5?LVCFMT_RIGHT:LVCFMT_LEFT;col.pszText=const_cast<wchar_t*>(head);col.cx=100;ListView_InsertColumn(list,i++,&col);}
+ ui::modern(list);ui::polishList(list);ListView_SetImageList(list,app.rows,LVSIL_SMALL);return list;
+}
+void setPaused(bool on){app.paused=on;app.hold=on;setLabel(app.pause,on?L"Resume":L"Pause");InvalidateRect(app.banner,nullptr,FALSE);status();}
+LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::paintSurface(w,m,painted))return painted;
+ switch(m){
+ case WM_CREATE:{app.window=w;SetPropW(w,L"WaymarkCanvas",(HANDLE)1);ui::init(w);ui::surface(w);ui::symbolSize(ui::brandControl,28);
+  app.heading=ui::canvasText(w,L"WaySense",idHeading,ui::section);app.subtitle=ui::canvasText(w,Subtitle,idSubtitle,nullptr,SS_CENTERIMAGE|SS_ENDELLIPSIS);ui::secondary(app.subtitle);
+  app.reset=ui::button(w,L"Reset",idReset);app.pause=ui::button(w,L"Pause",idPause,true);
+  for(auto [slot,id]:{std::pair<HWND*,int>{&app.summary,idSummary},{&app.banner,idBanner}})*slot=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,w,(HMENU)(INT_PTR)id,nullptr,nullptr);
+  app.pawn=ui::button(w,L"Install PawnIO…",idPawn);ShowWindow(app.pawn,SW_HIDE);
+  app.listTitle=ui::text(w,L"Session timeline",idListTitle,ui::strong,SS_CENTERIMAGE);
+  app.timeline=CreateWindowExW(0,L"STATIC",L"Session timeline",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW|SS_NOTIFY,0,0,1,1,w,(HMENU)(INT_PTR)idTimeline,nullptr,nullptr);
+  SetWindowSubclass(app.timeline,timelineProc,1,0);
+  app.series=CreateWindowExW(0,WC_COMBOBOXW,L"Timeline series",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,0,0,1,1,w,(HMENU)(INT_PTR)idSeries,nullptr,nullptr);
+  SendMessageW(app.series,WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),FALSE);ui::dropdown(app.series);
+  constexpr const wchar_t* labels[]={L"CPU",L"Graphics",L"Storage",L"Battery",L"System",L"Events"};
+  for(std::size_t i=0;i<app.devices.size();++i)app.devices[i]=ui::button(w,labels[i],idDevice+static_cast<int>(i));
+  if(app.reduced)ShowWindow(app.devices[1],SW_HIDE);
+  ui::choose(app.devices.data(),static_cast<int>(app.devices.size()),app.device);
+  app.rows=ImageList_Create(1,ui::d(26),ILC_COLOR32,1,0);app.list=makeList(w);
+  app.save=ui::button(w,L"Save report",idSave);app.log=ui::button(w,L"Log to CSV",idLog);app.close=ui::button(w,L"Close",idClose);
+  app.logInterval=CreateWindowExW(0,WC_COMBOBOXW,L"CSV interval",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,0,0,1,1,w,(HMENU)(INT_PTR)idLogInterval,nullptr,nullptr);
+  for(const auto* interval:{L"1 s",L"5 s",L"15 s",L"60 s"})SendMessageW(app.logInterval,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(interval));
+  SendMessageW(app.logInterval,CB_SETCURSEL,0,0);SendMessageW(app.logInterval,WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),FALSE);ui::dropdown(app.logInterval);
+  app.status=ui::text(w,L"",idStatus,ui::captionFont,SS_CENTERIMAGE|SS_ENDELLIPSIS);ui::secondary(app.status);
+  app.pawnFolder=findPawnFolder();app.wantPawn=!app.preview&&(!app.reduced||pawnio::shipped(app.pawnFolder))&&pawnio::present();app.since=GetTickCount64();
+  app.worker=std::thread(work,w);
+  SetTimer(w,1,1000,nullptr);layout();refresh();return 0;}
+ case TickReady:applyTick();return 0;
+ case PawnDone:pawnDone();return 0;
+ case WM_SIZE:layout();return 0;
+ case WM_DPICHANGED:ui::changeDpi(w,a,b);ui::symbolSize(ui::brandControl,28);layout();return 0;
+ case WM_SETTINGCHANGE:if(!ui::settingsChanged(a,b))return 0;[[fallthrough]];case WM_THEMECHANGED:case WM_SYSCOLORCHANGE:ui::changeDpi(w,MAKELONG(ui::dpi,ui::dpi),0);layout();return 0;
+ case WM_GETMINMAXINFO:{auto info=reinterpret_cast<MINMAXINFO*>(b);info->ptMinTrackSize={ui::d(720),ui::d(600)};return 0;}
+ case WM_CTLCOLORSTATIC:case WM_CTLCOLOREDIT:return ui::color(reinterpret_cast<HDC>(a),reinterpret_cast<HWND>(b));
+ case WM_DRAWITEM:{auto item=reinterpret_cast<DRAWITEMSTRUCT*>(b);const auto id=static_cast<int>(item->CtlID);
+  if(id==idTimeline){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawTimeline(q->hDC,q->rcItem);});return TRUE;}
+  if(id==idSummary){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawSummary(q->hDC,q->rcItem);});return TRUE;}if(id==idBanner){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawBanner(q->hDC,q->rcItem);});return TRUE;}
+  if(ui::drawButton(b))return TRUE;break;}
+ case WM_NOTIFY:{auto header=reinterpret_cast<NMHDR*>(b);
+  if(header->hwndFrom==app.list){
+   if(header->code==NM_CUSTOMDRAW)return drawRow(reinterpret_cast<NMLVCUSTOMDRAW*>(b));
+   if(header->code==LVN_GETDISPINFOW){auto info=reinterpret_cast<NMLVDISPINFOW*>(b);const auto row=static_cast<std::size_t>(info->item.iItem);if(row<app.view.size()&&(info->item.mask&LVIF_TEXT)&&info->item.pszText)wcsncpy_s(info->item.pszText,static_cast<std::size_t>(info->item.cchTextMax),cell(app.view[row],info->item.iSubItem).c_str(),_TRUNCATE);return 0;}
+  }
+  break;}
+ case WM_COMMAND:{
+  const int id=LOWORD(a);
+  if(id==idSeries&&HIWORD(a)==CBN_SELCHANGE){app.timelineX=-1;InvalidateRect(app.timeline,nullptr,FALSE);return 0;}
+  if(HIWORD(a)!=BN_CLICKED)return 0;
+  if(app.reduced&&id==idDevice+1)return 0;
+  if(id>=idDevice&&id<idDevice+static_cast<int>(app.devices.size())){
+   app.device=id-idDevice;ui::choose(app.devices.data(),static_cast<int>(app.devices.size()),app.device);
+   ListView_SetItemState(app.list,-1,0,LVIS_SELECTED|LVIS_FOCUSED);rebuildView();layout();
+   if(!app.view.empty())ListView_EnsureVisible(app.list,0,FALSE);return 0;
+  }
+  if(id==idPause)setPaused(!app.paused);
+  else if(id==idReset){app.board.reset();refresh();say(L"Min, max and average start again from now",5000);status();}
+  else if(id==idPawn)askPawn();
+  else if(id==idSave)saveReport();
+  else if(id==idLog){if(app.csvFile!=INVALID_HANDLE_VALUE){stopLog();refresh();}else startLog();}
+  else if(id==idClose)SendMessageW(w,WM_CLOSE,0,0);
+  return 0;}
+ case WM_TIMER:pawnDone();status();return 0;
+ case WM_CLOSE:if(app.installing){say(L"Wait for the PawnIO install to finish");status();return 0;}break;
+ case WM_DESTROY:{KillTimer(w,1);stopWorker();stopLog();
+  if(app.installer.joinable())app.installer.join();
+  // Keep the gate held across the cleanup call. Its internal acquisition is recursive on this thread.
+  if(app.installedHere){pawnio::Gate gate;if(gate.acquire(0)==WAIT_OBJECT_0)pawnio::removeIfOurs(app.pawnFolder);}
+
+  if(app.rows)ImageList_Destroy(app.rows);ui::clearCards(w);PostQuitMessage(0);return 0;}
+ }
+ return DefWindowProcW(w,m,a,b);}
+}
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int){
+ ui::awareness();INITCOMMONCONTROLSEX common{sizeof(common),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&common);
+#ifdef WAYSENSE_PREVIEW
+ app.preview=true;
+#endif
+ app.reduced=pe_keyboard::isPE();
+ WNDCLASSW cls{};cls.hInstance=instance;cls.lpfnWndProc=windowProc;cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);cls.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));cls.lpszClassName=L"Waymark.WaySense";RegisterClassW(&cls);
+ HWND w=CreateWindowExW(WS_EX_CONTROLPARENT,cls.lpszClassName,app.preview?L"Waymark - WaySense (preview, this user's rights)":L"Waymark - WaySense",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,1100,800,nullptr,nullptr,instance,nullptr);
+ if(!w)return 1;ui::initialSize(w,1100,800);ShowWindow(w,SW_SHOW);MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){if(!IsDialogMessageW(w,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}}return 0;
+}

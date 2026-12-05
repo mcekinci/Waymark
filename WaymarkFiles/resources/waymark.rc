@@ -1,0 +1,79 @@
+#include "../../resources/publisher_identity.hpp"
+#include "../../resources/build_version.hpp"
+#include <windows.h>
+#ifdef WAYMARK_TOOLKIT_BUILD
+1 ICON "icons/toolkit.ico"
+#else
+1 ICON "icons/files.ico"
+#endif
+201 ICON "icons/files.ico"
+202 ICON "icons/profile.ico"
+203 ICON "icons/search.ico"
+204 ICON "icons/shadow.ico"
+205 ICON "icons/streams.ico"
+206 ICON "icons/computer.ico"
+207 ICON "icons/waymark.ico"
+
+#if defined(WAYMARK_UI_TEST)
+1 RT_MANIFEST "waymark.test.manifest"
+#elif defined(WAYMARK_TOOLKIT_BUILD)
+1 RT_MANIFEST "toolkit.manifest"
+#else
+1 RT_MANIFEST "waymark.manifest"
+#endif
+1 VERSIONINFO
+ FILEVERSION WAYMARK_FILE_VERSION
+ PRODUCTVERSION WAYMARK_FILE_VERSION
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904b0"
+  BEGIN
+   VALUE "CompanyName", WAYMARK_PUBLISHER_TEXT L"\0"
+   #ifdef WAYMARK_TOOLKIT_BUILD
+   VALUE "FileDescription", "Waymark Toolkit - Portable technician tools\0"
+#else
+   VALUE "FileDescription", "WayFile - Portable file workspace\0"
+#endif
+   VALUE "FileVersion", WAYMARK_VERSION_TEXT L"\0"
+   #ifdef WAYMARK_TOOLKIT_BUILD
+   VALUE "InternalName", "WaymarkToolkit\0"
+   VALUE "OriginalFilename", "WaymarkToolkit.exe\0"
+   VALUE "ProductName", "Waymark Toolkit\0"
+#else
+   VALUE "InternalName", "WaymarkFileManager\0"
+   VALUE "OriginalFilename", "WaymarkFileManager.exe\0"
+   VALUE "ProductName", "WayFile\0"
+#endif
+   VALUE "ProductVersion", WAYMARK_VERSION_TEXT L"\0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END
+
+300 ICON "icons/toolbar-copy-right.ico"
+301 ICON "icons/toolbar-copy-left.ico"
+302 ICON "icons/toolbar-split.ico"
+303 ICON "icons/toolbar-new-folder.ico"
+304 ICON "icons/toolbar-rename.ico"
+305 ICON "icons/toolbar-refresh.ico"
+306 ICON "icons/toolbar-favorites.ico"
+307 ICON "icons/toolbar-log.ico"
+308 ICON "icons/toolbar-trees.ico"
+309 ICON "icons/toolbar-transfers.ico"
+310 ICON "icons/toolbar-sizes.ico"
+311 ICON "icons/toolbar-warning.ico"
+312 ICON "icons/toolbar-computer.ico"
+313 ICON "icons/toolbar-copy.ico"
+314 ICON "icons/toolbar-cut.ico"
+315 ICON "icons/toolbar-paste.ico"
+316 ICON "icons/toolbar-delete.ico"
+317 ICON "icons/toolbar-toolkit.ico"

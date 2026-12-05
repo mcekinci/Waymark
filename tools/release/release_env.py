@@ -1,0 +1,30 @@
+"""Paths shared by the release steps. release.ps1 sets the two variables."""
+import os
+from pathlib import Path
+import release_guard
+from public_drivers import public_release
+
+suite = Path(__file__).resolve().parents[2]
+build = suite / 'build'
+version = os.environ['WAYMARK_RELEASE_VERSION']
+previous = os.environ['WAYMARK_RELEASE_PREVIOUS']
+work = build / f'Release-{version}'
+out = work / 'Downloads'
+stage = build / f'NativeUnifiedArchiveWorkspace-{version}'
+packed = build / f'NativeUnifiedArchivePacked-{version}'
+previous_stage = build / f'NativeUnifiedArchiveWorkspace-{previous}'
+previous_packed = build / f'NativeUnifiedArchivePacked-{previous}'
+notes = suite / 'release-notes' / f'{version}.txt'
+
+setup_name = f'Waymark-Setup-{version}.exe'
+suite_zip = f'Waymark-Suite-{version}.zip'
+files_zip = f'Waymark-File-Manager-{version}.zip'
+plain_zip = f'Waymark-Portable-Plain-{version}.zip'
+pe_zip = f'Waymark-PE-Builder-{version}.zip'
+
+
+def shipped_files():
+    names = {setup_name, suite_zip, files_zip, plain_zip, 'CHANGES.txt', 'SHA256SUMS.txt'}
+    if public_release():
+        names.add(pe_zip)
+    return names

@@ -1,0 +1,14 @@
+// Read-only development host for the actual patched dialog resources.
+// Does not load executable code or invoke FACE/FFS command handlers.
+#define UNICODE
+#define _UNICODE
+#include <windows.h>
+#include <commctrl.h>
+#include <vector>
+#include <string>
+#pragma comment(lib,"comctl32.lib")
+HMODULE image;HWND page;int current=100;std::wstring file;
+INT_PTR CALLBACK Page(HWND h,UINT m,WPARAM w,LPARAM){if(m==WM_INITDIALOG){SendDlgItemMessageW(h,0x542,BM_SETCHECK,BST_CHECKED,0);if(GetDlgItem(h,0x4ae)){for(int n:{13272,13276,13278,13280,13282,13284,13286,13288,13290,13291,13292}){wchar_t v[256];if(LoadStringW(image,n,v,256))SendDlgItemMessageW(h,0x4ae,CB_ADDSTRING,0,(LPARAM)v);}SendDlgItemMessageW(h,0x4ae,CB_SETCURSEL,0,0);}return TRUE;}if(m==WM_COMMAND&&LOWORD(w)==1){ShowWindow(h,SW_HIDE);return TRUE;}return FALSE;}
+void ShowPage(HWND host,int id){if(page)DestroyWindow(page);current=id;HRSRC r=FindResourceW(image,MAKEINTRESOURCEW(id),RT_DIALOG);auto ptr=(BYTE*)LockResource(LoadResource(image,r));if(!ptr)return;std::vector<BYTE> bytes(ptr,ptr+SizeofResource(image,r));DWORD style=*(DWORD*)(bytes.data()+12);style=(style&~(WS_POPUP|WS_CAPTION|WS_THICKFRAME|WS_SYSMENU))|WS_CHILD|WS_VISIBLE;*(DWORD*)(bytes.data()+12)=style;*(short*)(bytes.data()+18)=0;*(short*)(bytes.data()+20)=0;page=CreateDialogIndirectParamW(image,(DLGTEMPLATE*)bytes.data(),host,Page,0);if(page)SetWindowPos(page,nullptr,12,58,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_SHOWWINDOW);}
+LRESULT CALLBACK Proc(HWND h,UINT m,WPARAM w,LPARAM l){if(m==WM_CREATE){int x=12;for(auto item:{std::pair<int,const wchar_t*>{100,L"About"},{10028,L"Service profile"},{10019,L"Task setup"}}){CreateWindowW(L"BUTTON",item.second,WS_CHILD|WS_VISIBLE|WS_TABSTOP,x,12,150,32,h,(HMENU)(INT_PTR)item.first,nullptr,nullptr);x+=160;}ShowPage(h,100);return 0;}if(m==WM_COMMAND){ShowPage(h,LOWORD(w));return 0;}if(m==WM_DESTROY){PostQuitMessage(0);return 0;}return DefWindowProcW(h,m,w,l);}
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR arg,int){file=arg;if(file.size()>1&&file.front()==L'"'&&file.back()==L'"')file=file.substr(1,file.size()-2);image=LoadLibraryExW(file.c_str(),nullptr,LOAD_LIBRARY_AS_DATAFILE|LOAD_LIBRARY_AS_IMAGE_RESOURCE);if(!image)return 2;SetProcessDPIAware();INITCOMMONCONTROLSEX c{sizeof(c),ICC_WIN95_CLASSES};InitCommonControlsEx(&c);WNDCLASSW cls{};cls.hInstance=instance;cls.lpfnWndProc=Proc;cls.lpszClassName=L"WaymarkResourceFixture";cls.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);RegisterClassW(&cls);HWND h=CreateWindowExW(WS_EX_TOPMOST,cls.lpszClassName,L"Waymark UI resource preview - no repair handlers",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,1060,720,nullptr,nullptr,instance,nullptr);ShowWindow(h,SW_SHOW);MSG msg;while(GetMessageW(&msg,nullptr,0,0)>0){if(page&&IsDialogMessageW(page,&msg))continue;TranslateMessage(&msg);DispatchMessageW(&msg);}FreeLibrary(image);return 0;}

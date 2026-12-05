@@ -1,0 +1,4 @@
+#include "app_options.hpp"
+#include <cassert>
+#include <cstdio>
+int main(){using namespace startup_app;Options out;assert(options({},out)&&!out.preview&&out.view==startup_ui::View::Locations);assert(options({L"--preview",L"--page",L"undo"},out)&&out.preview&&out.view==startup_ui::View::Undo);assert(options({L"--page",L"addons"},out)&&!out.preview&&out.view==startup_ui::View::Addons);assert(options({L"--page",L"startup",L"--preview"},out)&&out.preview&&out.view==startup_ui::View::Locations);for(const auto& args:std::vector<std::vector<std::wstring>>{{L"--page"},{L"--page",L"bad"},{L"--preview",L"--preview"},{L"--page",L"undo",L"--page",L"startup"},{L"--legacy"},{L"--page",L"startup",L"extra"}}){const auto old=out;assert(!options(args,out)&&out.preview==old.preview&&out.view==old.view);}puts("PASS Startup application pages/preview arguments and strict invalid-command refusal");}

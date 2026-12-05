@@ -1,0 +1,12 @@
+# Shared URL and HTTP response status cases. Fields are tab-delimited.
+url	1	https://catalog.s.download.windowsupdate.com/test.cab
+url	0	http://catalog.s.download.windowsupdate.com/test.cab
+url	0	https://download.windowsupdate.com.evil.test/test.cab
+url	0	https://@download.windowsupdate.com/test.cab
+url	0	https://download.windowsupdate.com:444/test.cab
+url	0	https://download.windowsupdate.com/test.cab#fragment
+status	1	200
+status	0	301
+status	0	302
+status	0	307
+status	0	308

@@ -1,0 +1,39 @@
+Waymark 0.9.7.7 for Windows
+
+- This is the public edition. Free and open source (MIT); third-party
+  components under their own licences, see THIRD-PARTY-NOTICES.txt.
+- Public beta. Try Waymark on a test PC first, and keep a backup
+  before you capture, restore or clone a disk, or repair boot files.
+  Report problems and ideas at https://github.com/mcekinci/Waymark/issues.
+- The programs are not code-signed yet, so Windows SmartScreen may warn
+  on first start. Check each download against SHA256SUMS.txt.
+- Setup checks where its uninstall worker starts. Home verifies cached
+  tools before requesting administrator access, and WayRemove keeps the
+  reviewed uninstaller file open until it starts. Exported reports
+  redact user profile paths.
+- WayDisk rechecks the destination before writing and verifies saved
+  image data before an in-place restore or Grow. An interrupted write
+  reports the destination as incomplete. Windows Recovery checks the
+  selected disk before conversion and verifies boot backups before Undo.
+  WayFix Undo leaves a setting alone if it changed after the repair.
+- WayDisk has one layout. Capture warns when the chosen save folder is
+  on the source disk. The four compression choices show estimated size
+  and time, and Test speed updates those estimates.
+- WayNet has a redesigned adapter view and a Driver pack page with
+  versions, verification status and matches for this PC. Downloads
+  show progress, speed and time remaining. Cancelling keeps verified
+  packages for the next update.
+- Three ways to run Waymark:
+  Setup (Waymark-Setup) installs it like any Windows program.
+  Portable (Waymark-Suite ZIP) is one Waymark.exe that unpacks its
+  tools to %LOCALAPPDATA%\Waymark on this PC when it starts.
+  Portable Plain (Waymark-Portable-Plain ZIP) has the same programs as
+  ordinary files and unpacks nothing. Extract the entire ZIP and start
+  Waymark.exe from that folder. Some antivirus and cloud scanners flag
+  self-unpacking programs; if the packed portable is blocked, use
+  Portable Plain.
+- Home keeps the last completed update result if you close it mid-check
+  and can retry an interrupted check. WayDisk and WayNet carry forward
+  missing settings from older portable copies and report save failures.
+- Release checks verify the selected edition, the packaged files and
+  their hashes. Upload requires a Defender scan of those exact files.

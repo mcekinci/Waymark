@@ -1,0 +1,64 @@
+{
+  "version": "26.06",
+  "latest_known_version": "26.06",
+  "official_download_page": "https://www.7-zip.org/download.html",
+  "license_url": "https://www.7-zip.org/license.txt",
+  "artifacts": {
+    "arm64": {
+      "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-arm64.exe",
+      "sha256": "036a00d478ef81f4b4b85fb37b0f934d558341f3f51aa7d36d2a26454740e625",
+      "bytes": 1589681
+    },
+    "x64": {
+      "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe",
+      "sha256": "9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec",
+      "bytes": 1659704
+    },
+    "x86": {
+      "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606.exe",
+      "sha256": "5e38f80c3752de43887e7a99ad10668c14bf64dcc929a636510b54616ea7dec7",
+      "bytes": 1359350
+    },
+    "source": {
+      "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz",
+      "sha256": "a4e374c8f864f51df48c2cfd0e1413ec3b2ea030deae852d6a655402ebb61ac4",
+      "bytes": 1567328
+    }
+  },
+  "sdk_headers": {
+    "C/7zTypes.h": "126c3ce886391042443fcc82764d26be7aacda2298588c6ec9bb7ce8c7b47732",
+    "C/7zWindows.h": "228be01470e87c8cee44ee2e6c1cc2a431ed26ec3a325edfbaa166b7ef4f492e",
+    "C/Compiler.h": "cfafaa89ba98a7f4f38cc589533fc03facb98ae1176dfe29d58217767ed5f149",
+    "CPP/7zip/Archive/IArchive.h": "a10f38d599dad4926e2f219a577e3b11aa7214d1b4a02fa88ed9c71a5047caec",
+    "CPP/7zip/ICoder.h": "b4983d7423b0f35fb293325000dd328823148f7c14d00e31c6bd8d5af0ed6727",
+    "CPP/7zip/IDecl.h": "12fe252528026ab6676e6ffd94c6cea7af3ebf0df0cc80a142ec526ba6f85ee5",
+    "CPP/7zip/IProgress.h": "ada30dbfd40a0433d2b0bac75dd4fb0e323789292503397d806b39c71281d639",
+    "CPP/7zip/IStream.h": "c0c8f8df90ec555b5fb73658638edcaf2029c684d7e0a341d048008b5b25bd47",
+    "CPP/7zip/PropID.h": "9a818538a047edf80583a479436b49575dd0c18b5ed7148574a24c5b67bfc53d",
+    "CPP/Common/Common0.h": "10710339da1d415fbae04f9555908ba302f95bbf821d3f8970428374c733ca44",
+    "CPP/Common/MyGuidDef.h": "3753ceb20565adb88122e17c673f9656571b048fc5f7d731bab063bbd7a361ca",
+    "CPP/Common/MyInitGuid.h": "a0f5edd2c0b52fe3f24d5d71d415ef62c3fd855513228a6538736db81516540d",
+    "CPP/Common/MyTypes.h": "597c9a1d40430f28295054954c696a683152975967055d799efb0333d74c486d",
+    "CPP/Common/MyUnknown.h": "f48b88ba839907c657aed27b0879e3117a47962136a0f1b0774b68f760588a8c",
+    "CPP/Common/MyWindows.h": "460e2dbf702b7ef78a7bf45c6590cec52fbb1f5863eff09765268b788e85ed53",
+    "CPP/Common/NewHandler.h": "3dbfffb27dccf5d4fb839aa570b984abfdb8656d0cc830e8cdf7446602790a46"
+  },
+  "runtime": {
+    "X64": {
+      "sha256": "500db9eb17f3c21b729ba41dd02ecfe1823da05028c7e4ba129084cc74cc364e",
+      "bytes": 1897984
+    },
+    "X86": {
+      "sha256": "af55cda37bb7c02b9dbc91786e33d2a86095ce83878fe79a820ea9e22ab1e5b1",
+      "bytes": 1312256
+    },
+    "ARM64": {
+      "sha256": "61812c2d4ab562c23d1ab0f39d8e591fe5bbf3bf80318652f5bc3e4e9e0c6611",
+      "bytes": 1752576
+    }
+  },
+  "notices": {
+    "License.txt": "57432b76cbb7e1d8571a6575284ce5eb9e7a4267d6049a0cd29e951dffce980d",
+    "readme.txt": "de4a45e9dcdabfd21e5e0e31e29079998f216db15079217b6160e92b1c151e40"
+  }
+}

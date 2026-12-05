@@ -1,0 +1,29 @@
+Waymark 0.9.7.6 for Windows
+
+- This is the public edition. Free and open source (MIT); third-party
+  components under their own licences, see THIRD-PARTY-NOTICES.txt.
+- Home opens faster on first start. Use the update button to check the
+  current version and see whether a newer release is available.
+- WayMon has a redesigned process view with groups and findings.
+  WayLate has clearer graphs, shows hard page faults by process, and
+  links to WayMon. Use Measure latency in WayMon to open WayLate.
+- WayNet downloads from 54 verified Microsoft Update Catalog packages.
+  Home can offer the driver pack on first start. Keep it on the USB
+  drive for offline work. WayNet downloads drivers without Python.
+- PE Builder is a separate download. Select the matching portable ZIP
+  or release folder in the builder. WaySense runs in reduced mode in PE,
+  and you can choose the CSV logging interval.
+- WayDisk Capture now starts in Waymark PE. It used to stop at its
+  checks because of the PE RAM drive.
+- Windows Recovery can restore the old boot configuration after an
+  interrupted rebuild. WayBSOD links to tools for its suggested checks.
+- WDIAG can compare any two saved burn-in runs before and after a repaste.
+  Enter the room temperature to see thermal resistance when CPU package
+  power is available.
+- WayClean skips files that changed identity since the scan. Preferences
+  retry failed saves, including report-folder changes. Portable working
+  files use the local Waymark folder. Map Network Drive has regression checks.
+- Setup fixes the links and publisher in Installed apps. It asks you to
+  close running tools, and the uninstaller runs from a working copy.
+- The repair guide lists what WayFix can repair. Release uploads require
+  a Defender check of the exact files being uploaded.

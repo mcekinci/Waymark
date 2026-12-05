@@ -1,0 +1,31 @@
+Waymark third-party notices
+
+Copyright (c) 2026 mcekinci (https://github.com/mcekinci)
+
+7-Zip 26.06 archive engine
+The WayFile build uses the SDK interface headers from 7-Zip 26.06 and can load
+the optional 7z.dll. Three public-domain SDK headers have comment-only
+attribution normalization. The versioned distribution licence, including the
+complete BSD and unRAR terms and the LGPL version notice, applies to the
+engine and SDK as described in WaymarkFiles/third_party/7zip-26.06/License.txt.
+Source and licence information: https://www.7-zip.org/download.html
+
+PawnIO
+PawnIO Setup 2.2.0 permits redistribution of the unmodified installer.
+The PawnIO driver source is available under GPL-2.0. The signed MSR modules
+use LGPL-2.1.
+The repository includes the terms in resources/pawnio/COPYING-driver.txt and
+resources/pawnio/COPYING-modules.txt. The staged runtime includes copies
+beside the installer and modules in Apps/Legacy/X64/PawnIO.
+Driver source (bundled by Setup 2.2.0): https://github.com/namazso/PawnIO
+PawnIO Setup 2.2.0 source: https://github.com/namazso/PawnIO.Setup/tree/2.2.0
+PawnIO Modules 0.2.12 source: https://github.com/namazso/PawnIO.Modules/tree/0.2.12
+
+Network driver packages
+The public build includes only Intel network driver packages with documented
+redistribution rights. Drivers/Network/COVERAGE.md lists the packages in each
+build. Any included package carries its licence beside its driver files.
+
+DejaVu Sans and DejaVu Sans Bold
+Full Bitstream Vera and Arev glyph terms: resources/licenses/DejaVu.txt.
+Source: https://dejavu-fonts.github.io/

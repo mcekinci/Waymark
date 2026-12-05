@@ -1,0 +1,145 @@
+{
+  "folder": "X64/Intel-WiFi-24.80.0.2",
+  "source_page": "https://www.intel.com/content/www/us/en/download/18231/intel-wireless-wi-fi-drivers-for-it-admins.html",
+  "download_url": "https://downloadmirror.intel.com/930341/WiFi-24.80.0-Driver64-Win10-Win11.zip",
+  "archive_bytes": 75205598,
+  "archive_sha512": "f21b10f08bfd29b6c89784b1648eda9486c41b0bc29f6c8ffd9a80f37605654d06fed15aa86d362286ce85b6bf36aae9f74eddeb9984a98aa7504f8eba8525e6",
+  "licence": "Intel OBL Distribution (Commercial Use) License, accepted by the user on 22 Nov 2026",
+  "distinct_model_hardware_ids": 874,
+  "adds": "Intel Wi-Fi 7 BE211 and BE213 (PCI\\VEN_8086&DEV_4D40) and the other 24.80 adapters",
+  "native_architecture": "AMD64",
+  "catalogs_signed_by": "Microsoft Windows Hardware Compatibility Publisher",
+  "catalog_signature_valid": true,
+  "files": [
+    {
+      "file": "IntelIhvRouter08.dll",
+      "bytes": 1659560,
+      "sha256": "0f285d7f95fa357279083c83ea957c8a9b87290361f32f38dab8160c7e6c1f1b"
+    },
+    {
+      "file": "IntelIhvRouter10.dll",
+      "bytes": 1659560,
+      "sha256": "eb5511b6e4100cab16f048e99c71dc5091d4fb5febf67139cbcfdbd69a4ede2f"
+    },
+    {
+      "file": "IntelIhvRouter14.dll",
+      "bytes": 1667752,
+      "sha256": "e0cbada2bb5e230bf1724fbbc067752bef613e2aaa02854e553a83328a2c48a4"
+    },
+    {
+      "file": "IntelIhvRouter16.dll",
+      "bytes": 1667752,
+      "sha256": "90777482fc0e337d1f8cf90add984cfc8189f91a071c0fe7d0d1a5c7d137437a"
+    },
+    {
+      "file": "IntelIhvRouter18.dll",
+      "bytes": 1667752,
+      "sha256": "6bb219ac6d46e1487fe53dcf5dba53fbf4cdc50e0257f053805ca176952dc062"
+    },
+    {
+      "file": "IntelIhvRouter20.dll",
+      "bytes": 1667752,
+      "sha256": "59ff24dada4aead2ed164283a039a41c3188c16c91318632e54f0c58aca84153"
+    },
+    {
+      "file": "NETwaw14.sys",
+      "bytes": 5719208,
+      "sha256": "2955c04b16e232cd77280a2d460ed01b95ff4fafe5ad38e31e78870cbbd9d371"
+    },
+    {
+      "file": "NETwaw18.sys",
+      "bytes": 6374056,
+      "sha256": "6275f7d46b693046e95c2acc2954e2ce5e3b8cf746796ca2becd1dc410ff258b"
+    },
+    {
+      "file": "NETwaw20.sys",
+      "bytes": 6471848,
+      "sha256": "5fa7e215daf09a2f94a5e282df9ed850beb72c5a07f37690f8a98a9fb93bb411"
+    },
+    {
+      "file": "Netwfw08.dat",
+      "bytes": 3157816,
+      "sha256": "2b473ab155cd614e07fc290856801a9e8371715d8383c3ad30d2569b8c787162"
+    },
+    {
+      "file": "Netwfw10.dat",
+      "bytes": 15553368,
+      "sha256": "7b2935ecc7a9e4c6fa1c8e21270ebee42531dd64535df471ce98f8f982b1b6e4"
+    },
+    {
+      "file": "Netwfw14.dat",
+      "bytes": 16797584,
+      "sha256": "9bfd642049c2067832a293a24d5781219bf044ddb3930f49dbc2a058706c1de8"
+    },
+    {
+      "file": "Netwfw16.dat",
+      "bytes": 9232552,
+      "sha256": "b9ea82c8f4e1a0d4889b54b6abe18c84d8cb43ea879260ed4f4991bb7be04aec"
+    },
+    {
+      "file": "Netwfw18.dat",
+      "bytes": 38959344,
+      "sha256": "8d3e0dafa0812d2c3ed09f2e1d1a4f1705503821c8c1423afdacc018d317b148"
+    },
+    {
+      "file": "Netwfw20.dat",
+      "bytes": 45040740,
+      "sha256": "40c65ee495a7f4223f90582c5d1b71ea2f8e790fb3796be45587c2d3d23afabb"
+    },
+    {
+      "file": "netwtw08.cat",
+      "bytes": 119118,
+      "sha256": "0f63c3ae26b974b25820b30329bb250cd92f52f5390dfedf32703cecb7c77d8c"
+    },
+    {
+      "file": "Netwtw08.INF",
+      "bytes": 863510,
+      "sha256": "15bd5b38690ce1a47461c9ac54971c528c7eb718c13768528a11279892bcffde"
+    },
+    {
+      "file": "NETwtw08.sys",
+      "bytes": 8949416,
+      "sha256": "ecd45cd3dea8d8970d1d7532ccc4551d54a137a2e8560aeb9ca2d6e462bcecaa"
+    },
+    {
+      "file": "NETwtw10.sys",
+      "bytes": 5308584,
+      "sha256": "40a2b076bbe0b2d5dc20ced5b47b6fe9aab5da599144677ba8ce21468729ab27"
+    },
+    {
+      "file": "NETwtw14.sys",
+      "bytes": 5674664,
+      "sha256": "e83608761d2dc081afeb6c1bb9ac86464f2f086266f9c6dad9dd4a4eda88a2e0"
+    },
+    {
+      "file": "NETwtw16.sys",
+      "bytes": 6045352,
+      "sha256": "13b6d63f49465da5646f2f6b23561f2d861b2182e5f41c363aadf3e7a1b2f8de"
+    },
+    {
+      "file": "NETwtw18.sys",
+      "bytes": 6312104,
+      "sha256": "5b16039d7c617875388b1119e10cfcdbc3b55f69bde90b90764996a8774615b7"
+    },
+    {
+      "file": "NETwtw20.sys",
+      "bytes": 6394536,
+      "sha256": "080dcf9810d1e968267e6f268d119bf1bb1bfa0c8674abd44ff9bc4e4214ed22"
+    },
+    {
+      "file": "netwtw6e.cat",
+      "bytes": 120411,
+      "sha256": "23bf6a0409d0eb1c6c85308f69f408ac439296a3dc753d258abd6f4e84b97506"
+    },
+    {
+      "file": "Netwtw6e.INF",
+      "bytes": 957852,
+      "sha256": "f441ad49534f76cd1fd595b57a1059417f1777316d43339ab01818ff10f48c64"
+    },
+    {
+      "file": "NonIntelLicenses.txt",
+      "bytes": 183343,
+      "sha256": "11f1e56791690b8d429c753c21ca32ba2e11b113113692226b5419671966863f"
+    }
+  ]
+}

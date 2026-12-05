@@ -1,0 +1,36 @@
+#include "publisher_identity.hpp"
+// Version information for Waymark Setup and its uninstaller (file properties, and the name the UAC prompt shows).
+// Keep the numbers equal to WAYMARK_VERSION_TEXT in build_version.hpp; tools\release\release.ps1 compares them.
+#include <winver.h>
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,9,7,7
+ PRODUCTVERSION 0,9,7,7
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "CompanyName", WAYMARK_PUBLISHER_TEXT
+#ifdef WAYMARK_SETUP
+   VALUE "FileDescription", "Waymark Setup"
+   VALUE "OriginalFilename", "Waymark-Setup.exe"
+#else
+   VALUE "FileDescription", "Uninstall Waymark"
+   VALUE "OriginalFilename", "Uninstall Waymark.exe"
+#endif
+   VALUE "FileVersion", "0.9.7.7"
+   VALUE "ProductName", "Waymark"
+   VALUE "ProductVersion", "0.9.7.7"
+   VALUE "LegalCopyright", WAYMARK_PUBLISHER_TEXT
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END

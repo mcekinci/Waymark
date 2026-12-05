@@ -1,0 +1,19 @@
+Waymark 0.9.7.5 for Windows
+
+- This is the public edition. Free and open source (MIT); third-party
+  components under their own licences, see THIRD-PARTY-NOTICES.txt.
+- Home checks for updates on startup. Turn this off in Preferences.
+  The check never installs updates.
+- WayFile replaces the retired file utility. It runs without administrator
+  rights, uses 7-Zip 26.06 and preserves the downloaded-file mark when
+  copying or moving files and when extracting marked archives.
+- WayNet handles imports from long paths. The public release includes
+  no network driver packages.
+- PE builder: separate download. Extract Waymark-PE-Builder-0.9.7.5.zip
+  and select the matching portable ZIP or release folder. The builder uses
+  the Windows ADK and matching WinPE add-on. Use --drivers for local signed drivers,
+  --pawnio for optional CPU temperature support, or --base winre to
+  use a local Windows Recovery Environment image.
+- WayRemove, WayBSOD and WaySense open directly from Home and All tools.
+  Home and the PE Hub drop file carving and lost-partition recovery.
+  Setup removes the retired third-party tools it installed on upgrade.

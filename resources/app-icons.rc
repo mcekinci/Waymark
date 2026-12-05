@@ -1,0 +1,140 @@
+#include "publisher_identity.hpp"
+#include "build_version.hpp"
+#include <windows.h>
+#ifndef WAYMARK_APP_NAME
+#define WAYMARK_APP_NAME "Waymark"
+#endif
+#ifndef WAYMARK_APP_ICON
+#define WAYMARK_APP_ICON "icons/waymark.ico"
+#endif
+1 ICON WAYMARK_APP_ICON
+// WAYMARK_ICON_GALLERY embeds every icon (Home, PE Hub); other programs pass WAYMARK_ICON_<id> for the few they draw.
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_101)
+101 ICON "icons/waymark.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_102)
+102 ICON "icons/files.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_104)
+104 ICON "icons/toolkit.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_105)
+105 ICON "icons/support.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_106)
+106 ICON "icons/network.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_107)
+107 ICON "icons/image.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_108)
+108 ICON "icons/windows.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_109)
+109 ICON "icons/recovery.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_110)
+110 ICON "icons/hardware.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_111)
+111 ICON "icons/crash.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_112)
+112 ICON "icons/configure.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_113)
+113 ICON "icons/startup.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_114)
+114 ICON "icons/analyzer.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_115)
+115 ICON "icons/cleaner.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_116)
+116 ICON "icons/search.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_117)
+117 ICON "icons/profile.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_118)
+118 ICON "icons/shadow.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_119)
+119 ICON "icons/streams.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_120)
+120 ICON "icons/computer.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_121)
+121 ICON "icons/winpe.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_122)
+122 ICON "icons/fixes.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_123)
+123 ICON "icons/events.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_124)
+124 ICON "icons/health.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_125)
+125 ICON "icons/keys.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_126)
+126 ICON "icons/netdrive.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_127)
+127 ICON "icons/identify.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_128)
+128 ICON "icons/pixels.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_129)
+129 ICON "icons/keyboard.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_130)
+130 ICON "icons/registry.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_131)
+131 ICON "icons/partitions.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_132)
+132 ICON "icons/sensors.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_133)
+133 ICON "icons/verify.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_134)
+134 ICON "icons/clone.ico"
+135 ICON "icons/privacy.ico"
+#endif
+#if defined(WAYMARK_ICON_GALLERY) || defined(WAYMARK_ICON_136)
+136 ICON "icons/latency.ico"
+#endif
+
+1 VERSIONINFO
+ FILEVERSION WAYMARK_FILE_VERSION
+ PRODUCTVERSION WAYMARK_FILE_VERSION
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904b0"
+  BEGIN
+   VALUE "CompanyName", WAYMARK_PUBLISHER_TEXT L"\0"
+   VALUE "FileDescription", WAYMARK_APP_NAME "\0"
+   VALUE "FileVersion", WAYMARK_VERSION_TEXT L"\0"
+   VALUE "ProductVersion", WAYMARK_VERSION_TEXT L"\0"
+   VALUE "ProductName", "Waymark\0"
+   VALUE "InternalName", "Waymark\0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END

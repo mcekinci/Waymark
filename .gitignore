@@ -1,0 +1,5 @@
+/build/
+/WaymarkFiles/build/
+/Apps/startup-process/*/build-*/
+__pycache__/
+*.pyc

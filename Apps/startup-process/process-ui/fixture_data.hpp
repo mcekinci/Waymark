@@ -1,0 +1,26 @@
+#pragma once
+#include "controller.hpp"
+#include "process_extras.hpp"
+#include <cmath>
+namespace processes_ui {
+inline Sample syntheticSample(unsigned n){Sample s;s.nowMs=static_cast<std::uint64_t>(n)*1000;s.processors=8;s.topology=1;s.wholeMachine=true;s.frame.state=process_provider::State::Partial;s.frame.enumerationComplete=true;s.frame.identitiesComplete=false;
+ for(unsigned i=0;i<8;++i){process_provider::Entry row;row.pid=100+i;row.snapshotName=i==7?L"Restricted process":i==0?L"Waymark.exe":i==2?L"svch0st.exe":i==5?L"updater.exe":L"Example app "+std::to_wstring(i);row.identity={Knowledge::Known,Identity{row.pid,10000+i},0};const double base=i==6?26000000.0:(i+1)*600000.0,wave=1.0+std::sin(n*0.7+i*1.3);row.times={Knowledge::Known,process_provider::Times{static_cast<std::uint64_t>(n*base+1.2*base*wave+(i==4?((n+1)/12)*32000000.0:0.0)),static_cast<std::uint64_t>(n)*200000,static_cast<std::uint64_t>(n)*10000000},0};row.image={Knowledge::Known,std::wstring(i==2?L"C:\\Profiles\\Technician\\AppData\\Roaming\\":i==5?L"C:\\Profiles\\Technician\\AppData\\Local\\Temp\\upd31\\":L"C:\\Synthetic\\")+row.snapshotName,0};row.memory={Knowledge::Known,process_provider::Memory{(48+i*13+(i==3?n/4:0))*1048576ull},0};row.io={Knowledge::Known,process_provider::Io{n*10,n*3,0,static_cast<std::uint64_t>(65536.0*(i+1)*(n+2.0*(1.0+std::sin(n*0.4+i)))),n*1024ull*(i+1),0},0};if(i==7){row.identity={Knowledge::Denied,{},ERROR_ACCESS_DENIED};row.image={Knowledge::Denied,{},ERROR_ACCESS_DENIED};row.memory={Knowledge::Denied,{},ERROR_ACCESS_DENIED};}s.frame.rows.push_back(row);}
+ s.system.physicalUsed={Knowledge::Known,6ull<<30,0};s.system.physicalTotal={Knowledge::Known,16ull<<30,0};s.system.cpu={Knowledge::Known,18.0+6.0*(1.0+std::sin(n*0.5)),0};s.system.network={extras::NetworkSource::Sampler,s.nowMs,{{0,{static_cast<std::uint64_t>(180000.0*(n+1.5*(1.0+std::sin(n*0.3)))),n*24000ull}}}};return s;
+}
+inline PaneData syntheticDetails(Identity target,Pane pane,const std::shared_ptr<Operation>& operation){PaneData data;data.target=target;data.pane=pane;data.source=L"Synthetic preview data — no host query";data.state=Knowledge::Known;data.sampledMs=1000;data.limit=L"These entries exist only in this preview.";if(operation&&operation->cancelled()){data.state=Knowledge::Stale;data.error=ERROR_CANCELLED;return data;}const auto value=[](const wchar_t* text){return Cell{text,Knowledge::Known,0,false};};
+ if(pane==Pane::Threads){data.columns={L"TID",L"Creation (100ns)",L"Kernel (100ns)",L"User (100ns)",L"Priority"};data.rows.push_back({{value(L"400"),value(L"12000"),value(L"32000"),value(L"54000"),value(L"Normal")},process_core::ThreadIdentity{target,400,12000}});}
+ else if(pane==Pane::Modules){data.columns={L"Module",L"Base address",L"Image bytes",L"Path"};data.rows.push_back({{value(L"Example.dll"),value(L"0x12340000"),value(L"65536"),value(L"C:\\Synthetic\\Example.dll")}, {}});}
+ else if(pane==Pane::Services){data.columns={L"Service key",L"Display name",L"Status",L"Start type",L"Command"};data.rows.push_back({{value(L"ExampleService"),value(L"Example service"),value(L"Running"),value(L"Manual"),{L"C:\\Synthetic\\Example.exe --service",Knowledge::Known,0,true}}, {}});}
+ else if(pane==Pane::Tcp){data.columns={L"Protocol",L"Local endpoint",L"Remote endpoint",L"State"};data.rows.push_back({{value(L"TCP4"),value(L"127.0.0.1:49152"),value(L"127.0.0.1:443"),value(L"Established")}, {}});}
+ else if(pane==Pane::Handles){data.columns={L"Handle value",L"Type",L"Name",L"Attributes",L"Details",L"Capture time (100ns UTC)"};data.rows.push_back({{value(L"0x7"),value(L"Event"),{L"Synthetic event",Knowledge::Known,0,true},value(L"0x2"),value(L"Manual reset; not signaled"),value(L"1000")}, {}});}
+ else if(pane==Pane::Environment){data.columns={L"Name",L"Value"};data.rows.push_back({{value(L"Working directory"),{L"C:\\Synthetic\\",Knowledge::Known,0,true}}, {}});data.rows.push_back({{value(L"EXAMPLE"),{L"Synthetic value",Knowledge::Known,0,true}}, {}});}
+ else{data.state=Knowledge::Unsupported;data.error=ERROR_NOT_SUPPORTED;data.limit=L"This view is not available in the preview.";}return data;
+}
+inline extras::Reading syntheticExtras(unsigned n){extras::Reading r;r.gpuRead=r.netRead=true;r.gpu[104].engine3d=20.0+10.0*std::sin(n*0.3);r.gpu[106].video=35.0;r.net[101].established=12;r.net[101].listening=1;r.net[101].ports={8080};r.net[105].established=3;
+ // Leak counters with a handle leak (104, a finding after about 9 minutes), a window that stops responding for 8 samples every 5 minutes from the 200th (101), and calm pressure.
+ for(DWORD pid=100;pid<108;++pid)r.counts[pid]={400.0+pid,60.0,40.0,80.0+pid};r.counts[104].handles=3000.0+12.0*n;
+ r.windowsRead=true;r.windows[100]=false;r.windows[101]=n%300>=200&&n%300<208;r.pressure={40.0,25.0+10.0*std::sin(n*0.2),4.0};
+ // Crash history: the updater (already flagged) crashed three times; a program that is not running shows only in the report.
+ r.servicesRead=true;r.services[103]=L"ExampleService";r.crashesRead=true;r.crashes[L"updater.exe"]={3,0,L"updcore.dll"};r.crashes[L"photoeditor.exe"]={1,2,L""};return r;}
+inline verdicts::Trust syntheticTrust(const std::wstring& path){if(path.find(L"\\AppData\\")!=std::wstring::npos)return {verdicts::Signed::Unsigned,L""};return {verdicts::Signed::Signed,L"Example Publisher"};}
+}

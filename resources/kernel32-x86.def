@@ -1,0 +1,6 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+ GetProcAddress@8
+ GetModuleHandleW@4
+ GetCommandLineW@0
+ ExitProcess@4

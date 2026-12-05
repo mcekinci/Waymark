@@ -1,0 +1,7 @@
+#include "profile_expansion.hpp"
+#include <userenv.h>
+#include <algorithm>
+#pragma comment(lib,"advapi32.lib")
+namespace startup_owner {
+Expansion profileExpansion(const startup_core::RegistryId& source,const std::wstring& command){using startup_core::State;if(static_cast<unsigned>(source.hive)>1||command.empty()||command.size()>32767||command.find(L'\0')!=command.npos)return {State::Failed,ERROR_INVALID_DATA,{}};HMODULE library=LoadLibraryExW(L"userenv.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);if(!library)return {startup_core::State::Unsupported,GetLastError(),{}};struct Free {HMODULE value;~Free(){FreeLibrary(value);}} free{library};const auto expand=reinterpret_cast<decltype(&ExpandEnvironmentStringsForUserW)>(reinterpret_cast<void*>(GetProcAddress(library,"ExpandEnvironmentStringsForUserW")));if(!expand)return {State::Unsupported,ERROR_PROC_NOT_FOUND,{}};HANDLE token=nullptr;if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_DUPLICATE|TOKEN_IMPERSONATE,&token))return {State::Denied,GetLastError(),{}};struct Close {HANDLE value;~Close(){CloseHandle(value);}} close{token};std::vector<wchar_t> value(32768,L'\xffff');if(!expand(token,command.c_str(),value.data(),static_cast<DWORD>(value.size()))){const auto error=GetLastError();return {error==ERROR_ACCESS_DENIED?State::Denied:State::Failed,error?error:ERROR_GEN_FAILURE,{}};}const auto end=std::find(value.begin(),value.end(),L'\0');if(end==value.end())return {State::Failed,ERROR_INVALID_DATA,{}};return {State::Known,0,std::wstring(value.begin(),end)};}
+}

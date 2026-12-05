@@ -1,0 +1,1 @@
+downloadInformation[0].files[0].url = 'https://catalog.s.download.windowsupdate.com/c/msdownload/update/driver/drvs/2025/11/220110d4-57af-4395-ae5d-870f45dc933c_42dc2a7b96ad4e6c9a0011f3d0e4c98c50d6d20e.cab';
