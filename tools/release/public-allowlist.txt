@@ -532,6 +532,7 @@ src/payload.ld
 src/pe_hub.cpp
 src/pe_keyboard.hpp
 src/pixel_test.hpp
+src/portable_settings.hpp
 src/product_keys.hpp
 src/progress_card.hpp
 src/recovery_applicability.hpp
