@@ -22,38 +22,72 @@ Use **Preferences** to repair portable files or remove the unpacked copy from th
 
 Get the files from the [latest release](https://github.com/mcekinci/Waymark/releases/latest).
 
-- **Setup**: `Waymark-Setup-<version>.exe` installs Waymark like any Windows program.
-- **Portable**: `Waymark-Suite-<version>.zip` holds one `Waymark.exe` that unpacks its
-  tools to `%LOCALAPPDATA%\Waymark` on the PC when it starts.
-- **Portable Plain**: `Waymark-Portable-Plain-<version>.zip` holds the same programs as
-  ordinary files and unpacks nothing. Extract the entire ZIP and start `Waymark.exe`
-  from that folder. Choose it if your antivirus blocks the self-unpacking
-  `Waymark.exe`. Some cloud storage scanners still flag both portable downloads
-  and Setup until the programs are code-signed.
-- **File Manager**: `Waymark-File-Manager-<version>.zip` (WayFile on its own).
-- **PE Builder**: `Waymark-PE-Builder-<version>.zip`, a separate download.
+| Download | Best for |
+|---|---|
+| **Portable**: `Waymark-Suite-<version>.zip` | **Recommended for a USB stick.** One `Waymark.exe` that unpacks its tools to `%LOCALAPPDATA%\Waymark` on the PC you are working on. |
+| **Setup**: `Waymark-Setup-<version>.exe` | **Recommended for the technician's own computer.** Installs Waymark like any Windows program, with Start menu shortcuts and an uninstaller. |
+| **Portable Plain**: `Waymark-Portable-Plain-<version>.zip` | The same programs as ordinary files; unpacks nothing. Extract the entire ZIP and start `Waymark.exe` from that folder. Choose it if your antivirus blocks the self-unpacking `Waymark.exe`. |
+| **File Manager**: `Waymark-File-Manager-<version>.zip` | WayFile on its own. |
+| **PE Builder**: `Waymark-PE-Builder-<version>.zip` | Builds a bootable Waymark PE image (see [Waymark PE](#waymark-pe)). |
 
-Check each download against `SHA256SUMS.txt` in the release folder. The programs are
-not code-signed yet, so Windows SmartScreen may warn on first start.
+Check each download against `SHA256SUMS.txt` in the release. The programs are not
+code-signed yet, so Windows SmartScreen may warn on first start, and some cloud
+storage scanners flag the downloads.
 
 ## Updates
 
-Waymark Home checks for releases when it starts online, up to once every
-24 hours. It sends an anonymous request to GitHub's API with the Waymark
-version in the request header. Waymark sends no cookies, identifiers, or machine data.
+Waymark Home checks for releases when it starts online, up to once every 24 hours.
+It sends an anonymous request to GitHub's API with the Waymark version in the request
+header, and no cookies, identifiers or machine data. Waymark never downloads or
+installs an update by itself: **Open release page** opens GitHub in your browser.
 
-To turn off automatic checks, open **Preferences** and switch off
-**Check for updates automatically**. To check manually, use the update button
-next to **Find a tool**.
-**Open release page** opens GitHub in your browser.
-Waymark never downloads or installs an update automatically. Checks are disabled
-in Waymark PE and WinPE.
+To turn off automatic checks, open **Preferences** and switch off **Check for updates
+automatically**. To check by hand, use the update button next to **Find a tool**.
+Checks are off in Waymark PE.
 
-## Build on Windows
+## Network drivers
 
-Use Visual Studio 2022 Build Tools with the Desktop development with C++
-workload and a Windows SDK, plus Python 3.11 or later. From this directory in
-Command Prompt:
+Public releases ship no bundled drivers. WayNet uses the drivers already in Windows
+and driver packs you build or add yourself:
+
+- **Build offline driver pack** downloads signed drivers directly from the Microsoft
+  Update Catalog. Home can offer this on first start. **Update driver pack** reuses
+  unchanged packages.
+- For a single adapter, WayNet can show exact matches in the Catalog and download the
+  one you choose.
+- **Add drivers...** imports an extracted package folder. A scan validates the
+  signature and matches the hardware; installing is a separate confirmation.
+
+Portable copies save packs in the Waymark-Data folder next to `Waymark.exe` when it is
+writable. Setup installs and read-only media use the local Waymark driver folder.
+
+## Waymark PE
+
+The separate PE Builder download makes a bootable Waymark PE ISO with the matching
+x64 Waymark tools. Today it needs Python 3.11 or later and Microsoft's
+[Windows ADK and WinPE add-on](https://learn.microsoft.com/en-us/windows-hardware/get-started/adk-install)
+on an x64 PC. A one-click builder without Python or the ADK is planned for 0.9.8.
+
+See the [PE Builder instructions](tools/pe/README.md) for the steps, driver packs,
+PawnIO temperatures, building from your own Windows Recovery image and Secure Boot.
+
+## Feedback and contributing
+
+Bug reports, ideas and pull requests are welcome. Share ideas and questions in
+[Discussions](https://github.com/mcekinci/Waymark/discussions). For a bug, open an
+[issue](https://github.com/mcekinci/Waymark/issues) with the Waymark version, the
+Windows version, what you did and what happened. Leave out personal data such as
+user names, serial numbers and Wi-Fi names. For a security problem, especially one
+involving administrator access or disk writes, see [SECURITY.md](SECURITY.md) and
+report it privately instead of in a public issue.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+## Build from source
+
+Use Visual Studio 2022 Build Tools with the Desktop development with C++ workload and
+a Windows SDK, plus Python 3.11 or later for the test and release scripts. From this
+directory in Command Prompt:
 
 ```cmd
 .\build-review-native.cmd X64 "%CD%\build\Review"
@@ -69,80 +103,24 @@ The review build does not need vendor binaries. WayMon source lives in
 `run.cmd amd64 worker` and `run.cmd x86 worker` there before building either UI.
 See [release staging](tools/release/README.md) for optional inputs.
 
-## Drivers and Waymark PE
+### Public driver policy (maintainers)
 
-The source tree contains driver manifests only. Public releases ship no
-bundled drivers. WayNet uses Windows drivers and technician-built packs.
-Set `WAYMARK_PUBLIC_RELEASE=1` when staging a public release. To approve a
-package after confirming the applicable redistribution terms, add its
-exact folder and a filename-to-SHA-256 mapping for every approved file to
-`APPROVED_PACKAGES` in `tools/release/public_drivers.py`. Verify those hashes
-against the actual package and match them in the staging provenance.
+Set `WAYMARK_PUBLIC_RELEASE=1` when staging a public release. To approve a driver
+package after confirming its redistribution terms, add its exact folder and a
+filename-to-SHA-256 mapping for every approved file to `APPROVED_PACKAGES` in
+`tools/release/public_drivers.py`. Verify those hashes against the actual package and
+match them in the staging provenance.
 
-Choose **Build offline driver pack** in WayNet to download signed drivers
-directly from the Microsoft Update Catalog. Waymark Home can offer the same
-download on first start. Use **Update driver pack** to reuse unchanged packages.
-For a single adapter, WayNet can show exact matches in the Catalog inventory
-and download the candidate you choose. Review the result before installing.
-
-Maintainers can use the Python catalog script to list packages and verify and
-extract a CAB downloaded from the Catalog:
+The catalog script lists packages and verifies and extracts a CAB downloaded from the
+Catalog:
 
 ```cmd
 python tools/prepare_network_driver_catalog.py --list
 python tools/prepare_network_driver_catalog.py --cab path\to\driver.cab --output build\driver-pack
 ```
 
-Portable runs save to the launcher's Waymark-Data folder when writable. Setup installs and read-only portable media use the local Waymark driver folder. The PE builder automatically checks these folders for complete x64 Catalog packages.
+## License
 
-
-In WayNet choose **Add drivers...** and select the extracted package folder.
-Scan devices to validate the package signature and match the detected hardware.
-Installation is a separate confirmation.
-
-The separate PE Builder download contains the local builder and matching
-x64 Waymark payload. The builder uses Microsoft WinPE files installed by
-the technician.
-
-On an x64 Windows PC, install Python 3.11 or later, Windows ADK
-**10.1.26100.9457** with **Deployment Tools** and the latest patch, and the
-matching **Windows PE add-on**. Choose a local NTFS output folder with at
-least 8 GiB free. Extract the PE Builder ZIP, open Command Prompt with
-**Run as administrator**, then run the builder. When prompted, select the
-matching portable ZIP or its release folder and enter the output path. [Microsoft ADK and WinPE downloads](https://learn.microsoft.com/en-us/windows-hardware/get-started/adk-install)
-
-```cmd
-"C:\Waymark PE Builder\build-waymark-pe.cmd"
-```
-
-Run with `--check` or `--dry-run` to preview the build without elevation.
-Use repeatable `--drivers <folder>` for your signed x64 driver packs or
-`--drivers waymark` for packages already imported into the WayNet portable
-runtime. `--pawnio` enables supported CPU temperatures in WDIAG using the
-release's optional PawnIO files. `--base winre` uses a copy of your own
-Windows Recovery image, discovered through Windows or supplied with
-`--winre <path>`. Wi-Fi in that mode depends on the image's WLAN
-components and the matching adapter driver.
-
-The script writes `Waymark-PE-<version>-x64.iso`, prints its SHA-256 and
-keeps detailed logs under `%LOCALAPPDATA%\Waymark\Logs\PEBuilder`. See the [PE builder instructions](tools/pe/README.md)
-for command-line input, the Secure Boot option and recovery features that
-depend on the target hardware or offline Windows installation.
-
-## Feedback and contributing
-
-Bug reports, ideas and pull requests are welcome. Share ideas and questions in
-[Discussions](https://github.com/mcekinci/Waymark/discussions). For a bug, open an
-[issue](https://github.com/mcekinci/Waymark/issues) with the Waymark version, the
-Windows version, what you did and what happened. Leave out personal data such as
-user names, serial numbers and Wi-Fi names. For a security problem, especially one
-involving administrator access or disk writes, see [SECURITY.md](SECURITY.md) and
-report it privately instead of in a public issue.
-
-## Authors
-
-- mcekinci (https://github.com/mcekinci)
-
-Copyright (c) 2026 mcekinci (https://github.com/mcekinci)
-
+Free and open source (MIT); third-party components under their own licences, see
+THIRD-PARTY-NOTICES.txt. Copyright (c) 2026 [mcekinci](https://github.com/mcekinci).
 See [LICENSE](LICENSE) and [NOTICE](NOTICE).

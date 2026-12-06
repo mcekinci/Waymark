@@ -16,7 +16,7 @@ private way to share them can be arranged.
 ## Pull requests
 
 - Keep each pull request to one change, and explain what it fixes.
-- Build both x64 and x86 as described in the README under "Build on Windows".
+- Build both x64 and x86 as described in the README under "Build from source".
 - Run the tests for the tool you changed.
 - Waymark is native Win32 C++ with no runtime to install. Do not add .NET, Python
   or other runtime dependencies to programs a technician runs.
