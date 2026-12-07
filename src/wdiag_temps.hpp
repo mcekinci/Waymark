@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include "drive_health.hpp"
+#include "secure_launch.hpp"
 #pragma comment(lib,"bcrypt.lib")
 #pragma comment(lib,"gdi32.lib")
 #pragma comment(lib,"advapi32.lib")
@@ -81,9 +82,9 @@ inline bool succeeded(DWORD code){return code==ERROR_SUCCESS||code==ERROR_SUCCES
 // locked from the check until the setup has finished, so the checked file is the one that runs.
 inline std::string expected=SetupSha256; // tests point it at a stand-in file
 inline DWORD runSetup(const std::wstring& at,const wchar_t* verb,DWORD timeout){const auto setup=at+L"PawnIO_setup.exe";
- HANDLE lock=lockedRead(setup);if(lock==INVALID_HANDLE_VALUE)return ERROR_INVALID_IMAGE_HASH;
- const bool same=sha256(lock)==expected;const DWORD code=same?launch(L"\""+setup+L"\" "+verb+L" -silent",timeout):ERROR_INVALID_IMAGE_HASH;
- CloseHandle(lock);return code;}
+ secure_launch::Pin held;
+ if(!held.open(setup)||sha256(held.file.value)!=expected)return ERROR_INVALID_IMAGE_HASH;
+ return launch(L"\""+held.path+L"\" "+verb+L" -silent",timeout);}
 inline std::wstring said(DWORD code){
  if(code==ERROR_INVALID_IMAGE_HASH)return L"the PawnIO setup beside WDIAG is missing or not the expected file";
  if(code==WAIT_TIMEOUT)return L"the PawnIO setup did not finish within two minutes";

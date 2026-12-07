@@ -28,7 +28,7 @@ namespace tempclean {
 struct Location{unsigned id;const wchar_t*name;std::wstring path;bool recycleBin=false;bool defaultOn=true;std::wstring note={};}; // note: why path is empty when the folder it hangs on was not trusted
 // The four folders every location hangs on. They never come from environment text (HKCU\Environment is writable by a standard user, and an elevated run inherits it).
 struct Anchors{std::wstring profile,localAppData,windows,programData;};
-struct FileIdentity{FILE_ID_INFO info{};bool valid=false;};
+struct FileIdentity{FILE_ID_INFO info{};LONGLONG size=0,lastWrite=0;bool valid=false;};
 struct Found{std::wstring path;ULONGLONG bytes;ULONGLONG items=1;FileIdentity identity={};}; // items: Recycle Bin entries behind a drive row
 // roots: one entry per part of Location.path, the part's resolved real path as it was at scan time ("" = skipped or not there). clean() refuses a part whose
 // root no longer resolves to the same place. notes: parts skipped on purpose ("skipped: folder is a link: ...").
@@ -61,7 +61,7 @@ inline DWORD resolve(const std::wstring&path,std::wstring&out){HANDLE h=CreateFi
 // Write-attributes is only needed by the old read-only fallback in dispose(): a file whose ACL allows delete but not
 // attribute changes is opened again without it.
 inline DWORD open(const std::wstring&path,HANDLE&h){for(const DWORD access:{DWORD(DELETE|FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES),DWORD(DELETE|FILE_READ_ATTRIBUTES)}){
-  h=CreateFileW(lng(path).c_str(),access,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr);
+  h=CreateFileW(lng(path).c_str(),access,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr);
   if(h!=INVALID_HANDLE_VALUE)return 0;if(GetLastError()!=ERROR_ACCESS_DENIED)break;}
  return GetLastError();}
 inline DWORD identity(HANDLE h,FileIdentity& id){
@@ -69,6 +69,11 @@ inline DWORD identity(HANDLE h,FileIdentity& id){
  if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&attrs,sizeof(attrs)))return GetLastError();
  if(attrs.FileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))return ERROR_INVALID_NAME;
  if(!GetFileInformationByHandleEx(h,FileIdInfo,&id.info,sizeof(id.info)))return GetLastError();
+ FILE_STANDARD_INFO size{};
+ FILE_BASIC_INFO time{};
+ if(!GetFileInformationByHandleEx(h,FileStandardInfo,&size,sizeof(size))||
+    !GetFileInformationByHandleEx(h,FileBasicInfo,&time,sizeof(time)))return GetLastError();
+ id.size=size.EndOfFile.QuadPart;id.lastWrite=time.LastWriteTime.QuadPart;
  id.valid=true;return 0;
 }
 inline void scanIdentity(const std::wstring& path,FileIdentity& id){
@@ -93,7 +98,7 @@ inline HRESULT recycleEmpty(const std::wstring&drive,DWORD flags){return SHEmpty
 // ---- in-memory fake ----
 namespace fake {
 inline Anchors&anchors(){static Anchors a;return a;}
-struct Node{DWORD attrs=FILE_ATTRIBUTE_NORMAL;ULONGLONG size=0;bool inUse=false;ULONGLONG id=0;};
+struct Node{DWORD attrs=FILE_ATTRIBUTE_NORMAL;ULONGLONG size=0;bool inUse=false;ULONGLONG id=0;LONGLONG lastWrite=0;};
 inline std::map<std::wstring,Node>&nodes(){static std::map<std::wstring,Node> m;return m;}                 // path -> file or folder
 inline std::map<std::wstring,std::wstring>&env(){static std::map<std::wstring,std::wstring> m;return m;}
 inline std::vector<std::wstring>&drives(){static std::vector<std::wstring> v;return v;}                    // fixed drives
@@ -121,7 +126,7 @@ inline DWORD attrs(const std::wstring&path,DWORD&a){auto n=nodes().find(path);if
 inline DWORD open(const std::wstring&path,HANDLE&h){auto n=nodes().find(path);if(n==nodes().end())return ERROR_FILE_NOT_FOUND;if(n->second.inUse)return ERROR_SHARING_VIOLATION;static ULONG_PTR next=0;handles()[++next]=path;h=reinterpret_cast<HANDLE>(next);return 0;}
 inline void scanIdentity(const std::wstring& path,FileIdentity& id){
  const auto n=nodes().find(path);if(n==nodes().end()||(n->second.attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))return;
- id.info.VolumeSerialNumber=1;std::memcpy(id.info.FileId.Identifier,&n->second.id,sizeof(n->second.id));id.valid=true;
+ id.info.VolumeSerialNumber=1;std::memcpy(id.info.FileId.Identifier,&n->second.id,sizeof(n->second.id));id.size=LONGLONG(n->second.size);id.lastWrite=n->second.lastWrite;id.valid=true;
 }
 inline DWORD identity(HANDLE h,FileIdentity& id){
  const auto handle=handles().find(reinterpret_cast<ULONG_PTR>(h));if(handle==handles().end())return ERROR_INVALID_HANDLE;
@@ -247,7 +252,7 @@ inline Scan scan(const Location&l){Scan s{l.id,{},0,0,0};
   while(!todo.empty()){const auto dir=todo.back();todo.pop_back();std::vector<Entry> es;const DWORD e=TC_SYS_LIST(dir,pat,es);
    if(e&&e!=ERROR_FILE_NOT_FOUND&&e!=ERROR_PATH_NOT_FOUND&&!s.error)s.error=e;
    for(auto&x:es){if(x.attrs&FILE_ATTRIBUTE_REPARSE_POINT)continue;const auto p=dir+L"\\"+x.name;
-    if(x.attrs&FILE_ATTRIBUTE_DIRECTORY){if(recurse)todo.push_back(p);}else{Found file{p,x.size};TC_SYS_NS::scanIdentity(p,file.identity);s.files.push_back(std::move(file));s.bytes+=x.size;++s.count;}}}}
+    if(x.attrs&FILE_ATTRIBUTE_DIRECTORY){if(recurse)todo.push_back(p);}else{Found file{p,x.size};TC_SYS_NS::scanIdentity(p,file.identity);if(file.identity.valid)file.bytes=ULONGLONG(file.identity.size);s.bytes+=file.bytes;s.files.push_back(std::move(file));++s.count;}}}}
  return s;}
 
 // ---- clean ----
@@ -259,7 +264,8 @@ inline DWORD removeIn(const std::wstring&path,const std::wstring&root,const File
  if(!e&&!inside(plain(fin),root))e=ERROR_INVALID_NAME;
  if(!e&&expected){
   FileIdentity current;e=TC_SYS_NS::identity(h,current);
-  if(!e&&(!expected->valid||current.info.VolumeSerialNumber!=expected->info.VolumeSerialNumber||
+  if(!e&&(!expected->valid||current.size!=expected->size||current.lastWrite!=expected->lastWrite||
+          current.info.VolumeSerialNumber!=expected->info.VolumeSerialNumber||
           std::memcmp(current.info.FileId.Identifier,expected->info.FileId.Identifier,sizeof(current.info.FileId.Identifier))))
    e=ERROR_REVISION_MISMATCH;
  }

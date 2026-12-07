@@ -2,7 +2,7 @@
 setlocal EnableDelayedExpansion
 if /I "%~1"=="arm64" goto arm64
 if /I not "%~1"=="amd64" if /I not "%~1"=="x86" exit /b 2
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" %1 >nul
+call "%~dp0..\..\..\tools\vcvars.cmd" %1 >nul
 if not "%errorlevel%"=="0" exit /b 1
 cd /d "%~dp0"
 if not exist "build-%1" mkdir "build-%1"

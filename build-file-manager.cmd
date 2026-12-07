@@ -6,7 +6,7 @@ if /i "%ARCH%"=="X64" (set "VCARCH=amd64") else if /i "%ARCH%"=="X86" (set "VCAR
 if /i "%ARCH%"=="ARM64" (
  call tools\init-arm64-build.cmd
 ) else (
- call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" %VCARCH% >nul
+ call "%~dp0tools\vcvars.cmd" %VCARCH% >nul
 )
 if errorlevel 1 exit /b 1
 set "OUT=%CD%\build\Explorer\%ARCH%"

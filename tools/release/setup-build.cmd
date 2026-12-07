@@ -9,7 +9,7 @@ set "OUT=%~1\"
 set "PAY=%~2"
 set "ROOTF=%CD:\=/%"
 set "OUTF=%OUT:\=/%"
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x86 >nul || exit /b 1
+call "%~dp0..\vcvars.cmd" x86 >nul || exit /b 1
 call "%~dp0build-identity.cmd" || exit /b 1
 set "CL_FLAGS=%WAYMARK_IDENTITY_CL% /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /wd4191 /I %PAY%"
 > "%OUT%icon.rc" echo 1 ICON "%ROOTF%/resources/icons/waymark.ico"

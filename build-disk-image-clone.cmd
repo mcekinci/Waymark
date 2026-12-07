@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 set "IMAGEARCH=%~1"
 if /i "%IMAGEARCH%"=="X64" (set "VCARCH=amd64") else if /i "%IMAGEARCH%"=="X86" (set "VCARCH=x86") else (exit /b 2)
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" %VCARCH% >nul
+call "%~dp0tools\vcvars.cmd" %VCARCH% >nul
 if errorlevel 1 exit /b 1
 if not exist "build\RepairUI\Apps\Support\%IMAGEARCH%" mkdir "build\RepairUI\Apps\Support\%IMAGEARCH%"
 if not exist "build\%IMAGEARCH%" mkdir "build\%IMAGEARCH%"

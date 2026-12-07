@@ -93,7 +93,7 @@ struct App {
  std::vector<const Driver*> table;bool preview=false,syncingSelection=false;std::int64_t began=0,ended=0;double length=300.0,wakeNow=-1.0;
  std::wstring message;ULONGLONG messageUntil=0,lastHealth=0;
  std::array<HWND,3> evidenceButtons{};
- HWND faultHeading=nullptr,faultProcesses=nullptr,faultLink=nullptr;
+ HWND faultHeading=nullptr,faultProcesses=nullptr,faultLink=nullptr,driveLink=nullptr;
  HardFaultSummary faults;
  std::wstring wayMon;
  std::array<std::optional<Evidence>,3> evidence;
@@ -626,6 +626,7 @@ void layout(){
  ui::place(app.faultHeading,pad+12,faultTop,cardW-24,20);
  ui::place(app.faultProcesses,pad+12,faultTop+23,cardW-28-linkWidth,120);
  ui::place(app.faultLink,pad+cardW-linkWidth-8,faultTop+27,linkWidth,20);
+ ui::place(app.driveLink,pad+cardW-linkWidth-8,faultTop+5,linkWidth,20);
  const int rx=wide?w-pad-rail:pad,ry=wide?top:top+cardH+10,rw=wide?rail:w-2*pad,rh=wide?bottom-top:bottom-(top+cardH+10);ui::card(app.window,rx,ry,rw,rh);ui::place(app.advice,rx+14,ry+12,rw-28,std::max(1,rh-24));
  const int room=cardW-16-MulDiv(ui::scrollbarWidth(app.list),96,static_cast<int>(ui::dpi))-6;int widths[ColumnCount]={0,room>=700?200:0,170,84,70,90};int used=0;for(int i:widths)used+=i;widths[DriverColumn]=std::max(150,room-used);
  for(int i=0;i<ColumnCount;++i)ListView_SetColumnWidth(app.list,i,ui::d(widths[i]));ui::laidOut(app.window);
@@ -927,6 +928,9 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   app.faultLink=CreateWindowExW(0,WC_LINK,L"<a>Open in WayMon</a>",WS_CHILD|WS_TABSTOP|LWS_TRANSPARENT,
    0,0,1,1,w,nullptr,nullptr,nullptr);
   SendMessageW(app.faultLink,WM_SETFONT,reinterpret_cast<WPARAM>(ui::captionFont),FALSE);
+  app.driveLink=CreateWindowExW(0,WC_LINK,L"<a>Drive Health</a>",WS_CHILD|WS_VISIBLE|WS_TABSTOP|LWS_TRANSPARENT,
+       0,0,1,1,w,nullptr,GetModuleHandleW(nullptr),nullptr);
+  SendMessageW(app.driveLink,WM_SETFONT,reinterpret_cast<WPARAM>(ui::captionFont),FALSE);
   app.save=ui::button(w,L"Save report",idSave);app.mark=ui::button(w,L"Mark symptom",idMark);app.close=ui::button(w,L"Close",idClose);
   for(auto [slot,id]:{std::pair<HWND*,int>{&app.status,idStatus},{&app.loss,idLoss}}){*slot=ui::text(w,L"",id,ui::captionFont,SS_CENTERIMAGE|SS_ENDELLIPSIS);ui::secondary(*slot);}
   EnableWindow(app.save,FALSE);EnableWindow(app.mark,FALSE);
@@ -941,6 +945,10 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   if(id==idGraph){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawGraph(q->hDC,q->rcItem);});return TRUE;}if(id==idAdvice){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawAdvice(q->hDC,q->rcItem);});return TRUE;}
   if(ui::drawButton(b))return TRUE;break;}
  case WM_NOTIFY:{auto header=reinterpret_cast<NMHDR*>(b);
+  if(header->hwndFrom==app.driveLink&&(header->code==NM_CLICK||header->code==NM_RETURN)){
+   if(!app.preview)tool_links::open(w,tool_links::path(L"Support",L"WaymarkDiskImageClone.exe"),L"--drive-health",L"Drive Health");
+   return 0;
+  }
   if(header->hwndFrom==app.faultLink&&(header->code==NM_CLICK||header->code==NM_RETURN)){
    if(const auto* row=focusedFault();!app.preview&&row&&row->process.created){
     const auto args=home::inspectArguments(row->process);

@@ -12,7 +12,7 @@ if not "%WAYMARK_PUBLIC_RELEASE%"=="1" if exist "src\private\system_overview.cpp
  set "OVERVIEW_DEFINITION=/DWAYMARK_SYSTEM_OVERVIEW"
  set "OVERVIEW_SOURCE=src\private\system_overview.cpp"
 )
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" %VCARCH% >nul
+call "%~dp0..\vcvars.cmd" %VCARCH% >nul
 if errorlevel 1 exit /b 1
 set "FILE_OUT=%~2"
 where cl >nul 2>nul

@@ -6,7 +6,7 @@ if not exist "%~f1\" exit /b 1
 if "%~2"=="" exit /b 1
 set "WAYMARK_HUB_WORK=%~f1"
 set "WAYMARK_HUB_OUTPUT=%~f2"
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" amd64 >nul
+call "%~dp0..\vcvars.cmd" amd64 >nul
 if errorlevel 1 exit /b 1
 cd /d "%~dp0..\.."
 call tools\release\build-identity.cmd

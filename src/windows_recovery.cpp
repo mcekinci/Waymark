@@ -70,30 +70,13 @@ struct NativeFS:FileSystem {
   const auto path=L"\\\\.\\PhysicalDrive"+std::to_wstring(number);
   h=CreateFileW(path.c_str(),0,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);
   if(h==INVALID_HANDLE_VALUE)return false;
-  STORAGE_DEVICE_NUMBER device{};
-  STORAGE_PROPERTY_QUERY query{};query.PropertyId=StorageDeviceProperty;query.QueryType=PropertyStandardQuery;
-  alignas(STORAGE_DEVICE_DESCRIPTOR) BYTE storage[4096]{};
-  DISK_GEOMETRY_EX geometry{};
-  const bool ok=DeviceIoControl(h,IOCTL_STORAGE_GET_DEVICE_NUMBER,nullptr,0,&device,sizeof(device),&got,nullptr)&&
-   got>=sizeof(device)&&device.DeviceType==FILE_DEVICE_DISK&&device.DeviceNumber==number&&
-   DeviceIoControl(h,IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,nullptr,0,&geometry,sizeof(geometry),&got,nullptr)&&
-   got>=FIELD_OFFSET(DISK_GEOMETRY_EX,Data)&&geometry.DiskSize.QuadPart>0&&
-   DeviceIoControl(h,IOCTL_STORAGE_QUERY_PROPERTY,&query,sizeof(query),storage,sizeof(storage),&got,nullptr);
-  CloseHandle(h);
-  if(!ok||got<FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR,RawDeviceProperties))return false;
-  const auto* descriptor=reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(storage);
-  const auto offset=descriptor->SerialNumberOffset;
-  if(!offset||offset>=got)return false;
-  const auto* serial=reinterpret_cast<const char*>(storage+offset);
-  const auto size=strnlen_s(serial,got-offset);
-  if(!size||size==got-offset)return false;
-  std::string serialValue(serial,size);
-  const auto begin=serialValue.find_first_not_of(' ');
-  if(begin==serialValue.npos)return false;
-  serialValue=serialValue.substr(begin,serialValue.find_last_not_of(' ')-begin+1);
-  identity={number,static_cast<unsigned long long>(geometry.DiskSize.QuadPart),std::move(serialValue)};
-  error.clear();
-  return true;
+  const bool checked=RecoveryReadDiskIdentity(h,number,identity);CloseHandle(h);
+  if(checked)error.clear();
+  return checked;
+ }
+ bool ReadBootCodeIdentity(const std::wstring& root,BootCodeIdentity& identity)override{
+  RecoveryBootCodeTarget target(root);
+  return target.read(root,identity);
  }
  bool Canonical(const std::wstring& p,std::wstring& out)override{std::vector<wchar_t>b(32768);DWORD n=GetFullPathNameW(p.c_str(),(DWORD)b.size(),b.data(),nullptr);if(!n||n>=b.size())return false;out.assign(b.data(),n);return true;}
  bool MissingDirectory(const std::wstring&p)override{if(GetFileAttributesW(p.c_str())!=INVALID_FILE_ATTRIBUTES)return false;const auto e=GetLastError();return e==ERROR_FILE_NOT_FOUND||e==ERROR_PATH_NOT_FOUND;}

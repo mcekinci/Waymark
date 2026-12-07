@@ -20,6 +20,7 @@
 #include <cctype>
 #include <cwctype>
 #include "native_ui.hpp"
+#include "tool_links.hpp"
 #include "grouped_list.hpp"
 #include "network_filter.hpp"
 #include "network_windows.hpp"
@@ -401,8 +402,13 @@ static void pollImport(HWND w){
 }
 
 static void addCell(int row,int column,const std::wstring& text){ListView_SetItemText(listBox,row,column,const_cast<wchar_t*>(text.c_str()));}
+static std::uint64_t linkedDriver=0;
 static void renderRows(int selection=-1){rendering=true;SendMessageW(listBox,WM_SETREDRAW,FALSE,0);ListView_DeleteAllItems(listBox);rows.clear();unsigned problems=0,eligible=0,hidden=0;size_t matchIndex=0;const bool pe=peSession();
- for(size_t d=0;d<inventory.devices.size();++d){auto& device=inventory.devices[d];if(device.problem)++problems;if(onlyProblems&&!device.problem)continue;if(!showVirtual&&!device.problem&&network_filter::virtualAdapter(device.name)){++hidden;continue;}
+ for(size_t d=0;d<inventory.devices.size();++d){auto& device=inventory.devices[d];if(device.problem)++problems;
+  const bool arrived=linkedDriver&&tool_links::identity(device.driver.file)==linkedDriver;
+  if(arrived&&selection<0){selection=static_cast<int>(rows.size());linkedDriver=0;}
+  if(!arrived&&onlyProblems&&!device.problem)continue;
+  if(!arrived&&!showVirtual&&!device.problem&&network_filter::virtualAdapter(device.name)){++hidden;continue;}
   while(matchIndex<inventory.matches.size()&&inventory.matches[matchIndex].device<d)++matchIndex;
   const size_t firstMatch=matchIndex;
   auto add=[&](int m){VisibleRow row{d,m};LVITEMW item{};item.mask=LVIF_TEXT;item.iItem=(int)rows.size();item.pszText=const_cast<wchar_t*>(device.name.empty()?L"Unclassified device":device.name.c_str());int at=ListView_InsertItem(listBox,&item);rows.push_back(row);addCell(at,1,device.problem==CM_PROB_DISABLED?L"Disabled":device.problem?L"Problem":L"OK");if(m>=0){auto& match=inventory.matches[(size_t)m];auto& package=inventory.packages[match.package];const bool allowed=!package.healthyCompatible||!pe;addCell(at,2,device.driver.version.empty()?L"—":device.driver.version);addCell(at,4,package.origin.empty()?L"Windows":package.origin);addCell(at,3,!inventory.complete?L"Stale":allowed?L"Needs driver":L"Blocked");if(inventory.complete&&allowed)++eligible;}else{
@@ -596,8 +602,7 @@ static DWORD WINAPI deviceWorker(LPVOID context){
  }catch(...){job.result.error=ERROR_GEN_FAILURE;job.result.step=L"The installation stopped";}
  // SetupCopyOEMInf stages the complete package in the Driver Store before installation.
  job.snapshot.reset();
- /* compare with the INF Windows now reports (oemNN.inf), not the package's own file name: reinstalling the same driver must not overwrite the real previous one */
- if(!job.result.error)job.undoSaved=net_windows::saveUndo(job.instance,job.before,job.result.installed,job.restoring);
+ job.undoSaved=job.result.undoSaved;
  return job.result.error;}
 static bool confirmRollback(HWND w,const std::wstring& adapter,const std::wstring& previous){
  const auto content=L"Adapter: "+adapter+L"\nPrevious driver: "+previous+L"\n\nOnly this adapter is changed. If that driver was not working, its problem returns.";
@@ -650,8 +655,22 @@ static bool openInstallTool(HWND w){
  if(ui::ask(w,L"WayNet",L"Open WayNet to install a driver?",
    L"Windows will ask for administrator access. Review the adapter and choose the driver again in WayNet.",
    L"",{IDYES,L"Open WayNet"},L"Cancel")==IDYES){
-  const auto result=reinterpret_cast<INT_PTR>(ShellExecuteW(w,L"open",waynet.c_str(),nullptr,nullptr,SW_SHOWNORMAL));
-  if(result<=32)tell(w,TD_INFORMATION_ICON,L"WayNet did not open",L"Use Waymark Home to open WayNet when you are ready to install.");
+  std::vector<secure_launch::Pin> held;
+  std::wstring image;
+  if (!checked_tools::pin(checked_tools::root(),waynet.wstring(),held,image)) {
+   const auto warning=checked_tools::blocked(L"WayNet");
+   tell(w,TD_ERROR_ICON,L"WayNet did not open",warning.c_str());
+  } else {
+   SHELLEXECUTEINFOW request{sizeof(request)};
+   request.hwnd=w;
+   request.fMask=SEE_MASK_NOASYNC|SEE_MASK_NOCLOSEPROCESS|SEE_MASK_FLAG_NO_UI;
+   request.lpVerb=L"open";
+   request.lpFile=image.c_str();
+   request.nShow=SW_SHOWNORMAL;
+   const bool opened=ShellExecuteExW(&request)!=FALSE;
+   if(request.hProcess)CloseHandle(request.hProcess);
+   if(!opened)tell(w,TD_INFORMATION_ICON,L"WayNet did not open",L"Use Waymark Home to open WayNet when you are ready to install.");
+  }
  }
  return true;
 }
@@ -1182,14 +1201,64 @@ static void windowsDriverTests(bool fixturesOnly){
  wchar_t temp[MAX_PATH]{};GetTempPathW(MAX_PATH,temp);const auto base=fs::path(temp)/(L"Waymark-netundo-"+std::to_wstring(GetCurrentProcessId()));fs::create_directories(base);
  wchar_t saved[32768]{};const DWORD had=GetEnvironmentVariableW(L"LOCALAPPDATA",saved,32768);SetEnvironmentVariableW(L"LOCALAPPDATA",base.c_str());
  const std::wstring device=L"PCI\\VEN_1814&DEV_3290&SUBSYS_18EC103C&REV_00\\4&1A2B&0&00E4";
- need(nw::saveUndo(device,L"oem12.inf",L"oem34.inf",false)&&nw::previous(device,L"OEM34.INF")==L"oem12.inf","previous driver is tied to the installed INF");
+ need(nw::remember(device,L"oem34.inf",L"oem12.inf")&&nw::previous(device,L"OEM34.INF")==L"oem12.inf","previous driver is tied to the installed INF");
  need(nw::previous(device,L"oem56.inf").empty(),"a newer Windows driver cannot roll back to the older record");
- need(nw::saveUndo(device,L"oem34.inf",L"oem34.inf",false)&&nw::previous(device,L"oem34.inf")==L"oem12.inf","reinstalling retains the genuine rollback");
- need(!nw::saveUndo(device,L"oem34.inf",L"oem12.inf",true)&&nw::previous(device,L"oem34.inf").empty(),"a roll back clears its record");
- need(WritePrivateProfileStringW(L"Previous",device.c_str(),L"oem12.inf",nw::undoFile().c_str())&&nw::previous(device,L"oem34.inf").empty(),"legacy rollback records lack an installed INF and are ignored");
- need(!nw::remember(device,L"oem34.inf",L"..\\..\\elsewhere.inf"),"a record cannot point outside Windows\\INF");
- need(nw::saveUndo(device,L"oem12.inf",L"oem34.inf",false)&&!nw::saveUndo(device,L"oem34.inf",L"",false)&&nw::previous(device,L"").empty()&&nw::previous(device,L"oem34.inf")==L"oem12.inf","an unknown installed INF hides but preserves the rollback record");
- need(!nw::saveUndo(device,L"",L"oem34.inf",false)&&nw::previous(device,L"oem34.inf").empty(),"first install cannot offer rollback");
+ {
+  nw::AdapterLock first(device);
+  bool blocksSame=false,allowsOther=false;
+  std::thread competing([&]{
+   nw::AdapterLock same(nw::lower(device)),other(device+L"-other");
+   blocksSame=!same.acquired;allowsOther=other.acquired;
+  });
+  competing.join();
+  need(first.acquired&&blocksSame&&allowsOther,"adapter binds are serialized independently of case");
+ }
+ constexpr auto staged=L"oem56.inf",current=L"oem34.inf",prior=L"oem12.inf";
+ const auto eligible=[] {return true;};
+ const auto observed=[](const wchar_t* inf,bool readable=true){
+  nw::Installed info;info.inf=inf;info.infReadable=readable;return info;
+ };
+ int binds=0;
+ const auto neverBind=[&](BOOL&){++binds;return DWORD(ERROR_SUCCESS);};
+ const auto knownCurrent=[&]{return observed(current);};
+ int checks=0;
+ auto changed=nw::bindReviewed(device,staged,current,false,[&]{return ++checks==1;},neverBind,knownCurrent);
+ need(changed.error==ERROR_REQUEST_ABORTED&&!binds&&checks==2&&nw::previous(device,current)==prior,
+      "a changed adapter after the rollback write blocks the bind and keeps the current rollback");
+ const auto blocked=base/L"not-a-folder";{std::ofstream file(blocked);file<<"fixture";}
+ SetEnvironmentVariableW(L"LOCALAPPDATA",blocked.c_str());
+ auto unsaved=nw::bindReviewed(device,staged,current,false,eligible,neverBind,knownCurrent);
+ SetEnvironmentVariableW(L"LOCALAPPDATA",base.c_str());
+ need(unsaved.error==ERROR_WRITE_FAULT&&!binds&&nw::previous(device,current)==prior,
+      "a failed rollback write blocks the bind");
+ const auto failBind=[&](BOOL&){
+  ++binds;
+  need(nw::previous(device,current)==prior&&nw::previous(device,staged)==current,
+       "both rollback choices were saved before Windows could bind");
+  return DWORD(ERROR_GEN_FAILURE);
+ };
+ const auto knownFailure=nw::bindReviewed(device,staged,current,false,eligible,failBind,knownCurrent);
+ need(knownFailure.error==ERROR_GEN_FAILURE&&binds==1&&nw::previous(device,current)==prior&&
+      nw::previous(device,staged).empty(),"a failed bind preserves the observed driver's rollback");
+ const auto unknownFailure=nw::bindReviewed(device,staged,current,false,eligible,failBind,[&]{return observed(L"",false);});
+ need(unknownFailure.error==ERROR_GEN_FAILURE&&binds==2&&nw::previous(device,current)==prior&&
+      nw::previous(device,staged)==current,"an indeterminate bind retains both possible rollback records");
+ const auto newDriver=nw::bindReviewed(device,staged,current,false,eligible,neverBind,[&]{return observed(staged);});
+ need(!newDriver.error&&newDriver.undoSaved&&nw::previous(device,staged)==current&&nw::previous(device,current).empty(),
+      "a completed repair retains one rollback step for the new driver");
+ const auto reinstall=nw::bindReviewed(device,staged,staged,false,eligible,neverBind,[&]{return observed(staged);});
+ need(!reinstall.error&&reinstall.undoSaved&&nw::previous(device,staged)==current,"a same-INF reinstall retains the genuine rollback");
+ const auto failedRestore=nw::bindReviewed(device,current,staged,true,eligible,
+  [](BOOL&){return DWORD(ERROR_GEN_FAILURE);},[&]{return observed(staged);});
+ need(failedRestore.error==ERROR_GEN_FAILURE&&nw::previous(device,staged)==current,"a failed restore keeps its record");
+ const auto restored=nw::bindReviewed(device,current,staged,true,eligible,neverBind,knownCurrent);
+ need(!restored.error&&nw::previous(device,staged).empty(),"a confirmed restore clears its record");
+ need(WritePrivateProfileStringW(L"Previous",device.c_str(),prior,nw::undoFile().c_str())&&nw::previous(device,current).empty(),
+      "legacy unbound rollback records are ignored");
+ need(!nw::remember(device,current,L"..\\..\\elsewhere.inf"),"a record cannot point outside Windows\\INF");
+ need(nw::remember(device,current,prior)&&nw::previous(device,L"").empty(),"an unknown installed INF hides the rollback record");
+ const auto firstInstall=nw::bindReviewed(device,current,L"",false,eligible,neverBind,knownCurrent);
+ need(!firstInstall.error&&!firstInstall.undoSaved&&nw::previous(device,current).empty(),"first install clears stale rollback");
  {std::ofstream f(base/L"bt.inf");f<<"[Version]\nSignature = \"$WINDOWS NT$\"\nClass = Bluetooth\nClassGuid = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\n";}need(nw::netInf((base/L"bt.inf").c_str()),"Add drivers finds Bluetooth packages");
  {std::ofstream f(base/L"media.inf");f<<"[Version]\nSignature = \"$WINDOWS NT$\"\nClass = Media\nClassGuid = {4d36e96c-e325-11ce-bfc1-08002be10318}\n; Class=Net (comment from a sample)\n";}need(!nw::netInf((base/L"media.inf").c_str()),"a comment naming Class=Net does not make a media package a network package");
  {std::ofstream f(base/L"svc.inf");f<<"[Version]\nClass = NetService\n";}need(!nw::netInf((base/L"svc.inf").c_str()),"network services are not adapters");
@@ -1381,6 +1450,6 @@ static constexpr bool previewBuild=true;
 #else
 static constexpr bool previewBuild=false;
 #endif
-int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show){int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);bool cli=argc==2&&equal(argv[1],L"--scan-json");const bool buildPack=argc==2&&equal(argv[1],L"--build-driver-pack")&&!previewBuild&&!peSession();if(argv)LocalFree(argv);if(cli){const auto result=scanForReport();auto r=report(result);DWORD n=0;WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),r.data(),(DWORD)r.size(),&n,nullptr);return scanExit(result);}if(!nativeBinary()&&!previewBuild){tell(nullptr,TD_INFORMATION_ICON,L"Open the native WayNet build",L"Use the build made for this computer. ARM64 support requires a separately built ARM64 binary and native ARM64 drivers.");return 2;}ui::awareness();INITCOMMONCONTROLSEX common{sizeof(common),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&common);CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32|LOAD_LIBRARY_SEARCH_USER_DIRS);WNDCLASSW c{};c.lpfnWndProc=wnd;c.hInstance=instance;c.lpszClassName=L"WaymarkNetworkRescue";c.hCursor=LoadCursor(nullptr,IDC_ARROW);c.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);RegisterClassW(&c);HWND w=CreateWindowW(c.lpszClassName,previewBuild?L"Waymark - WayNet (preview, fixture data)":L"Waymark - WayNet",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,900,660,nullptr,nullptr,instance,nullptr);if(w){ui::initialSize(w,900,710);if(!buildPack)SendMessageW(w,WM_COMMAND,100,0);} // DPI-scaled, like the other suite tools; the first scan is under way (banner and progress card set) before the first paint
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show){linkedDriver=tool_links::route(tool_links::Kind::Network);int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);bool cli=argc==2&&equal(argv[1],L"--scan-json");const bool buildPack=argc==2&&equal(argv[1],L"--build-driver-pack")&&!previewBuild&&!peSession();if(argv)LocalFree(argv);if(cli){const auto result=scanForReport();auto r=report(result);DWORD n=0;WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),r.data(),(DWORD)r.size(),&n,nullptr);return scanExit(result);}if(!nativeBinary()&&!previewBuild){tell(nullptr,TD_INFORMATION_ICON,L"Open the native WayNet build",L"Use the build made for this computer. ARM64 support requires a separately built ARM64 binary and native ARM64 drivers.");return 2;}ui::awareness();INITCOMMONCONTROLSEX common{sizeof(common),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&common);CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32|LOAD_LIBRARY_SEARCH_USER_DIRS);WNDCLASSW c{};c.lpfnWndProc=wnd;c.hInstance=instance;c.lpszClassName=L"WaymarkNetworkRescue";c.hCursor=LoadCursor(nullptr,IDC_ARROW);c.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);RegisterClassW(&c);HWND w=CreateWindowW(c.lpszClassName,previewBuild?L"Waymark - WayNet (preview, fixture data)":L"Waymark - WayNet",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,900,660,nullptr,nullptr,instance,nullptr);if(w){ui::initialSize(w,900,710);if(!buildPack)SendMessageW(w,WM_COMMAND,100,0);} // DPI-scaled, like the other suite tools; the first scan is under way (banner and progress card set) before the first paint
  ShowWindow(w,show);if(w&&buildPack){beginScan(w);startCatalog(w);}MSG m{};while(GetMessageW(&m,nullptr,0,0)>0){if(!IsDialogMessageW(w,&m)){TranslateMessage(&m);DispatchMessageW(&m);}}return (int)m.wParam;}
 #endif

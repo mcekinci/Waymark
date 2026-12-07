@@ -5,11 +5,105 @@
 // offline setting is never changed. If any volume cannot be locked, every lock taken so far is released and nothing is
 // written.
 #include <windows.h>
+#include <objbase.h>
+#include <algorithm>
+#pragma comment(lib,"ole32.lib")
 #include <memory>
 #include <cstddef>
 #include <string>
 #include <vector>
 namespace target_lock {
+class Writer {
+ HANDLE handle_;
+ explicit Writer(HANDLE handle):handle_(handle){}
+public:
+ Writer(const Writer&)=delete;
+ Writer& operator=(const Writer&)=delete;
+ ~Writer(){if(handle_){ReleaseMutex(handle_);CloseHandle(handle_);}}
+ static std::wstring name(const std::wstring& key){return L"Global\\WaymarkDiskWriter-"+key;}
+ static std::unique_ptr<Writer> acquire(const std::wstring& key,std::wstring& note,DWORD& error){
+  note.clear();error=ERROR_SUCCESS;
+  if(key.empty()){error=ERROR_INVALID_DATA;note=L"The destination has no stable identity. Review the disk again. Nothing was written.";return nullptr;}
+  auto writer=std::unique_ptr<Writer>(new Writer(nullptr));
+  const auto mutex=name(key);
+  HANDLE handle=CreateMutexW(nullptr,FALSE,mutex.c_str());
+  if(!handle){error=GetLastError();note=L"The destination writer lock could not be opened. Nothing was written.";return nullptr;}
+  const DWORD wait=WaitForSingleObject(handle,0);
+  if(wait==WAIT_OBJECT_0){writer->handle_=handle;return writer;}
+  if(wait==WAIT_ABANDONED){
+   writer->handle_=handle;error=ERROR_ABANDONED_WAIT_0;
+   note=L"A previous write to this disk was interrupted. Review the destination again. Nothing was written.";
+   return nullptr;
+  }
+  error=wait==WAIT_TIMEOUT?ERROR_BUSY:GetLastError();
+  CloseHandle(handle);
+  note=wait==WAIT_TIMEOUT?L"Another WayDisk job is using this destination. Nothing was written.":L"The destination writer lock could not be acquired. Nothing was written.";
+  return nullptr;
+ }
+};
+// Called under the destination writer mutex. The generation in each filename
+// survives even a process exit before the record body is flushed. Keep any
+// acknowledged records until a successful job completes.
+class WriterRecords {
+ std::wstring directory_,prefix_,created_;
+public:
+ std::vector<std::wstring> files;
+ explicit WriterRecords(const std::wstring& key):prefix_(L"WayDisk-"+key+L"-"){
+  const DWORD needed=GetEnvironmentVariableW(L"LOCALAPPDATA",nullptr,0);
+  if(!needed)return;
+  std::wstring local(needed,L'\0');
+  const DWORD length=GetEnvironmentVariableW(L"LOCALAPPDATA",local.data(),needed);
+  if(!length||length>=needed)return;
+  local.resize(length);
+  directory_=local+L"\\Waymark\\";
+ }
+ DWORD read(){
+  files.clear();
+  if(directory_.empty())return ERROR_PATH_NOT_FOUND;
+  WIN32_FIND_DATAW entry{};
+  const auto pattern=directory_+prefix_+L"*.in-progress";
+  const HANDLE search=FindFirstFileW(pattern.c_str(),&entry);
+  if(search==INVALID_HANDLE_VALUE){
+   const DWORD error=GetLastError();
+   return error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND?ERROR_SUCCESS:error;
+  }
+  DWORD error=ERROR_SUCCESS;
+  do{
+   if(entry.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)){error=ERROR_INVALID_DATA;break;}
+   files.emplace_back(entry.cFileName);
+  }while(FindNextFileW(search,&entry));
+  if(error==ERROR_SUCCESS&&GetLastError()!=ERROR_NO_MORE_FILES)error=GetLastError();
+  FindClose(search);
+  std::sort(files.begin(),files.end());
+  return error;
+ }
+ DWORD begin(){
+  if(directory_.empty())return ERROR_PATH_NOT_FOUND;
+  const auto folder=directory_.substr(0,directory_.size()-1);
+  if(!CreateDirectoryW(folder.c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)return GetLastError();
+  GUID generation{};
+  wchar_t id[39]{};
+  if(FAILED(CoCreateGuid(&generation))||!StringFromGUID2(generation,id,39))return ERROR_GEN_FAILURE;
+  const auto path=directory_+prefix_+id+L".in-progress";
+  HANDLE record=CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_FLAG_WRITE_THROUGH,nullptr);
+  if(record==INVALID_HANDLE_VALUE)return GetLastError();
+  created_=path;
+  constexpr char body[]="WayDisk destination write in progress\r\n";
+  DWORD written=0,error=ERROR_SUCCESS;
+  if(!WriteFile(record,body,sizeof(body)-1,&written,nullptr))error=GetLastError();
+  else if(written!=sizeof(body)-1)error=ERROR_WRITE_FAULT;
+  else if(!FlushFileBuffers(record))error=GetLastError();
+  CloseHandle(record);
+  return error;
+ }
+ DWORD clear(bool completed){
+  if(completed)for(const auto& file:files){
+   if(!DeleteFileW((directory_+file).c_str())&&GetLastError()!=ERROR_FILE_NOT_FOUND)return GetLastError();
+  }
+  if(!DeleteFileW(created_.c_str())&&GetLastError()!=ERROR_FILE_NOT_FOUND)return GetLastError();
+  return ERROR_SUCCESS;
+ }
+};
 struct Volume {std::wstring name,letter,mount;std::vector<DISK_EXTENT> extents;};
 inline bool sameExtents(const std::vector<DISK_EXTENT>& expected,const DISK_EXTENT* observed,size_t count){
  if(expected.size()!=count)return false;

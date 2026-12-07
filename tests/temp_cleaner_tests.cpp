@@ -201,5 +201,14 @@ static void replacedFileIsSkipped(){fresh();buildTree();const auto s=scan(tempLo
  const auto r=clean(tempLoc(),s);
  CHECK(r.deleted==2&&r.changed==1&&exists(A.c_str())&&has(summary({r}),L"changed since Scan"));
 }
-int main(){replacedFileIsSkipped();anchorsComeFromTheHookNotTheEnvironment();userTempMustEqualOrBeInsideATempFolder();junctionAnchorEmptiesItsLocations();redirectedAboveBaseIsSkipped();shortNameOfProtectedFolderIsSkipped();userTempMustBeInLocalAppDataOrWindowsTemp();linkedLocationScansAsZero();rootSwappedAfterScanDeletesNothing();shallowRootIsRefused();realRootFormIsNormalised();unsafeEnvPathsAreDropped();locationsMatchPlan();scanIsReadOnly();reparsePointsNeverFollowed();pathThatLeftItsLocationIsRefused();inUseFilesAreSkippedNotFatal();rootNeverDeleted();emptyRecycleBinIsQuiet();summaryCountsAndBenchLogColumns();
+static void rewrittenFileIsSkipped(){
+ for(const bool sameSize:{false,true}){
+  fresh();buildTree();const auto scanned=scan(tempLoc());
+  auto& file=fake::nodes().at(A);
+  if(sameSize)++file.lastWrite;else ++file.size;
+  const auto result=clean(tempLoc(),scanned);
+  CHECK(result.deleted==2&&result.changed==1&&exists(A.c_str()));
+ }
+}
+int main(){rewrittenFileIsSkipped();replacedFileIsSkipped();anchorsComeFromTheHookNotTheEnvironment();userTempMustEqualOrBeInsideATempFolder();junctionAnchorEmptiesItsLocations();redirectedAboveBaseIsSkipped();shortNameOfProtectedFolderIsSkipped();userTempMustBeInLocalAppDataOrWindowsTemp();linkedLocationScansAsZero();rootSwappedAfterScanDeletesNothing();shallowRootIsRefused();realRootFormIsNormalised();unsafeEnvPathsAreDropped();locationsMatchPlan();scanIsReadOnly();reparsePointsNeverFollowed();pathThatLeftItsLocationIsRefused();inUseFilesAreSkippedNotFatal();rootNeverDeleted();emptyRecycleBinIsQuiet();summaryCountsAndBenchLogColumns();
  std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

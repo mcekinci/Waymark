@@ -1,5 +1,6 @@
 #pragma once
 #include "home_model.hpp"
+#include "tool_links.hpp"
 #include <windows.h>
 #include <shellapi.h>
 #include <limits>
@@ -64,10 +65,6 @@ inline std::wstring availableConnectedTool(std::size_t from,std::size_t to){
 }
 inline bool openConnectedTool(HWND owner,const std::wstring& path,const wchar_t* args=nullptr){
  if(path.empty())return false;
- const auto folder=path.substr(0,path.find_last_of(L'\\'));
- SHELLEXECUTEINFOW open{};
- open.cbSize=sizeof(open);open.hwnd=owner;open.fMask=SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;
- open.lpFile=path.c_str();open.lpParameters=args;open.lpDirectory=folder.c_str();open.nShow=SW_SHOWNORMAL;
- return ShellExecuteExW(&open)||GetLastError()==ERROR_CANCELLED;
+ return tool_links::open(owner,path,args?args:L"",path.substr(path.find_last_of(L'\\')+1));
 }
 }

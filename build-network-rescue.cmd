@@ -5,7 +5,7 @@ set "NARCH=%~1"
 set "NROOT=%~2"
 if not defined NROOT set "NROOT=build\EnrichedSuite"
 if /i "%NARCH%"=="X64" (set "VCARCH=amd64") else if /i "%NARCH%"=="X86" (set "VCARCH=x86") else (exit /b 2)
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" %VCARCH% >nul
+call "%~dp0tools\vcvars.cmd" %VCARCH% >nul
 if errorlevel 1 exit /b 1
 if not exist "%NROOT%\Apps\Support\%NARCH%" mkdir "%NROOT%\Apps\Support\%NARCH%"
 if not exist "build\%NARCH%" mkdir "build\%NARCH%"

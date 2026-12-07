@@ -19,6 +19,7 @@ here = Path(__file__).resolve().parent
 suite = here.parents[1]
 sys.path.insert(0, str(suite / 'tools'))
 from vendor_payloads import VENDOR_FOLDERS, VENDOR_METADATA, retired_vendor_path
+from build_waymark_pe import REQUIRED, WAYSENSE
 
 version, base_iso = sys.argv[1], Path(sys.argv[2])
 runtime = suite / f'build/NativeUnifiedArchiveWorkspace-{version}/Runtime'
@@ -99,7 +100,8 @@ for file in sorted(p for p in payload.rglob('*') if p.is_file()):
 added = []
 # New x64 network driver packages too: the refreshed PROVENANCE.json and COVERAGE.md list them.
 drivers = sorted(p.relative_to(runtime).as_posix() for p in (runtime / 'Drivers/Network/X64').rglob('*') if p.is_file())
-for name in ['Apps/Legacy/X64/WaymarkWdiag.exe', 'Apps/Support/X64/WaymarkWayBSOD.exe'] + drivers:
+pe_tools = {name for name in (*REQUIRED, WAYSENSE) if name.startswith('Apps/')}
+for name in sorted(pe_tools) + drivers:
     if not (payload / name).is_file():
         (payload / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(runtime / name, payload / name)
@@ -107,7 +109,14 @@ for name in ['Apps/Legacy/X64/WaymarkWdiag.exe', 'Apps/Support/X64/WaymarkWayBSO
         say(f'added Programs/Waymark/{name}')
 hub = payload / 'WaymarkPE.exe'
 subprocess.run([str(here / 'build-hub.cmd'), str(out), str(hub)], check=True, stdout=log, stderr=log)
-changed.append('WaymarkPE.exe')
+sys.path.insert(0, str(here.parent))
+from launch_catalog import seal, windows_launchers
+launchers = pe_tools & windows_launchers()
+changed.extend(name for name in seal(payload, [hub], required=pe_tools, launchers=launchers)
+               if name not in changed)
+seal(payload, [hub], required=pe_tools, launchers=launchers, verify=True)
+if 'WaymarkPE.exe' not in changed:
+    changed.append('WaymarkPE.exe')
 for name in changed:
     say(f'updated Programs/Waymark/{name}')
 

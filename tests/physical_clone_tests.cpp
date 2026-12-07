@@ -14,6 +14,22 @@ struct Fixture {
  Endpoint endpoint(bool dest){return { [&,dest]{++states;auto s=dest?b:a;if(hotplug&&writes)s.identity="replacement";if(dest&&targetLayoutChanged&&writes){s.layout="GPT";s.layoutIdentity="new partitions";}return s;},[&,dest](uint64_t off,void*p,size_t n){auto&v=dest?target:source;if(off+n>v.size())return size_t(0);memcpy(p,v.data()+off,n);if(dest&&corrupt&&n)((unsigned char*)p)[0]^=1;return shortRead?n-1:n;},[&](uint64_t off,const void*p,size_t n){++writes;if(off+n>target.size())return size_t(0);memcpy(target.data()+off,p,n);if(mutate&&writes==1)source[1024]^=1;if(cancelWrite)cancel=true;return shortWrite?n-1:n;},[]{return true;}};}
  Outcome run(){auto s=endpoint(false),d=endpoint(true);return clone<image::Sha256>(s,d,a,b,cancel,[](uint64_t,uint64_t,unsigned){},live);}
 };
+static void checkObservedLayout(){
+ physical::Disk disk;disk.state.identity="reviewed";disk.state.layout="GPT";
+ physical::Part part;part.number=1;part.length=128ull<<20;disk.parts.push_back(part);
+ auto layout=physical::observeDestinationLayout("reviewed",[]{return true;},[&]{return disk;});
+ check(layout&&layout->parts[0].length==128ull<<20,"observed partition reports the resulting size");
+ unsigned reads=0;
+ check(!physical::observeDestinationLayout("reviewed",[]{return false;},[&]{++reads;return disk;})&&!reads,
+  "a replaced disk is not inspected");
+ check(!physical::observeDestinationLayout("reviewed",[]{return true;},[]()->physical::Disk{throw std::runtime_error("unreadable");}),
+  "an unreadable layout has no observation");
+ unsigned rechecks=0;
+ check(!physical::observeDestinationLayout("reviewed",[&]{return ++rechecks==1;},[&]{return disk;})&&rechecks==2,
+  "a disk changed during read-back cannot supply the observed layout");
+ check(!physical::observeDestinationLayout("different",[]{return true;},[&]{return disk;}),
+  "the returned layout must identify the reviewed destination");
+}
 static void gpt(Fixture&f,bool tail=false){
  std::fill(f.source.begin(),f.source.end(),static_cast<unsigned char>(0));f.a.layout=f.b.layout="GPT";
  auto m=f.source.data();m[510]=0x55;m[511]=0xaa;m[450]=0xee;put32(m+454,1);put32(m+458,uint32_t(f.source.size()/512-1));
@@ -62,7 +78,7 @@ static void checkVolume(const Vol&m,uint64_t length,const wchar_t*name,const cha
  f.read=memRead(v);std::vector<unsigned char> out(v.size());check(snapshotReads([](uint64_t,void*,size_t){return size_t(0);},{f})(0,out.data(),out.size())==out.size(),why);
  const std::vector<unsigned char> zero(512,0);for(size_t s=0;s<want.size();++s)same=same&&(want[s]?std::equal(out.begin()+s*512,out.begin()+s*512+512,v.begin()+s*512):std::equal(out.begin()+s*512,out.begin()+s*512+512,zero.begin()));check(same,why);}
 static bool refuses(std::vector<unsigned char> v,uint64_t length,std::function<size_t(uint64_t,void*,size_t)> custom=nullptr){Frozen f;f.length=length;bool threw=false;try{fatUsed(custom?custom:memRead(v),f);}catch(const std::exception&){threw=true;}return threw&&f.cluster==0&&f.used.empty();}
-int main(){bool extentSkip=false;try{
+int main(){bool extentSkip=false;try{checkObservedLayout();
  {STORAGE_DEVICE_NUMBER other{FILE_DEVICE_DISK,3,0},source{FILE_DEVICE_DISK,1,0},cd{FILE_DEVICE_CD_ROM,1,0};
   check(!live::sourceExtentQueryRequired(other,sizeof(other),1)&&!live::sourceExtentQueryRequired(cd,sizeof(cd),1),"a volume on another disk or a CD without extents does not block a live copy");
   check(live::sourceExtentQueryRequired(source,sizeof(source),1)&&live::sourceExtentQueryRequired(other,0,1),"a volume on the source disk, or one Windows cannot place, without extents refuses a live copy");}

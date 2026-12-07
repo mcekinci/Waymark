@@ -27,8 +27,11 @@ filename or a release folder containing that ZIP, then enter the output
 folder. If the builder detects a release folder nearby, it offers it as
 the default. Keep the builder and its payload together.
 
+Use the portable ZIP whose version matches this PE Builder (shown below as
+`<version>`); the builder refuses a ZIP from another version.
+
 ```cmd
-build-waymark-pe.cmd "C:\Downloads\Waymark-Suite-0.9.7.5.zip" "D:\Recovery Media"
+build-waymark-pe.cmd "C:\Downloads\Waymark-Suite-<version>.zip" "D:\Recovery Media"
 build-waymark-pe.cmd "C:\Waymark" "D:\Recovery Media" --check
 build-waymark-pe.cmd "C:\Waymark" "D:\Recovery Media" --dry-run --bootex
 ```

@@ -1,4 +1,5 @@
 #pragma once
+#include "knowledge_base.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -20,26 +21,8 @@ inline std::size_t bucketOf(double micros){std::size_t n=0;while(n<5&&micros>=Bu
 inline std::wstring lower(std::wstring text){for(auto& c:text)c=static_cast<wchar_t>(std::towlower(c));return text;}
 // Driver families, by file name, with what a technician should try for each. `hidden` marks Windows' own driver framework
 // and kernel: many drivers run their work through them, so Windows does not name the driver behind the delay.
-struct Family {const wchar_t* name;std::vector<std::wstring> advice;bool hidden=false;};
-inline const Family& family(const std::wstring& file){
- static const Family network{L"network driver",{L"Update the network adapter driver from the PC or adapter maker, or roll back a recent update.",L"Turn the Wi-Fi adapter off (or unplug the network cable) and measure again to confirm it is the cause.",L"Turn off power saving for the adapter in Device Manager."}};
- static const Family graphics{L"graphics driver",{L"Update the graphics driver from the PC maker or the GPU maker, or roll back a recent update.",L"Close games and video apps and measure again.",L"On laptops with two GPUs, test with the other GPU."}};
- static const Family storage{L"storage driver",{L"Update the storage controller driver and the drive firmware.",L"Check the drive in Drive Health: a failing drive causes long storage delays."}};
- static const Family power{L"power or ACPI driver",{L"Switch the power plan to High performance and measure again.",L"Update the BIOS/UEFI from the PC maker.",L"In the BIOS, try turning off deep C-states and other CPU power saving to test."}};
- static const Family usb{L"USB driver",{L"Unplug USB devices one at a time and measure again to find the one that causes delays.",L"Update the chipset/USB drivers from the PC maker."}};
- static const Family audio{L"audio driver",{L"Update or roll back the audio driver.",L"Disable audio enhancements for the playback device."}};
- static const Family framework{L"Windows driver framework or kernel: the driver behind it is not named",{L"Many drivers run through this part of Windows, so the one causing the delay is not named here.",L"Turn devices off one at a time in Device Manager (Wi-Fi, Bluetooth, webcam, card reader, touchpad) and measure again: the delays stop when the right device is off.",L"Update the chipset, Wi-Fi and Bluetooth drivers from the PC maker."},true};
- static const Family other{L"driver",{L"Update or roll back this driver, then measure again.",L"Find the device in Device Manager and disable it briefly to test whether the delays stop."}};
- const auto f=lower(file);const auto has=[&](const wchar_t* part){return f.find(part)!=std::wstring::npos;};
- if(has(L"wdf01000")||has(L"ntoskrnl")||has(L"ntkrnl")||f==L"hal.dll")return framework;
- if(has(L"ndis")||has(L"tcpip")||has(L"netwtw")||has(L"netwbw")||has(L"rtwlan")||has(L"rtwlane")||has(L"athw")||has(L"bcmwl")||has(L"e1d")||has(L"rt640")||has(L"wdiwifi")||has(L"vwifi")||has(L"qcwlan"))return network;
- if(has(L"nvlddmkm")||has(L"amdkmdag")||has(L"atikmpag")||has(L"igdkmd")||has(L"dxgkrnl")||has(L"dxgmms"))return graphics;
- if(has(L"storport")||has(L"stornvme")||has(L"storahci")||has(L"iastor")||has(L"nvme")||has(L"disk.sys")||has(L"ataport"))return storage;
- if(has(L"acpi")||has(L"intelppm")||has(L"amdppm")||has(L"processr"))return power;
- if(has(L"usb")||has(L"xhci"))return usb;
- if(has(L"hdaud")||has(L"portcls")||has(L"audio")||has(L"rtkvhd")||has(L"ks.sys"))return audio;
- return other;
-}
+using knowledge::Family;
+inline const Family& family(const std::wstring& file){return knowledge::driverFamily(file);}
 inline std::wstring kindName(Kind k){return k==Kind::Isr?L"interrupt (ISR)":k==Kind::Dpc?L"DPC":L"wake-up";}
 inline std::wstring millis(double micros){wchar_t t[32];if(micros>=1000.0)swprintf_s(t,L"%.1f ms",micros/1000.0);else swprintf_s(t,L"%.0f µs",micros);return t;}
 // Driver DPC/ISR limits as audio work needs them; timer wake-ups run about half a millisecond late even on a healthy PC, so they get their own limits.

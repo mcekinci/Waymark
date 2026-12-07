@@ -35,7 +35,9 @@ int main(){
   auto thermal=stability;thermal.expectedNativeNames.push_back(L"Temperature");
   check(ParseNativeResults({xml.begin(),xml.end()},thermal,0).complete==(std::string(temperature)=="Warning"),"planned temperature still affects coverage");
  }
- RunOutput run;run.state=RunState::Completed;run.detail=L"Actual fixture result";
- auto report=FormatReport(profile,run,passed);check(report.find(L"Register Test")!=std::wstring::npos&&report.find(L"WCP06")!=std::wstring::npos,"report retains actual test and error evidence");
+ RunOutput run;run.state=RunState::Completed;run.resultPath=LR"(D:\Profiles\Ada\raw.xml)";run.logDirectory=LR"(D:\Profiles\Ada\private-logs)";
+ run.detail=LR"(Actual fixture result at C:)" LR"(\Users\Smith, Alice\result.xml)";
+ auto report=FormatReport(profile,run,passed);check(report.find(L"Register Test")!=std::wstring::npos&&report.find(L"WCP06")!=std::wstring::npos&&report.find(L"Ada")==report.npos&&
+  report.find(L"Smith, Alice")==report.npos&&report.find(L"%USERPROFILE%")!=report.npos,"report retains actual test and error evidence");
  std::printf("original diagnostic XML: %d failures\n",failures);return failures?1:0;
 }

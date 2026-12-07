@@ -6,7 +6,7 @@ set "SUITE=%~dp0..\.."
 set "OUT=%~f2"
 if "%~2"=="" exit /b 2
 if /i "%~1"=="X64" (set "VCARCH=amd64") else if /i "%~1"=="X86" (set "VCARCH=x86") else (exit /b 2)
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" %VCARCH% >nul
+call "%~dp0..\vcvars.cmd" %VCARCH% >nul
 if errorlevel 1 exit /b 1
 if not exist "%OUT%" mkdir "%OUT%"
 cd /d "%SUITE%\Apps\startup-process\integration"

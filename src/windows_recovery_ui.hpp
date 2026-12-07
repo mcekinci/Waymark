@@ -1,4 +1,5 @@
 #include "log_tail.hpp"
+#include "tool_links.hpp"
 #include "offline_windows.hpp"
 #include "recovery_report.hpp"
 #include "bench_log.hpp"
@@ -111,7 +112,7 @@ static void pickTask(HWND w){
 static void openFixes(HWND w){
  wchar_t self[32768]{};const DWORD n=GetModuleFileNameW(nullptr,self,32768);std::wstring path(self,n);
  const auto cut=path.find_last_of(L"\\/");path=cut==std::wstring::npos?L"":path.substr(0,cut+1)+L"WaymarkWayFix.exe";
- if(path.empty()||!fs.File(path)||INT_PTR(ShellExecuteW(w,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)say(2,L"WayFix could not open. Open it from Waymark Home.");}
+ if(!path.empty())tool_links::open(w,path,L"",L"WayFix");}
 static void modes(HWND w){const int op=chosen();syncPicker();sourceDefault();const bool boot=bootChoice(),needs=sourceChoice(),repair=repairChoice(),disk=op==int(Operation::CheckDisk)||op==int(Operation::CheckSurface);
  SetWindowTextW(sourceLabel,boot?L"System partition (with a drive letter)":registryChoice()?L"Registry backup (empty: the copies this Windows keeps)":L"Repair files from (another Windows)");
  SendMessageW(sourceEdit,EM_SETCUEBANNER,TRUE,(LPARAM)(boot?L"System partition root, such as S:\\":registryChoice()?L"Empty uses the copies this Windows keeps":L"Another Windows folder, or choose one"));EnableWindow(sourceEdit,needs);EnableWindow(GetDlgItem(w,21),needs);
@@ -221,7 +222,7 @@ static std::wstring wayBsod(){wchar_t b[32768];const DWORD n=GetModuleFileNameW(
  p+=L"WaymarkWayBSOD.exe";
  wchar_t full[32768];const DWORD m=GetFullPathNameW(p.c_str(),32768,full,nullptr);return m&&m<32768&&fs.File(full)?full:L"";}
 static bool dumps=false;static void recoveryLayout(HWND w);
-static void openDumps(HWND w){const auto*i=current();const auto exe=wayBsod();if(!i||exe.empty())return;if(INT_PTR(ShellExecuteW(w,L"open",exe.c_str(),recovery_report::wayBsod(i->windows).c_str(),nullptr,SW_SHOWNORMAL))<=32)say(3,L"WayBSOD could not be started.");}
+static void openDumps(HWND w){const auto*i=current();const auto exe=wayBsod();if(!i||exe.empty())return;tool_links::open(w,exe,recovery_report::wayBsod(i->windows),L"WayBSOD");}
 static void diagnose(HWND w){if(diagnosis||child)return;const auto*i=current();if(!i)return;
  auto run=std::make_shared<Diagnosis>();run->install=*i;const auto system=systemDir();checks.clear();SendMessageW(checkList,LB_RESETCONTENT,0,0);
  if(!SetTimer(w,2,50,nullptr)){say(3,L"The checks could not start. Try Check again.");return;}
@@ -304,12 +305,12 @@ static void saveSession(){
   recovery_report::text(text(targetEdit),i?i->facts:offline_windows::Facts{},checks,runs,session));
 }
 static void ran(const std::wstring&command,const std::wstring&result,bool linkReport=true){runs.push_back(bench_log::now()+L"  "+command+L"   ->  "+result+(!linkReport||reportPath.empty()?L"":L"   (report: "+reportPath+L")"));saveSession();}
-static void bench(const std::wstring& operation,const std::wstring& result){
- auto folder=text(folderEdit);
+static void appendActivity(const std::wstring& folder,const std::wstring& operation,const std::wstring& target,const std::wstring& result){
  if(!SafeLocal(folder)||!fs.Directory(folder))return;
  const auto activity=folder+L"\\Waymark-activity-log.csv";
- bench_log::append(folder,{bench_log::now(),operation,report_privacy::forDestination(activity,text(targetEdit)),L"",L"",L"",report_privacy::forDestination(activity,result)});
+ bench_log::append(folder,{bench_log::now(),operation,report_privacy::forDestination(activity,target),L"",L"",L"",report_privacy::forDestination(activity,result)});
 }
+static void bench(const std::wstring& operation,const std::wstring& result){appendActivity(text(folderEdit),operation,text(targetEdit),result);}
 static void copySummary(HWND w){const auto s=recovery_report::summary(checks,session);const size_t bytes=(s.size()+1)*sizeof(wchar_t);bool copied=false;
  if(HGLOBAL g=GlobalAlloc(GMEM_MOVEABLE,bytes)){if(void*to=GlobalLock(g)){memcpy(to,s.c_str(),bytes);GlobalUnlock(g);if(OpenClipboard(w)){copied=EmptyClipboard()&&SetClipboardData(CF_UNICODETEXT,g);CloseClipboard();}}if(!copied)GlobalFree(g);}
  if(copied)say(1,L"Summary copied. Paste it into a ticket or an email.");else say(3,L"The summary could not be copied; another program may be using the clipboard. Try Copy summary again.");}
@@ -343,7 +344,7 @@ static void persistRepair(RepairJob& job,const std::wstring& operation,const std
  job.summary.update(job.folder+job.summaryName,L"Version: " WAYMARK_VERSION_TEXT L"\r\n"+
   recovery_report::text(job.target,job.facts,job.checks,job.commands,job.history));
  job.logged=true;
- bench_log::append(job.folder,{bench_log::now(),operation,job.target,L"",L"",L"",result});
+ appendActivity(job.folder,operation,job.target,result);
 }
 template<class Work> static bool startRepair(HWND w,const std::shared_ptr<RepairJob>& job,Work work){
  if(!SetTimer(w,5,50,nullptr)){if(!repairJob)say(3,L"The repair could not start. Press Start again.");return false;}
@@ -450,13 +451,25 @@ static void undoAll(HWND w){std::wstring list;for(auto it=session.rbegin();it!=s
 // ---------- boot repairs: backups, the from-scratch rebuild and BCD edits ----------
 static std::wstring freshStore,freshKept;
 static std::unique_ptr<journal::BcdRebuildFiles> freshFiles;
-static bool readFirst(const std::wstring&device,std::vector<BYTE>&out){HANDLE h=CreateFileW(device.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);if(h==INVALID_HANDLE_VALUE)return false;out.assign(4096,0);DWORD got=0;const bool ok=ReadFile(h,out.data(),4096,&got,nullptr)&&got==4096;CloseHandle(h);return ok;}
-static bool writeBytes(const std::wstring&path,const std::vector<BYTE>&data){HANDLE h=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);if(h==INVALID_HANDLE_VALUE)return false;DWORD wrote=0;const bool ok=WriteFile(h,data.data(),DWORD(data.size()),&wrote,nullptr)&&wrote==data.size();CloseHandle(h);return ok;}
+static bool readFirst(HANDLE handle,std::vector<BYTE>& out){
+ out.assign(4096,0);DWORD got=0;
+ return SetFilePointerEx(handle,{},nullptr,FILE_BEGIN)&&ReadFile(handle,out.data(),4096,&got,nullptr)&&got==4096;
+}
+static bool writeBytes(const std::wstring& path,const std::vector<BYTE>& data){
+ offline_windows::FileHandle file{CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr)};
+ DWORD wrote=0;
+ return file.handle!=INVALID_HANDLE_VALUE&&WriteFile(file.handle,data.data(),DWORD(data.size()),&wrote,nullptr)&&
+  wrote==data.size()&&FlushFileBuffers(file.handle);
+}
 // Before bootsect: the first 4 KB of the disk (MBR) and of the system partition (boot sector).
-static bool backupBootSectors(const std::wstring&prefix,std::wstring&note){const auto drive=text(sourceEdit).substr(0,2),volume=L"\\\\.\\"+drive;HANDLE v=CreateFileW(volume.c_str(),0,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);STORAGE_DEVICE_NUMBER n{};DWORD got=0;
- const bool numbered=v!=INVALID_HANDLE_VALUE&&DeviceIoControl(v,IOCTL_STORAGE_GET_DEVICE_NUMBER,nullptr,0,&n,sizeof(n),&got,nullptr);if(v!=INVALID_HANDLE_VALUE)CloseHandle(v);std::vector<BYTE> disk,boot;
- if(!numbered||!readFirst(L"\\\\.\\PhysicalDrive"+std::to_wstring(n.DeviceNumber),disk)||!readFirst(volume,boot)||!writeBytes(prefix+L".disk-first-4k",disk)||!writeBytes(prefix+L".bootsector-first-4k",boot))return false;
- note=L"Backed up the first 4 KB of PhysicalDrive"+std::to_wstring(n.DeviceNumber)+L" (MBR) and of "+drive+L" (boot sector): "+prefix+L".disk-first-4k and .bootsector-first-4k\r\n";return true;}
+static bool backupBootSectors(const RecoveryBootCodeTarget& target,const BootCodeIdentity& reviewed,const std::wstring& prefix,std::wstring& note){
+ std::vector<BYTE> disk,boot;
+ if(!readFirst(target.disk,disk)||!readFirst(target.volume,boot)||!writeBytes(prefix+L".disk-first-4k",disk)||
+    !writeBytes(prefix+L".bootsector-first-4k",boot))return false;
+ note=L"Backed up the first 4 KB of PhysicalDrive"+std::to_wstring(reviewed.disk.number)+L" and "+reviewed.volume+
+  L": "+prefix+L".disk-first-4k and .bootsector-first-4k\r\n";
+ return true;
+}
 // BCDBoot inherits the exclusive journal handle. A restarted Recovery must wait for that child to exit.
 static bool moveStoreAside(const std::wstring& store,const std::wstring& prefix,std::wstring& note){
  auto files=std::make_unique<journal::BcdRebuildFiles>();
@@ -569,7 +582,7 @@ static journal::BcdResult reviewBcdRebuild(HWND w,journal::BcdRebuildFiles& file
 static void recoverInterruptedBcd(HWND w,const std::wstring& store){
  using namespace journal;
  const auto marker=bcdMarker(store);
- BcdRebuildFiles files;std::string record;
+ journal::BcdRebuildFiles files;std::string record;
  if(!files.open(marker,record)){
   notify(w,L"An interrupted boot rebuild needs attention",
    (L"The journal could not be opened: "+marker+L". If BCDBoot is still running, wait for it to exit and reopen Windows Recovery.").c_str());
@@ -612,9 +625,10 @@ static bool sameBcdBytes(HANDLE reviewed,const std::wstring& snapshot){
   if(!a)return true;
  }
 }
-static bool installBcd(HANDLE original,const std::wstring& store,const offline_windows::HiveCopy& edited,DWORD attributes,std::wstring& error){
+static bool installBcd(HANDLE original,const std::wstring& store,const std::wstring& volume,bool uefi,
+ const offline_windows::HiveCopy& edited,DWORD attributes,std::wstring& error){
  const auto suffix=edited.directory.substr(edited.directory.find_last_of(L'\\')+1);
- const auto kept=store+L".before-"+suffix;
+ const auto kept=store+L".waymark-old-"+std::to_wstring(GetTickCount64());
  auto destination=registry_restore::renameInfo(store),oldName=registry_restore::renameInfo(kept);
  auto rename=[](HANDLE file,std::vector<BYTE>& name){
   return SetFileInformationByHandle(file,FileRenameInfo,name.data(),DWORD(name.size()))!=FALSE;
@@ -638,7 +652,7 @@ static bool installBcd(HANDLE original,const std::wstring& store,const offline_w
  }
  SECURITY_ATTRIBUTES access{sizeof(access),security.data(),FALSE};
  const auto flags=attributes&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM|FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
- offline_windows::FileHandle staged{CreateFileW((store+L".stage-"+suffix).c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,flags,security.empty()?nullptr:&access)};
+ offline_windows::FileHandle staged{CreateFileW((store+L".stage-"+suffix).c_str(),GENERIC_READ|GENERIC_WRITE|DELETE,0,security.empty()?nullptr:&access,CREATE_NEW,flags,nullptr)};
  if(staged.handle==INVALID_HANDLE_VALUE){
   error=L"The edited boot configuration could not be staged. Nothing was changed.";return false;
  }
@@ -649,22 +663,57 @@ static bool installBcd(HANDLE original,const std::wstring& store,const offline_w
   auto replace=destination;auto* info=reinterpret_cast<FILE_RENAME_INFO*>(replace.data());info->Flags=FILE_RENAME_FLAG_REPLACE_IF_EXISTS|FILE_RENAME_FLAG_POSIX_SEMANTICS;
   if(SetFileInformationByHandle(staged.handle,FileRenameInfoEx,replace.data(),DWORD(replace.size())))return true;
  }else{SetFileInformationByHandle(staged.handle,FileDispositionInfo,&remove,sizeof(remove));error=L"The edited boot configuration could not be installed. Nothing was changed.";return false;}
- if(rename(original,oldName)){
-  // FAT also supports these renames. Never replace a file that appears after the original moves.
-  if(rename(staged.handle,destination)){
-   if(!SetFileInformationByHandle(original,FileDispositionInfo,&remove,sizeof(remove)))
-    error=L" The previous store is also retained at "+kept+L".";
-   return true;
+ if(!startupBootPartition(volume,uefi)){
+  SetFileInformationByHandle(staged.handle,FileDispositionInfo,&remove,sizeof(remove));
+  error=L"This partition needs a two-step boot configuration update, but Windows Recovery cannot find its recovery marker at startup. Nothing was changed.";
+  return false;
+ }
+ offline_windows::FileHandle device{CreateFileW(volume.substr(0,volume.size()-1).c_str(),GENERIC_WRITE,
+  FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr)};
+ if(device.handle==INVALID_HANDLE_VALUE){
+  SetFileInformationByHandle(staged.handle,FileDispositionInfo,&remove,sizeof(remove));
+  error=L"The boot configuration volume could not be opened for flushing. Nothing was changed.";
+  return false;
+ }
+ journal::BcdRebuildFiles files;
+ const auto marker=journal::bcdMarker(store);
+ const auto partition=journal::publishBcdMarker(files,store,kept);
+ if(partition.empty()){
+  SetFileInformationByHandle(staged.handle,FileDispositionInfo,&remove,sizeof(remove));
+  error=L"The boot recovery marker could not be saved. Nothing was changed.";return false;
+ }
+ // Persist the marker's directory entry before the live name can disappear.
+ if(!FlushFileBuffers(device.handle)){
+  SetFileInformationByHandle(staged.handle,FileDispositionInfo,&remove,sizeof(remove));
+  error=L"The boot recovery marker could not be flushed. The live boot configuration was not changed.";
+  if(!files.remove(marker))error+=L" Reopen Windows Recovery to review the marker.";
+  return false;
+ }
+ if(files.partitionIdentity(store)!=partition||!journal::atGuidPath(original,store)||!rename(original,oldName)){
+  error=L"The original boot configuration could not be moved. Reopen Windows Recovery to review the marker.";return false;
+ }
+ // FAT renames must leave an intervening file in place.
+ if(rename(staged.handle,destination)){
+  if(!FlushFileBuffers(staged.handle)||!journal::atGuidPath(staged.handle,store)||
+     !SetFilePointerEx(staged.handle,{},nullptr,FILE_BEGIN)||!sameBcdBytes(staged.handle,edited.copy)){
+   error=L"The new boot configuration could not be verified. Reopen Windows Recovery to review the marker.";return false;
   }
-  if(rename(original,destination))error=L"The edited boot configuration could not be installed. The original was put back.";
-  else{
-   error=GetFileAttributesW(store.c_str())!=INVALID_FILE_ATTRIBUTES?
-    L"The boot configuration changed during installation. The edited copy was not installed.":
-    L"The edited boot configuration could not be installed or the original put back.";
-   error+=L" The original is retained at "+kept+L".";
-  }
- }else error=L"The edited boot configuration could not be installed. Nothing was changed.";
- SetFileInformationByHandle(staged.handle,FileDispositionInfo,&remove,sizeof(remove));
+  // Commit the installed directory entry before discarding either copy of the recovery evidence.
+  if(!FlushFileBuffers(device.handle)||!SetFileInformationByHandle(original,FileDispositionInfo,&remove,sizeof(remove))||
+     !files.remove(marker))
+   error=L" Boot configuration cleanup is pending. Reopen Windows Recovery to review the marker.";
+  return true;
+ }
+ if(rename(original,destination)){
+  SetFileInformationByHandle(staged.handle,FileDispositionInfo,&remove,sizeof(remove));
+  error=L"The edited boot configuration could not be installed. The original was put back.";
+  if(!FlushFileBuffers(device.handle)||!files.remove(marker))
+   error+=L" Cleanup is pending. Reopen Windows Recovery to review the marker.";
+ }else{
+  error=GetFileAttributesW(store.c_str())!=INVALID_FILE_ATTRIBUTES?
+   L"The boot configuration changed during installation.":L"The boot configuration could not be installed or the original put back.";
+  error+=L" Reopen Windows Recovery to review the marker. The saved path is "+kept+L".";
+ }
  return false;
 }
 static void editBcd(HWND w){
@@ -758,28 +807,37 @@ static void editBcd(HWND w){
      }
      change.volumes.push_back(volume);
     }
-    size_t done=0;bool reportSaved=true,edited=false;
+    size_t done=0;bool reportSaved=true;
     for(auto& command:checked){
      command.arguments[1]=working->copy; /* The reviewed commands all use /store as their first option. */
      std::wstring args,output;
      for(const auto& item:command.arguments)args+=(args.empty()?L"":L" ")+Quote(item);
      DWORD code=1;
      const bool started=offline_windows::capture(command.tool,args,output,30000,&code);
-     edited=edited||started;
      reportSaved=writeUTF8(candidate,L"\r\n"+command.Line()+L"\r\n"+output+L"\r\nExit code: "+std::to_wstring(code)+L"\r\n",true)&&reportSaved;
      logRepair(result,command.Line(),started?L"exit code "+std::to_wstring(code):L"could not start");
      if(!started||code)break;
      ++done;
     }
     std::wstring installNote;
-    if(edited){
+    const auto total=checked.size();
+    if(!total||done!=total){
+     result.level=3;
+     result.message=L"bcdedit completed "+std::to_wstring(done)+L" of "+std::to_wstring(total)+
+      L" commands on the private copy. No changes were made to the live store. The backup is in the report folder.";
+     if(!reportSaved)result.message+=L" Some command output could not be saved.";
+     writeUTF8(candidate,L"\r\n"+result.message+L"\r\n",true);
+     persistRepair(result,label,L"zero live changes");
+     return;
+    }
+    {
      offline_windows::FileHandle original{CreateFileW(store.c_str(),GENERIC_READ|DELETE,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)}; /* no write sharing: the reviewed bytes cannot change; delete sharing lets the edited copy replace it in one step */
      BY_HANDLE_FILE_INFORMATION current{};
      if(journal::volumeId(root)!=volume||_wcsicmp(FinalPath(letterStore).c_str(),store.c_str())||
         !offline_windows::fileVersion(original.handle,current)||!journal::atGuidPath(original.handle,store)||
         !offline_windows::sameVersion(version,current)||!sameBcdBytes(original.handle,snapshot->copy)){
       result.message=changed;
-     }else if(installBcd(original.handle,store,*working,current.dwFileAttributes,installNote)){
+     }else if(installBcd(original.handle,store,volume,uefi,*working,current.dwFileAttributes,installNote)){
       result.keepChange=true;
      }else result.message=installNote;
      if(!result.keepChange){
@@ -788,11 +846,10 @@ static void editBcd(HWND w){
       return;
      }
     }
-    const auto total=checked.size();
-    persistRepair(result,label,std::to_wstring(done)+L" of "+std::to_wstring(total)+L" changes made");
-    result.level=done!=total?3:reportSaved?1:2;
-    result.message=done==total?L"Done: "+std::to_wstring(done)+(done==1?L" change":L" changes")+L" made to the boot configuration.":
-     L"bcdedit stopped after "+std::to_wstring(done)+L" of "+std::to_wstring(total)+L" changes. The backup of the store is in the report folder.";
+    persistRepair(result,label,std::to_wstring(done)+L" live changes made");
+    if(!installNote.empty())reportSaved=writeUTF8(candidate,L"\r\n"+installNote+L"\r\n",true)&&reportSaved;
+    result.level=reportSaved&&installNote.empty()?1:2;
+    result.message=L"Done: "+std::to_wstring(done)+(done==1?L" change":L" changes")+L" made to the boot configuration.";
     result.message+=installNote;
     if(!reportSaved)result.message+=L" Some command output could not be saved.";
    }))reviewed.message=L"The boot configuration repair could not start. Press Start again.";
@@ -807,12 +864,20 @@ if(child||repairJob||selection()<0)return;if(!finishStoreRebuild(w)){showRebuild
  bool hasSource=sourceChoice();ReviewedDirectory targetGuard(text(targetEdit)),sourceGuard(hasSource?text(sourceEdit):L"");
  auto targetIdentity=targetGuard.identity,bootIdentity=sourceGuard.identity;
  if(targetIdentity.empty()||targetIdentity!=c.targetIdentity||(hasSource&&(bootIdentity.empty()||bootIdentity!=c.sourceIdentity))){say(3,L"The selected folder changed or could not be pinned. Nothing was started.");return;}
- bool boot=bootChoice(),repair=repairChoice();SetWindowTextW(previewEdit,description.c_str());auto prompt=description+L"\r\n\r\n"+(boot?L"This writes boot files and the BCD store on the explicitly selected system partition. The existing BCD store will be backed up first. The machine must be boot-tested afterward.":repair?L"This writes to the selected offline Windows installation.":L"A diagnostic does not request repairs; diagnostic logs will be written.");
+ const bool bootCode=chosen()==-9;
+ bool boot=bootChoice(),repair=repairChoice();SetWindowTextW(previewEdit,description.c_str());auto prompt=description+L"\r\n\r\n"+(bootCode?L"This rewrites BIOS boot code. The first 4 KB of the disk and system partition are backed up first. The machine must be boot-tested afterward.":boot?L"This writes boot files and the BCD store on the explicitly selected system partition. The existing BCD store will be backed up first. The machine must be boot-tested afterward.":repair?L"This writes to the selected offline Windows installation.":L"A diagnostic does not request repairs; diagnostic logs will be written.");
  if(sfcChoice())prompt+=L"\r\nSFC uses the selected Windows folder's parent as /offbootdir. Other boot-directory layouts require a separate servicing workflow.";
  if(!confirm(w,boot?L"Repair the boot files?":repair?L"Start this repair?":L"Run this diagnostic?",prompt,boot?L"Repair boot files":repair?L"Start repair":L"Run diagnostic",repair))return;
  Command checked;std::wstring error;bool valid=buildCommand(checked,prefix,error);
  if(!valid||checked.Line()!=c.Line()||checked.facts!=c.facts||(gptChoice()&&!c.disk.matches(checked.disk))||NativeDirectoryIdentity(text(targetEdit))!=targetIdentity||(hasSource&&NativeDirectoryIdentity(text(sourceEdit))!=bootIdentity)){say(3,L"The target changed after review. Press Start again.");return;}
- const bool bootFiles=boot&&chosen()!=-9;
+ const auto root=text(sourceEdit);
+ std::unique_ptr<RecoveryBootCodeTarget> bootTarget;
+ auto recheckBoot=[&]{return RecheckBootCode(c.bootCode,[&](BootCodeIdentity& out){return bootTarget->read(root,out);},error);};
+ if(bootCode){
+  bootTarget=std::make_unique<RecoveryBootCodeTarget>(root);
+  if(!recheckBoot()){say(3,error);return;}
+ }
+ const bool bootFiles=boot&&!bootCode;
  const auto bootVolume=bootFiles?journal::volumeId(text(sourceEdit)):L"";
  if(bootFiles){
   if(bootVolume.empty()){say(3,L"The system partition could not be identified. Boot repair was not started.");return;}
@@ -845,7 +910,7 @@ if(child||repairJob||selection()<0)return;if(!finishStoreRebuild(w)){showRebuild
    }
    if(!saved){writeUTF8(reportPath,L"The boot files could not be backed up. Boot repair not started.\r\n",true);say(3,L"The boot files could not be backed up, so the boot repair was not started.");return;}
   }else pending.note=L"saved sectors: "+prefix+L".disk-first-4k / .bootsector-first-4k";
-  if(!(code?backupBootSectors(prefix,note):backupBCD(store,prefix,note))||((chosen()==-4||chosen()==-5)&&!moveStoreAside(store,prefix,note))){
+  if(!(code?backupBootSectors(*bootTarget,c.bootCode,prefix,note):backupBCD(store,prefix,note))||((chosen()==-4||chosen()==-5)&&!moveStoreAside(store,prefix,note))){
    writeUTF8(reportPath,L"Backup failed. Boot repair not started.\r\n",true);say(3,L"The backup failed, so the boot repair was not started.");return;
   }
   if(!writeUTF8(reportPath,note,true)){say(3,L"The backup report failed, so boot repair was not started.");return;}
@@ -862,6 +927,10 @@ if(child||repairJob||selection()<0)return;if(!finishStoreRebuild(w)){showRebuild
  }
  auto line=c.Line();const auto workingDirectory=systemDir();
  if(setup&&gptChoice()&&!RecheckMbr2Gpt(fs,text(targetEdit),c,error)){
+  DeleteProcThreadAttributeList(si.lpAttributeList);CloseHandle(input);CloseHandle(output);
+  writeUTF8(reportPath,error+L"\r\n",true);say(3,error);return;
+ }
+ if(setup&&bootCode&&!recheckBoot()){
   DeleteProcThreadAttributeList(si.lpAttributeList);CloseHandle(input);CloseHandle(output);
   writeUTF8(reportPath,error+L"\r\n",true);say(3,error);return;
  }

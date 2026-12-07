@@ -20,11 +20,13 @@ static void (*duringAsk)()=nullptr; // runs while a question is "open" (a messag
 static HRESULT WINAPI fixtureTaskDialog(const TASKDIALOGCONFIG*c,int*pressed,int*,BOOL*){++questions;if(duringAsk)duringAsk();lastDefault=c->nDefaultButton;lastYes=c->pButtons[0].pszButtonText;lastNo=c->pButtons[1].pszButtonText;lastInstruction=c->pszMainInstruction;lastContent=c->pszContent?c->pszContent:L"";lastExpanded=c->pszExpandedInformation?c->pszExpandedInformation:L"";if(pressed)*pressed=answer;return S_OK;}
 #endif
 #include "native_ui.hpp"
+#include "tool_links.hpp"
 #include "grouped_list.hpp"
 #ifdef WINDOWS_FIXES_TEST
 [[maybe_unused]] static const bool dialogSeam=(ui::taskDialog=fixtureTaskDialog,true);
 #endif
 #include "windows_fixes_core.hpp"
+#include "knowledge_base.hpp"
 #pragma comment(lib,"user32.lib")
 #pragma comment(lib,"shell32.lib")
 #pragma comment(lib,"ole32.lib")
@@ -264,7 +266,7 @@ void finishRun(size_t undoFailures){if(app.thread){WaitForSingleObject(app.threa
    auto at=[](const fixes::Outcome&o){size_t i=0;while(i<app.plan.size()&&app.plan[i].id!=o.id)++i;return i;};
    std::stable_sort(app.outcomes.begin(),app.outcomes.end(),[&](const fixes::Outcome&a,const fixes::Outcome&b){return at(a)<at(b);});}}
  std::wstring t;bool failed=false,restart=false;for(size_t i=0;i<app.outcomes.size();++i){auto&o=app.outcomes[i];const std::wstring name=app.plan[i].name;
-  if(o.ok){const bool r=app.plan[i].restartNeeded;restart=restart||r;t+=name+L": done, "+std::to_wstring(o.stepsRun)+(o.stepsRun==1?L" step":L" steps")+(r?L". Restart needed":L"")+L"\r\n";}else{failed=true;t+=name+L": stopped at \""+o.failedStep+L"\" ("+(o.detail.empty()?L"Windows error "+std::to_wstring(o.error):o.detail)+L")."+(o.error==ERROR_FILE_TOO_LARGE?L" The file is too large to keep a copy for Undo (limit 16 MB), so it was left unchanged.":L"")+L" Later steps did not run."+(app.plan[i].restartNeeded?L" Restart needed":L"")+L"\r\n";restart=restart||app.plan[i].restartNeeded;}
+  if(o.ok){const bool r=app.plan[i].restartNeeded;restart=restart||r;t+=name+L": done, "+std::to_wstring(o.stepsRun)+(o.stepsRun==1?L" step":L" steps")+(r?L". Restart needed":L"")+L"\r\n";}else{failed=true;const auto* meaning=(o.detail.empty()||o.error==ERROR_FILE_TOO_LARGE)?knowledge::wayFixError(o.error):nullptr;t+=name+L": stopped at \""+o.failedStep+L"\" ("+(o.detail.empty()?L"Windows error "+std::to_wstring(o.error):o.detail)+L")."+(meaning?L" "+std::wstring(meaning->meaning):L"")+L" Later steps did not run."+(app.plan[i].restartNeeded?L" Restart needed":L"")+L"\r\n";restart=restart||app.plan[i].restartNeeded;}
   for(auto&n:o.notes)t+=L"  "+n+L"\r\n";}
  if(app.outcomes.size()<app.plan.size())t+=L"\r\n"+std::to_wstring(app.plan.size()-app.outcomes.size())+L" fix(es) did not run.\r\n";
  if(restart)t+=L"\r\nRestart needed. Restart Windows to finish the changes above.\r\n";
@@ -438,7 +440,7 @@ HWND createWindow(HINSTANCE instance){WNDCLASSW c{};c.hInstance=instance;c.lpfnW
 }
 #ifndef WINDOWS_FIXES_TEST
 namespace {
-void parse(int argc,wchar_t**argv){for(int i=1;i<argc;++i){if(!_wcsicmp(argv[i],L"--preview"))opts.preview=true;else if(!_wcsicmp(argv[i],L"--fix")&&i+1<argc)opts.fix=wcstoul(argv[++i],nullptr,10);
+void parse(int argc,wchar_t**argv){opts.fix=static_cast<unsigned>(tool_links::route(tool_links::Kind::Repair));for(int i=1;i<argc&&wcsncmp(argv[1],L"--route-",8);++i){if(!_wcsicmp(argv[i],L"--preview"))opts.preview=true;else if(!_wcsicmp(argv[i],L"--fix")&&i+1<argc)opts.fix=wcstoul(argv[++i],nullptr,10);
 #ifdef WINDOWS_FIXES_INERT
   else if(!_wcsicmp(argv[i],L"--dpi")&&i+1<argc)opts.dpi=wcstoul(argv[++i],nullptr,10);
 #endif

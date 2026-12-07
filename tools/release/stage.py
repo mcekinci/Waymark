@@ -10,6 +10,7 @@ from release_env import suite, work, version, stage, previous_stage as previous
 
 sys.path.insert(0, str(suite / 'tools'))
 from build_fast_payload import group, arch
+from launch_catalog import seal, windows_launchers, windows_targets
 from pe_binary import PE, validate_layout
 from public_drivers import APPROVED_PACKAGES, filter_network, public_release
 from vendor_payloads import retired_vendor_path
@@ -232,15 +233,16 @@ modified = (modified | driver_modified) - removed
 scan_args = ['--public'] if public else []
 subprocess.run([sys.executable, str(Path(__file__).with_name('legacy-scan.py')), str(runtime), *scan_args],
                check=True)
+for name, expected_digest in replacement_digests.items():
+    if digest(runtime / name) != expected_digest:
+        raise ValueError(name)
+modified.update(seal(runtime, required=windows_targets(), launchers=windows_launchers()))
 records = []
 for file in sorted(runtime.rglob('*')):
     if not file.is_file():
         continue
     name = file.relative_to(runtime).as_posix()
     sha = digest(file)
-    if name in replacement_digests:
-        if not (sha == replacement_digests[name]):
-            raise ValueError(name)
     records.append({'path': name, 'sha256': sha, 'bytes': file.stat().st_size, 'group': group(name, public_notices=public), 'arch': arch(name)})
 old = {r['path']: r for r in json.loads((previous / 'payload-manifest.json').read_text(encoding='utf-8-sig'))}
 expected = (set(old) | set(added) | driver_modified) - removed

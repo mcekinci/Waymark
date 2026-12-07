@@ -623,7 +623,6 @@ Verdict abortSelfTest(Drive& drive,const std::string& reason){
  if(error)return {R::Skipped,reason+" The abort command failed (error "+std::to_string(error)+"); the drive may still be testing.",true};
  return {R::Skipped,reason+" The drive self-test was aborted."};
 }
-const char* const ataSelfTestStatus[]={"completed without error","aborted by the host","interrupted by a reset","failed with a fatal error","failed in an unknown test element","failed its electrical element","failed its servo/seek element","failed its read element","failed: handling damage suspected"};
 Verdict ataSelfTest(Drive& d,Run& run,int code){
  const std::string what=code==1?"short":code==2?"extended":"conveyance";
  if(d.kind!=Drive::Ata)return {R::NotApplicable,"Not an ATA/SATA drive."};if(d.access)return denied(d);
@@ -639,12 +638,12 @@ Verdict ataSelfTest(Drive& d,Run& run,int code){
   if(answered&&status==0xF)seen=true;
   // Until the drive shows progress or logs a new entry, the status byte may still describe an older test.
   if(status==0xF||(!seen&&!(before>=0&&d.smart(SMART_READ_LOG,6,1,log)&&log[508]!=before))){if(watch.ms()>deadline)return abortSelfTest(d,"The "+what+" self-test did not finish within "+std::to_string(deadline/60000)+" minutes.");continue;}
-  std::string text="The "+what+" self-test "+(status<9?ataSelfTestStatus[status]:"ended with unknown status "+std::to_string(status))+" after "+std::to_string(watch.ms()/1000)+" s (drive estimate "+std::to_string(minutes)+" min).";
+  const auto* known=knowledge::ataSelfTest(status);
+  std::string text="The "+what+" self-test "+(known?known->meaning:"ended with unknown status "+std::to_string(status))+" after "+std::to_string(watch.ms()/1000)+" s (drive estimate "+std::to_string(minutes)+" min).";
   if(status==0)return {R::Passed,text};if(status<3||status>8)return {R::Skipped,text};
   if(d.smart(SMART_READ_LOG,6,1,log)&&log[508]>=1&&log[508]<=21){const BYTE* e=log+2+(log[508]-1)*24;if(unsigned(e[1]>>4)==status)text+=" Failing LBA: "+std::to_string(le(e+5,4))+".";}
   return {R::Failed,text};}
 }
-const char* const nvmeSelfTestResult[]={"completed without error","aborted by a command","aborted by a controller reset","aborted by namespace removal","aborted by a format","failed with a fatal error","failed in an unknown segment","failed in segment","aborted for an unknown reason","aborted by a sanitize"};
 Verdict nvmeSelfTest(Drive& d,Run& run,int code){
  const std::string what=code==1?"short":"extended";
  if(d.kind!=Drive::Nvme)return {R::NotApplicable,"Not an NVMe drive."};if(d.access)return denied(d);
@@ -659,7 +658,9 @@ Verdict nvmeSelfTest(Drive& d,Run& run,int code){
   if(answered&&log[0])seen=true;
   // A new newest entry, or progress seen earlier, distinguishes this test from an older identical entry.
   if(!answered||log[0]||(!seen&&!memcmp(e,before,sizeof(before)))){if(watch.ms()>deadline)return abortSelfTest(d,"The "+what+" self-test did not finish within "+std::to_string(deadline/60000)+" minutes.");continue;}
-  const unsigned result=e[0]&0xF;std::string text="The "+what+" self-test "+(result<10?nvmeSelfTestResult[result]:"ended with unknown result "+std::to_string(result))+(result==7?" "+std::to_string(e[1]):"")+" after "+std::to_string(watch.ms()/1000)+" s.";
+  const unsigned result=e[0]&0xF;
+  if(result==0xF)return {R::Skipped,"The NVMe self-test log "+std::string(knowledge::nvmeSelfTest(result)->meaning)+"."};
+  const auto* known=knowledge::nvmeSelfTest(result);std::string text="The "+what+" self-test "+(known?known->meaning:"ended with unknown result "+std::to_string(result))+(result==7?" "+std::to_string(e[1]):"")+" after "+std::to_string(watch.ms()/1000)+" s.";
   if(result==0)return {R::Passed,text};if(result<5||result>7)return {R::Skipped,text};
   if(e[2]&2)text+=" Failing LBA: "+std::to_string(le(e+16,8))+".";return {R::Failed,text};}
 }

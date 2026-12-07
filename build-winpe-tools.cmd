@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" amd64 >nul
+call "%~dp0tools\vcvars.cmd" amd64 >nul
 if errorlevel 1 exit /b 1
 if not exist "build\WinPE" mkdir "build\WinPE"
 call "%~dp0tools\release\build-identity.cmd" || exit /b 1

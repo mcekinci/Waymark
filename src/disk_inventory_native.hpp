@@ -114,7 +114,19 @@ inline diskclone::Endpoint endpoint(const std::shared_ptr<Handle>&h,const Disk&d
 #include "vss_live.hpp"
 #include "target_lock.hpp"
 namespace physical {
-struct Reviewed {std::shared_ptr<Handle> source,target;Disk from,to;bool live=false,restore=false,grow=false,verifyBeforeWrite=false,rawMbr=false;std::vector<std::pair<uint64_t,uint64_t>> ranges; /* restore in place: only these partitions */int erase=0; /* 0 keep, 1 erase old partitions, 2 also write zeros */std::vector<live::Volume> volumes;std::vector<Part> imageParts;std::wstring image,expected,imageInfo;};
+struct Reviewed {std::shared_ptr<Handle> source,target;Disk from,to;bool live=false,restore=false,grow=false,verifyBeforeWrite=false,rawMbr=false;std::vector<std::pair<uint64_t,uint64_t>> ranges; /* restore in place: only these partitions */int erase=0; /* 0 keep, 1 erase old partitions, 2 also write zeros */std::vector<live::Volume> volumes;std::vector<Part> imageParts;std::wstring image,expected,imageInfo;std::vector<std::wstring> writerRecords;};
+inline std::vector<std::wstring> reviewWriter(const std::wstring& key){
+ DWORD error=ERROR_SUCCESS;std::wstring note;
+ auto writer=target_lock::Writer::acquire(key,note,error);
+ if(!writer)throw image::Failure(live::narrow(note).c_str(),error);
+ target_lock::WriterRecords records(key);
+ error=records.read();
+ if(error)throw image::Failure("WayDisk could not check this destination's interruption record. No destination bytes were written.",error);
+ return std::move(records.files);
+}
+inline std::wstring interruptedWriterReview(const Reviewed& review){
+ return review.writerRecords.empty()?L"":L"A previous WayDisk write to this destination was interrupted. The destination may be incomplete. Check the disk and the selected operation before continuing.";
+}
 // A .wimg carries its logical sector size. Raw MBR needs a sector size recorded with its digest.
 // Raw GPT without a recorded size is validated by reading its GPT at the destination's sector size.
 using ImageRead=std::function<size_t(uint64_t,void*,size_t)>;
@@ -133,7 +145,7 @@ inline diskclone::Endpoint imageEndpoint(const std::shared_ptr<Handle>&h,const s
 inline std::wstring liveSourceUnavailable(const Disk&d){std::wstring reason=d.issue;if(!d.rawReadable){if(!reason.empty())reason+=L" ";reason+=L"Waymark cannot read this disk (Windows error "+std::to_wstring(d.rawReadError)+L"). Run Waymark as administrator.";}return reason;}
 inline std::shared_ptr<Reviewed> review(const Disk&source,const Disk&target,bool liveSource=false){
  diskclone::need(source.issue.empty()&&target.issue.empty(),"Selected hardware metadata is unavailable. Inspect its discovery error and refresh.");
- auto r=std::make_shared<Reviewed>();r->live=liveSource;r->source=std::make_shared<Handle>(CreateFileW(source.path.c_str(),GENERIC_READ,liveSource?FILE_SHARE_READ|FILE_SHARE_WRITE:FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));requireOpen(*r->source,"source disk");r->target=std::make_shared<Handle>(openTargetForReview(target.path,CreateFileW));requireOpen(*r->target,"destination disk");
+ auto r=std::make_shared<Reviewed>();r->writerRecords=reviewWriter(target.hardwareId);r->live=liveSource;r->source=std::make_shared<Handle>(CreateFileW(source.path.c_str(),GENERIC_READ,liveSource?FILE_SHARE_READ|FILE_SHARE_WRITE:FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));requireOpen(*r->source,"source disk");r->target=std::make_shared<Handle>(openTargetForReview(target.path,CreateFileW));requireOpen(*r->target,"destination disk");
  r->from=inspect(r->source->h,source.path);r->to=inspect(r->target->h,target.path);r->from.mounts=source.mounts;r->to.mounts=target.mounts;
  diskclone::need(diskclone::same(source.state,r->from.state)&&diskclone::same(target.state,r->to.state),"Hardware or disk state changed since selection. Refresh the inventory.");diskclone::eligible(r->from.state,r->to.state,liveSource);
  DWORD got=0;diskclone::need(ctl(r->target->h,IOCTL_DISK_IS_WRITABLE,nullptr,0,nullptr,0,got),"Destination media is not writable.");auto s=endpoint(r->source,r->from);diskclone::plan(s,r->from.state,r->to.state);if(liveSource)r->volumes=live::volumes(r->from.state.number,r->from.state.logical,s.read);return r;
@@ -172,10 +184,31 @@ inline bool partitionSizeMatches(const DRIVE_LAYOUT_INFORMATION_EX& layout,DWORD
  }
  return false;
 }
-template<class StillReviewed> inline std::wstring growLastPartition(HANDLE disk,DWORD number,uint64_t diskBytes,uint32_t sector,StillReviewed stillReviewed){
+template<class Enumerate=decltype(&target_lock::volumesOn),class Open=decltype(&CreateFileW),
+         class Verify=decltype(&target_lock::currentExtentsMatch)>
+inline Handle openGrowthVolume(DWORD disk,uint64_t start,uint64_t length,const std::wstring& expected,std::wstring& name,
+ Enumerate enumerate=target_lock::volumesOn,Open open=CreateFileW,Verify verify=target_lock::currentExtentsMatch){
+ std::vector<target_lock::Volume> volumes;
+ if(!enumerate(disk,volumes,nullptr))return Handle(INVALID_HANDLE_VALUE);
+ const target_lock::Volume* match=nullptr;
+ for(const auto& volume:volumes){
+  if(volume.extents.size()!=1)continue;
+  const auto& extent=volume.extents.front();
+  if(extent.DiskNumber!=disk||uint64_t(extent.StartingOffset.QuadPart)!=start||uint64_t(extent.ExtentLength.QuadPart)!=length)continue;
+  if(match)return Handle(INVALID_HANDLE_VALUE);
+  match=&volume;
+ }
+ if(!match||(!expected.empty()&&_wcsicmp(expected.c_str(),match->name.c_str())))return Handle(INVALID_HANDLE_VALUE);
+ auto path=match->name;path.pop_back();
+ HANDLE handle=open(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);
+ if(handle!=INVALID_HANDLE_VALUE&&!verify(handle,*match)){CloseHandle(handle);handle=INVALID_HANDLE_VALUE;}
+ if(handle!=INVALID_HANDLE_VALUE)name=match->name;
+ return Handle(handle);
+}
+template<class StillReviewed,class Open,class Filesystem,class Ioctl> inline std::wstring growLastPartition(HANDLE disk,DWORD number,uint64_t diskBytes,uint32_t sector,StillReviewed stillReviewed,Open open,Filesystem filesystem,Ioctl ioctl,bool* incomplete=nullptr){
  if(!stillReviewed())return L" WayDisk skipped Grow because the destination identity could not be confirmed.";
  std::vector<BYTE> buffer(64*1024);DWORD got=0;
- if(!DeviceIoControl(disk,IOCTL_DISK_GET_DRIVE_LAYOUT_EX,nullptr,0,buffer.data(),DWORD(buffer.size()),&got,nullptr))return L" The last partition was not grown: the new layout could not be read.";
+ if(!ioctl(disk,IOCTL_DISK_GET_DRIVE_LAYOUT_EX,nullptr,0,buffer.data(),DWORD(buffer.size()),&got,nullptr))return L" The last partition was not grown: the new layout could not be read.";
  auto l=reinterpret_cast<DRIVE_LAYOUT_INFORMATION_EX*>(buffer.data());std::vector<Part> parts;std::vector<DWORD> numbers;
  constexpr auto header=offsetof(DRIVE_LAYOUT_INFORMATION_EX,PartitionEntry);
  if(got<header||got>buffer.size()||l->PartitionCount>(got-header)/sizeof(PARTITION_INFORMATION_EX))return L" The partition layout could not be verified for Grow.";
@@ -183,31 +216,49 @@ template<class StillReviewed> inline std::wstring growLastPartition(HANDLE disk,
  const uint64_t usableEnd=l->PartitionStyle==PARTITION_STYLE_GPT?uint64_t(l->Gpt.StartingUsableOffset.QuadPart+l->Gpt.UsableLength.QuadPart):std::min<uint64_t>(diskBytes,(1ull<<32)*sector);
  const auto g=growLast(parts,usableEnd);
  if(g.index==SIZE_MAX)return L" The last partition was left at its size: it is not a data partition, or there is little free space after it.";
+ const auto start=parts[g.index].start;
+ std::wstring name;
+ auto before=open(number,start,parts[g.index].length,L"",name);
+ if(!before.valid()||filesystem(before.h)!=L"NTFS")return L" WayDisk skipped Grow because an exact NTFS volume could not be confirmed.";
+ if(!stillReviewed())return L" WayDisk skipped Grow because the destination identity could not be confirmed.";
  DISK_GROW_PARTITION grow{};grow.PartitionNumber=numbers[g.index];grow.BytesToGrow.QuadPart=LONGLONG(g.bytes);
- if(!DeviceIoControl(disk,IOCTL_DISK_GROW_PARTITION,&grow,sizeof(grow),nullptr,0,&got,nullptr))return L" The last partition could not be grown (Windows error "+std::to_wstring(GetLastError())+L"); it keeps its restored size.";
- DeviceIoControl(disk,IOCTL_DISK_UPDATE_PROPERTIES,nullptr,0,nullptr,0,&got,nullptr);
- const uint64_t start=parts[g.index].start,length=parts[g.index].length+g.bytes;
- if(!DeviceIoControl(disk,IOCTL_DISK_GET_DRIVE_LAYOUT_EX,nullptr,0,buffer.data(),DWORD(buffer.size()),&got,nullptr)||got>buffer.size()||
+ if(incomplete)*incomplete=true;
+ if(!ioctl(disk,IOCTL_DISK_GROW_PARTITION,&grow,sizeof(grow),nullptr,0,&got,nullptr))return L" The last partition could not be grown (Windows error "+std::to_wstring(GetLastError())+L"); it keeps its restored size.";
+ ioctl(disk,IOCTL_DISK_UPDATE_PROPERTIES,nullptr,0,nullptr,0,&got,nullptr);
+ const uint64_t length=parts[g.index].length+g.bytes;
+ if(!ioctl(disk,IOCTL_DISK_GET_DRIVE_LAYOUT_EX,nullptr,0,buffer.data(),DWORD(buffer.size()),&got,nullptr)||got>buffer.size()||
     !partitionSizeMatches(*l,got,grow.PartitionNumber,start,length))return L" Windows accepted the partition growth, but WayDisk could not verify the new size. NTFS extension was skipped.";
  const auto grown=L" The last partition grew by "+image::sizeLabel(g.bytes)+L" to "+image::sizeLabel(length);
- for(int attempt=0;attempt<20;++attempt){wchar_t name[MAX_PATH]{};HANDLE search=FindFirstVolumeW(name,MAX_PATH);
-  if(search!=INVALID_HANDLE_VALUE){do{std::wstring path=name;if(path.back()==L'\\')path.pop_back();HANDLE v=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);if(v==INVALID_HANDLE_VALUE)continue;
-    VOLUME_DISK_EXTENTS e{};const bool here=DeviceIoControl(v,IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,nullptr,0,&e,sizeof(e),&got,nullptr)&&e.NumberOfDiskExtents==1&&e.Extents[0].DiskNumber==number&&got>=sizeof(e)&&uint64_t(e.Extents[0].StartingOffset.QuadPart)==start&&uint64_t(e.Extents[0].ExtentLength.QuadPart)==length;
-    if(!here){CloseHandle(v);continue;}FindVolumeClose(search);wchar_t fs[MAX_PATH]{};GetVolumeInformationByHandleW(v,nullptr,0,nullptr,nullptr,nullptr,fs,MAX_PATH);
-    if(_wcsicmp(fs,L"NTFS")){CloseHandle(v);return grown+L", but its file system is "+(fs[0]?std::wstring(fs):L"unknown")+L": extend it with that system's own tools.";}
-    if(!stillReviewed()){CloseHandle(v);return grown+L". WayDisk skipped the NTFS extension because the destination identity could not be confirmed.";}
-    LONGLONG sectors=LONGLONG(length/sector);const bool extended=DeviceIoControl(v,FSCTL_EXTEND_VOLUME,&sectors,sizeof(sectors),nullptr,0,&got,nullptr)!=FALSE;const DWORD error=GetLastError();
-    NTFS_VOLUME_DATA_BUFFER data{};
-    const bool measured=extended&&DeviceIoControl(v,FSCTL_GET_NTFS_VOLUME_DATA,nullptr,0,&data,sizeof(data),&got,nullptr)&&
-        got>=sizeof(data)&&data.BytesPerSector==sector&&data.NumberSectors.QuadPart>0;
-    CloseHandle(v);
-    if(!extended)return grown+L". NTFS extension failed (Windows error "+std::to_wstring(error)+L").";
-    if(!measured)return grown+L". Windows accepted the NTFS extension, but WayDisk could not verify the new file-system size.";
-    const auto observed=uint64_t(data.NumberSectors.QuadPart);
-    if(observed!=uint64_t(sectors))return grown+L". NTFS reported "+std::to_wstring(observed)+L" sectors after extension; the requested size was "+std::to_wstring(sectors)+L" sectors.";
-    return grown+L". NTFS size verified at "+image::sizeLabel(length)+L".";}while(FindNextVolumeW(search,name,MAX_PATH));FindVolumeClose(search);}
-  Sleep(500);}
- return grown+L", but its volume did not appear; extend the volume in Disk Management.";}
+ for(int attempt=0;attempt<20;++attempt){
+  std::wstring currentName;
+  auto volume=open(number,start,length,name,currentName);
+  if(!volume.valid()){Sleep(500);continue;}
+  if(!stillReviewed())return grown+L". WayDisk skipped the NTFS extension because the destination identity could not be confirmed.";
+  LONGLONG sectors=LONGLONG(length/sector);
+   if(filesystem(volume.h)!=L"NTFS")return grown+L". WayDisk skipped the NTFS extension because the reopened volume is no longer confirmed to be NTFS.";
+  if(!ioctl(volume.h,FSCTL_EXTEND_VOLUME,&sectors,sizeof(sectors),nullptr,0,&got,nullptr))
+   return grown+L". NTFS extension failed (Windows error "+std::to_wstring(GetLastError())+L").";
+  NTFS_VOLUME_DATA_BUFFER data{};
+  if(!ioctl(volume.h,FSCTL_GET_NTFS_VOLUME_DATA,nullptr,0,&data,sizeof(data),&got,nullptr)||
+     got<sizeof(data)||data.BytesPerSector!=sector||data.NumberSectors.QuadPart<=0)
+   return grown+L". Windows accepted the NTFS extension, but WayDisk could not verify the new file-system size.";
+  const auto observed=uint64_t(data.NumberSectors.QuadPart);
+  if(observed!=uint64_t(sectors))return grown+L". NTFS reported "+std::to_wstring(observed)+L" sectors after extension; the requested size was "+std::to_wstring(sectors)+L" sectors.";
+  if(incomplete)*incomplete=false;
+  return grown+L". NTFS size verified at "+image::sizeLabel(length)+L".";
+ }
+ return grown+L", but its volume did not appear; extend the volume in Disk Management.";
+}
+template<class StillReviewed> inline std::wstring growLastPartition(HANDLE disk,DWORD number,uint64_t diskBytes,uint32_t sector,StillReviewed stillReviewed,bool* incomplete=nullptr){
+ const auto open=[](DWORD diskNumber,uint64_t start,uint64_t length,const std::wstring& expected,std::wstring& name){
+  return openGrowthVolume(diskNumber,start,length,expected,name);
+ };
+ return growLastPartition(disk,number,diskBytes,sector,stillReviewed,open,[](HANDLE volume){
+  wchar_t fs[MAX_PATH]{};
+  if(!GetVolumeInformationByHandleW(volume,nullptr,0,nullptr,nullptr,nullptr,fs,MAX_PATH))return std::wstring{};
+  return !_wcsicmp(fs,L"NTFS")?std::wstring(L"NTFS"):std::wstring(fs);
+ },DeviceIoControl,incomplete);
+}
 inline std::vector<std::pair<uint64_t,uint64_t>> inPlaceRanges(const std::vector<Part>&image,const std::vector<Part>&target,const std::vector<size_t>&chosen,const diskclone::State&from,const diskclone::State&to){
  auto ranges=inPlaceRanges(image,target,chosen);diskclone::restoreRangeBytes(ranges,from,to);return ranges;
 }
@@ -226,7 +277,7 @@ inline std::vector<Part> reviewRestoreLayout(diskclone::Endpoint&s,const diskclo
 inline bool rawMbrSectorMatches(DWORD recorded,DWORD destination){return recorded>=512&&recorded<=4096&&(recorded&(recorded-1))==0&&recorded==destination;}
 inline std::shared_ptr<Reviewed> reviewRestore(const std::wstring&imagePath,const Disk&target,bool inPlace=false){
  diskclone::need(target.issue.empty(),"Selected hardware metadata is unavailable. Inspect its discovery error and refresh.");auto path=image::fullPath(imagePath);diskclone::need(image::normalFilePath(path),"Choose an ordinary image file to restore.");
- auto r=std::make_shared<Reviewed>();r->restore=true;r->image=path;
+ auto r=std::make_shared<Reviewed>();r->writerRecords=reviewWriter(target.hardwareId);r->restore=true;r->image=path;
  r->source=std::make_shared<Handle>(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr));requireOpen(*r->source,"source image");r->target=std::make_shared<Handle>(openTargetForReview(target.path,CreateFileW));requireOpen(*r->target,"destination disk");
  diskclone::need(GetFileType(r->source->h)==FILE_TYPE_DISK,"The image is not a regular file.");
  r->to=inspect(r->target->h,target.path);r->to.mounts=target.mounts;diskclone::need(diskclone::same(target.state,r->to.state),"Hardware or disk state changed since selection. Refresh the inventory.");
@@ -265,23 +316,60 @@ inline bool stillReviewedDestination(const Reviewed& reviewed,bool layout=true){
   return sameDestination(expected,inspect(reviewed.target->h,reviewed.to.path,layout).state,inspect(current.h,reviewed.to.path,layout).state);
  }catch(const std::exception&){return false;}
 }
+template<class StillReviewed,class Inspect>
+inline std::shared_ptr<Disk> observeDestinationLayout(const std::string& identity,StillReviewed stillReviewed,Inspect inspectLayout){
+ try{
+  if(!stillReviewed())return {};
+  auto observed=inspectLayout();
+  if(identity.empty()||observed.state.identity!=identity||!stillReviewed())return {};
+  return std::make_shared<Disk>(std::move(observed));
+ }catch(const std::exception&){return {};}
+}
 inline bool refreshDestination(const diskclone::Outcome& outcome,bool inPlace){return inPlace||outcome.success||!outcome.incomplete;}
-inline image::Result run(const std::shared_ptr<Reviewed>&r,std::atomic<bool>&cancel,image::Progress&progress){image::Result result;
+struct NativeCloneOperations {
+ diskclone::Endpoint source(const Reviewed& review) const{
+  return review.restore?imageEndpoint(review.source,review.image,review.from.state.logical?review.from.state.logical:review.to.state.logical):endpoint(review.source,review.from);
+ }
+ diskclone::Endpoint destination(const Reviewed& review) const{return endpoint(review.target,review.to);}
+ bool stillReviewed(const Reviewed& review,bool layout=true) const{return stillReviewedDestination(review,layout);}
+ std::shared_ptr<target_lock::Held> lockDestination(const Reviewed& review,std::wstring& note,DWORD& error) const{
+  return target_lock::lockDisk(review.to.state.number,[&]{return stillReviewed(review);},note,error);
+ }
+ void refresh(const Reviewed& review) const{
+  DWORD got=0;DeviceIoControl(review.target->h,IOCTL_DISK_UPDATE_PROPERTIES,nullptr,0,nullptr,0,&got,nullptr);
+ }
+ std::wstring grow(const Reviewed& review,bool& incomplete) const{
+  return growLastPartition(review.target->h,review.to.state.number,review.to.state.bytes,review.to.state.logical,[&]{return stillReviewed(review,false);},&incomplete);
+ }
+ Disk inspectLayout(const Reviewed& review) const{return inspect(review.target->h,review.to.path);}
+};
+template<class Operations=const NativeCloneOperations>
+inline image::Result run(const std::shared_ptr<Reviewed>&r,std::atomic<bool>&cancel,image::Progress&progress,Operations& operations=NativeCloneOperations{}){image::Result result;
  const bool inPlace=!r->ranges.empty();
  const bool mandatoryHash=r->restore&&(inPlace||r->grow||r->rawMbr);
  if((mandatoryHash||r->verifyBeforeWrite)&&(!r->restore||r->expected.empty())){result.error=ERROR_INVALID_PARAMETER;result.message=L"This restore requires a recorded SHA-256. No destination bytes were written.";return result;}
  bool verifyingSource=r->restore&&!r->expected.empty()&&(mandatoryHash||r->verifyBeforeWrite||r->from.state.bytes>r->to.state.bytes);
  try{std::shared_ptr<live::Snapshot> snapshot; // declared first so the endpoints holding snapshot devices close before VSS releases the set
-  auto s=r->restore?imageEndpoint(r->source,r->image,r->from.state.logical?r->from.state.logical:r->to.state.logical):endpoint(r->source,r->from),d=endpoint(r->target,r->to);
+  auto s=operations.source(*r),d=operations.destination(*r);
   if(r->live){progress.phase=5;std::vector<diskclone::Frozen> frozen;try{diskclone::need(diskclone::same(r->from.state,s.state()),"The live source changed. Review again.");r->volumes=live::volumes(r->from.state.number,r->from.state.logical,s.read);snapshot=live::take(r->volumes,frozen,r->erase!=2?s.read:nullptr);}catch(const std::exception&e){result.error=ERROR_GEN_FAILURE;result.message=L"VSS snapshot failed before any write: "+wide(e.what());return result;}if(!frozen.empty())s.unused=[frozen](uint64_t off,size_t n){return diskclone::allFree(frozen,off,n);};s.read=diskclone::snapshotReads(s.read,std::move(frozen));}
   if(verifyingSource){
    if(!sourceReferenceMatches(s,r->from.state.bytes,r->expected,cancel,progress))throw image::Failure("The image does not match the SHA-256 recorded when it was created.",ERROR_CRC);
    if(cancel)throw image::Failure("Cancelled before restore.",ERROR_CANCELLED);
    verifyingSource=false;
   }
-  const auto stillReviewed=[&]{return stillReviewedDestination(*r);};
-  if(!stillReviewed()){result.error=ERROR_DEVICE_NOT_CONNECTED;result.message=L"Destination identity changed or could not be confirmed. Review the disk again. No destination bytes were written.";return result;}
-  std::wstring busy,growNote;auto targetLocks=target_lock::lockDisk(r->to.state.number,stillReviewed,busy,result.error);if(!targetLocks){result.message=busy;return result;}
+  std::wstring busy,growNote;
+  auto writer=target_lock::Writer::acquire(r->to.hardwareId,busy,result.error);
+  if(!writer){result.message=busy;return result;}
+  target_lock::WriterRecords records(r->to.hardwareId);
+  if((result.error=records.read())!=ERROR_SUCCESS){result.message=L"WayDisk could not check this destination's interruption record. No destination bytes were written.";return result;}
+  if(records.files!=r->writerRecords){
+   result.error=ERROR_ABANDONED_WAIT_0;
+   result.message=L"The destination's interruption record changed after your review. A previous write may have left the disk incomplete. Review the destination again. No destination bytes were written.";
+   return result;
+  }
+  if(!operations.stillReviewed(*r)){result.error=ERROR_DEVICE_NOT_CONNECTED;result.message=L"Destination identity changed or could not be confirmed. Review the disk again. No destination bytes were written.";return result;}
+  auto targetLocks=operations.lockDestination(*r,busy,result.error);if(!targetLocks){result.message=busy;return result;}
+  if((result.error=records.begin())!=ERROR_SUCCESS){result.message=L"WayDisk could not save this destination's in-progress record. No destination bytes were written.";return result;}
   auto report=[&](uint64_t n,uint64_t total,unsigned phase){progress.done=n;progress.total=total;progress.phase=phase;};
   auto out=inPlace?diskclone::restoreRanges<image::Sha256>(s,d,r->from.state,r->to.state,cancel,report,r->ranges):diskclone::clone<image::Sha256>(s,d,r->from.state,r->to.state,cancel,report,r->live,eraseRanges(*r),(r->restore||r->live)&&r->erase!=2);result.success=out.success;result.cancelled=out.cancelled;result.incomplete=out.incomplete;result.bytes=out.bytes;result.message=out.message;result.sha256=out.sha256;result.error=out.success?0:out.cancelled?ERROR_CANCELLED:ERROR_INVALID_DATA;
   if(out.success&&r->restore&&!inPlace&&!r->expected.empty()&&!out.trimmed&&_wcsicmp(r->expected.c_str(),out.sha256.c_str())){
@@ -289,15 +377,23 @@ inline image::Result run(const std::shared_ptr<Reviewed>&r,std::atomic<bool>&can
    result.message=L"The image does not match the SHA-256 recorded when it was created. The destination is INCOMPLETE and must not be used.";
   }
   targetLocks.reset();
-  if(refreshDestination(out,inPlace)){DWORD got=0;DeviceIoControl(r->target->h,IOCTL_DISK_UPDATE_PROPERTIES,nullptr,0,nullptr,0,&got,nullptr);}
+  if(refreshDestination(out,inPlace))operations.refresh(*r);
   else result.message+=L" WayDisk did not refresh the disk layout. Keep the destination disconnected until you can repeat the operation.";
-  if(out.success&&r->grow&&!inPlace)growNote=growLastPartition(r->target->h,r->to.state.number,r->to.state.bytes,r->to.state.logical,[&]{return stillReviewedDestination(*r,false);});
+  bool growIncomplete=false;
+  if(out.success&&r->grow&&!inPlace)growNote=operations.grow(*r,growIncomplete);
+  result.destinationLayout=observeDestinationLayout(r->to.state.identity,
+   [&]{return operations.stillReviewed(*r,false);},[&]{return operations.inspectLayout(*r);});
   if(out.success&&r->restore&&!inPlace)result.message=std::wstring(L"Restore completed: every byte written was read back from the destination and matches the image (SHA-256). ")+(r->grow?L"":L"Partition sizes are unchanged. ")+L"This is not a boot test."+diskclone::skippedNote(out);
   if(out.success&&!inPlace)result.message+=alignmentNote(layoutParts(s.read,r->to.state.logical,r->from.state.bytes));
   result.message+=growNote;if(out.success&&r->live)result.message+=live::exclusionNote(r->volumes);
   if(out.success&&r->erase==2&&out.erased)result.message+=L" The rest of the destination ("+image::sizeLabel(out.erased)+L") was overwritten with zeros and read back.";
   if(out.success&&r->erase==1)result.message+=out.erased?L" The destination's old partitions beyond the copied data were removed and checked.":L" The copied data replaced the destination's whole partition area.";
   if(out.success&&out.trimmed)result.message+=L" The destination is smaller than the source: only its first "+std::to_wstring(out.bytes)+L" bytes were copied; the source's trailing unallocated space was left out.";
+  if(growIncomplete)result.message+=L" WayDisk kept the in-progress record because Grow could not be verified. Review the destination again before the next write.";
+  if(!out.incomplete&&!growIncomplete){
+   const DWORD cleanup=records.clear(out.success);
+   if(cleanup)result.message+=L" WayDisk could not clear the in-progress record (Windows error "+std::to_wstring(cleanup)+L"). Review the destination again before the next write.";
+  }
  }catch(const image::Failure&e){result.error=e.code;result.cancelled=e.code==ERROR_CANCELLED;result.message=wide(e.what());if(verifyingSource)result.message+=L" No destination bytes were written.";}
  catch(const std::exception&e){result.error=ERROR_GEN_FAILURE;result.message=verifyingSource?L"Could not verify the source image: "+wide(e.what())+L" No destination bytes were written.":L"Physical clone/restore worker failed. The destination may be INCOMPLETE; no rollback is available.";}
  return result;}

@@ -1,3 +1,4 @@
+#include "../src/tool_links.hpp"
 // Portable runtime home, the quick start-up check and the uninstaller's file rules. Temporary folders only.
 #include "../src/runtime_home.hpp"
 #include "../src/install_plan.hpp"
@@ -124,10 +125,61 @@ int wmain(int argc,wchar_t**argv){
   return 3;
  }
  const fs::path base=(argc>1?fs::path(argv[1]):fs::temp_directory_path())/(L"Distribution-"+std::to_wstring(GetCurrentProcessId()));fs::create_directories(base);
+ // A pinned asInvoker fixture must stay unchanged between verification and CreateProcess.
+ {
+  const auto folder=base/L"checked", moved=base/L"moved";
+  fs::create_directory(folder);
+  const auto exe=folder/L"checked.exe", dependency=folder/L"checked.dll", swap=base/L"replacement.exe";
+  wchar_t self[MAX_PATH]{};
+  GetModuleFileNameW(nullptr,self,MAX_PATH);
+  fs::copy_file(self,exe);
+  fs::copy_file(self,swap);
+  write(dependency,"first");
+  const auto exeHash=secure_launch::sha256(secure_launch::pinExecutable(exe.wstring()).value);
+  const auto dllHash=secure_launch::sha256(secure_launch::pinExecutable(dependency.wstring()).value);
+  const auto pin=[&](std::vector<secure_launch::Pin>& held){
+   return secure_launch::check(exe.wstring(),exeHash,held)&&secure_launch::check(dependency.wstring(),dllHash,held);
+  };
+  std::vector<secure_launch::Pin> held;
+  check(!exeHash.empty()&&!dllHash.empty()&&pin(held),"matching executable and private dependency");
+  check(!MoveFileExW(swap.c_str(),exe.c_str(),MOVEFILE_REPLACE_EXISTING),"verified executable cannot be replaced while pinned");
+  check(!MoveFileExW(folder.c_str(),moved.c_str(),0),"verified ancestor cannot be renamed while pinned");
+  std::wstring command=L"\""+exe.wstring()+L"\" --old-home";
+  STARTUPINFOW startup{sizeof(startup)};
+  PROCESS_INFORMATION process{};
+  const bool started=CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,
+                                    base.c_str(),&startup,&process)!=FALSE;
+  check(started,"verified asInvoker fixture launches");
+  if(started){
+   CloseHandle(process.hThread);
+   DWORD result=0;
+   check(WaitForSingleObject(process.hProcess,10000)==WAIT_OBJECT_0&&
+         GetExitCodeProcess(process.hProcess,&result)&&result==42,"verified fixture exit is 42");
+   CloseHandle(process.hProcess);
+  }
+  held.clear();
+  const bool renamed=MoveFileExW(folder.c_str(),moved.c_str(),0)!=FALSE;
+  check(renamed&&MoveFileExW(moved.c_str(),folder.c_str(),0),"ancestor can be renamed again after closing pins");
+  write(dependency,"other");
+  check(!pin(held),"same-size private dependency change is blocked");
+  held.clear();
+  write(exe,"wrong");
+  check(!pin(held),"changed executable is blocked");
+ }
+ check(tool_links::route(tool_links::Kind::Volume,L"waydisk --route-volume 5")==5&&
+       tool_links::route(tool_links::Kind::Repair,L"wayfix --route-repair 3391")==3391&&
+       !tool_links::route(tool_links::Kind::Repair,L"wayfix --route-repair 3391junk")&&
+       !tool_links::route(tool_links::Kind::Volume,L"waydisk --route-volume 27")&&
+       !tool_links::route(tool_links::Kind::Volume,L"waydisk --route-volume 5 --drive-health")&&
+       !tool_links::route(tool_links::Kind::Temperatures,L"waysense --route-temperatures 2")&&
+       !tool_links::route(tool_links::Kind::Volume,L"waydisk --route-volume C:\\file")&&
+       !tool_links::route(tool_links::Kind::Program,L"job --route-program 18446744073709551616")&&
+       tool_links::identity(L"C:\\Windows\\Program.exe")==tool_links::identity(L"program.exe"),
+       "typed routes reject paths and out-of-range values");
  // where the portable edition unpacks
  {auto exe=base/L"Stick";fs::create_directories(exe);auto local=base/L"Local";fs::create_directories(local);
   auto home=runtime_home::choose(exe.wstring(),local.wstring(),L"Runtime-abc",400);check(home==(local/L"Waymark"/L"Runtime-abc").wstring(),"the runtime goes to this PC's local app data, so a USB stick is only read");
-  auto beside=runtime_home::choose(exe.wstring(),(exe/L"Waymark.exe").wstring(),L"Runtime-abc",400);check(beside==(exe/L"Waymark-Data"/L"Runtime-abc").wstring(),"beside Waymark.exe only when local app data cannot be written");
+  auto beside=runtime_home::choose(exe.wstring(),(exe/L"Waymark.exe").wstring(),L"Runtime-abc",400);check(beside.empty(),"unavailable Local AppData leaves the portable folder untouched");
   auto temp=fs::temp_directory_path().wstring();check(beside.rfind(temp,0)!=0||exe.wstring().rfind(temp,0)==0,"the runtime is never put under %TEMP% by choice");}
  // quick check: size and time stand in for the hash until anything changes
  {auto root=base/L"Runtime";write(root/L"Apps"/L"a.exe","first");write(root/L"Apps"/L"b.dll","second");runtime_home::Stamp s;
@@ -144,6 +196,10 @@ int wmain(int argc,wchar_t**argv){
  {auto target=base/L"JunctionTarget";write(target/L"keep.txt","x");const auto link=base/L"JunctionLink";
   const std::wstring command=L"cmd /c mklink /J \""+link.wstring()+L"\" \""+target.wstring()+L"\" >nul";
   check(_wsystem(command.c_str())==0,"test junction created");
+  secure_launch::Pin throughJunction;
+  secure_launch::DirectoryChain redirected;
+  check(!throughJunction.open((link/L"keep.txt").wstring())&&!redirected.open(link.wstring()),"a redirected ancestor blocks the file and directory checks");
+  check(runtime_home::chooseCache(link.wstring(),L"Runtime-abc",400).path.empty(),"a redirected Local AppData directory blocks cache preparation");
   check(runtime_home::removeTree(link.wstring())==0&&GetFileAttributesW(link.c_str())==INVALID_FILE_ATTRIBUTES,"a junction root is removed");
   check(GetFileAttributesW((target/L"keep.txt").c_str())!=INVALID_FILE_ATTRIBUTES,"removing a junction root leaves its target untouched");}
  // the old-build sweep leaves a build that is open, and removes it once it is closed

@@ -1,4 +1,6 @@
 #pragma once
+#include "knowledge_base.hpp"
+#include "report_privacy.hpp"
 // Drive health as the drive itself reports it, read-only: the ATA SMART status, attributes, thresholds and Device Statistics
 // log, and the NVMe health log. FACE's storage tests, Disk Image's disk cards and the Drive Health window share these reads.
 // They need a handle to \\.\PhysicalDriveN opened with read and write access, which Windows grants only to administrators;
@@ -37,7 +39,7 @@ inline bool smartRead(HANDLE control,BYTE feature,BYTE address,BYTE pages,void*o
 // Little-endian counter of n bytes (NVMe counters are 16 bytes), saturating at LLONG_MAX.
 inline long long counter(const BYTE*p,int n){uint64_t v=0;for(int i=n;i--;){if(v>>56)return LLONG_MAX;v=v<<8|p[i];}return v>uint64_t(LLONG_MAX)?LLONG_MAX:(long long)v;}
 // level -1 not available, 0 Good, 1 Watch, 2 Replace. -1 in a value means the drive did not report it.
-struct Verdict {int level=-1;std::wstring text;int celsius=-1,used=-1,critical=-1,spare=-1,spareThreshold=-1;long long hours=-1,reallocated=-1,pending=-1,uncorrectable=-1,mediaErrors=-1;std::wstring reason;};
+struct Verdict {int level=-1;std::wstring text;int celsius=-1,used=-1,critical=-1,spare=-1,spareThreshold=-1;long long hours=-1,reallocated=-1,pending=-1,uncorrectable=-1,mediaErrors=-1;std::wstring reason;long long unsafeShutdowns=-1,errorEntries=-1;};
 inline bool hasFigures(const Verdict&v){return v.level>=0||v.celsius>=0||v.used>=0||v.hours>=0||v.reallocated>=0||v.pending>=0||v.uncorrectable>=0;}
 inline const wchar_t* word(int level){return level==0?L"Good":level==1?L"Watch":level==2?L"Replace":L"Not available";}
 inline const wchar_t*const needsAdmin=L"Needs administrator.";
@@ -52,9 +54,8 @@ inline void wear(Verdict&v){if(v.used>=100)flag(v,2,L"Rated write endurance is u
 inline Verdict finish(Verdict v){if(v.level==0&&v.reason.empty())v.reason=L"The drive reports no problems.";v.text=L"Health: "+std::wstring(word(v.level))+(v.used>=0?L" ("+std::to_wstring(v.used)+L"% used)":L"");return v;}
 // NVMe SMART / Health Information log (02h): [0] critical warning, [1-2] composite temperature (K), [3] available spare %,
 // [4] spare threshold %, [5] percentage used, [128-143] power-on hours, [160-175] media and data integrity errors.
-inline Verdict judgeNvme(const BYTE*log){Verdict v;v.level=0;v.critical=log[0];const int kelvin=log[1]|log[2]<<8;v.celsius=kelvin?kelvin-273:-1;v.spare=log[3];v.spareThreshold=log[4];v.used=log[5];v.hours=counter(log+128,16);v.mediaErrors=counter(log+160,16);
- static const wchar_t*const bits[]={L"spare blocks below threshold",L"temperature outside its limits",L"reliability degraded by media or internal errors",L"media placed in read-only mode",L"volatile memory backup failed",L"persistent memory region read-only"};
- for(int b=0;b<6;++b)if(v.critical>>b&1)flag(v,b==1?1:2,std::wstring(L"Critical warning: ")+bits[b]+L".");
+inline Verdict judgeNvme(const BYTE*log){Verdict v;v.level=0;v.critical=log[0];const int kelvin=log[1]|log[2]<<8;v.celsius=kelvin?kelvin-273:-1;v.spare=log[3];v.spareThreshold=log[4];v.used=log[5];v.hours=counter(log+128,16);v.mediaErrors=counter(log+160,16);v.unsafeShutdowns=counter(log+144,16);v.errorEntries=counter(log+176,16);
+ for(int b=0;b<6;++b)if(v.critical>>b&1)flag(v,b==1?1:2,std::wstring(L"Critical warning: ")+knowledge::nvmeWarnings[b].meaning+L".");
  if(v.spareThreshold&&v.spare<v.spareThreshold&&!(v.critical&1))flag(v,2,L"Spare blocks are below the drive's threshold ("+std::to_wstring(v.spare)+L"% of "+std::to_wstring(v.spareThreshold)+L"%).");
  wear(v);if(v.mediaErrors>0)flag(v,1,std::to_wstring(v.mediaErrors)+L" media errors recorded.");return finish(v);}
 // ATA: status from RETURN SMART STATUS; attributes/thresholds are the 512-byte SMART data blocks (30 entries of 12 bytes from
@@ -69,9 +70,9 @@ inline Verdict judgeAta(int status,const BYTE*attributes=nullptr,const BYTE*thre
   // Thresholds and values 0, FEh and FFh are defined as not comparable.
   if(limit&&limit<0xFE&&current&&current<0xFE){if(current<=limit)flag(v,prefail?2:1,L"Attribute "+std::to_wstring(id)+(prefail?L" (pre-failure)":L" (old-age)")+L" is at its threshold.");
    else if(worst&&worst<=limit)flag(v,1,L"Attribute "+std::to_wstring(id)+L" reached its threshold in the past.");}}
- if(v.pending>0)flag(v,2,std::to_wstring(v.pending)+L" sectors are waiting to be remapped (attribute 197).");
- if(v.uncorrectable>0)flag(v,2,std::to_wstring(v.uncorrectable)+L" sectors could not be read (attribute 198).");
- if(v.reallocated>0)flag(v,1,std::to_wstring(v.reallocated)+L" sectors have been remapped (attribute 5).");
+ if(v.pending>0)flag(v,2,std::to_wstring(v.pending)+knowledge::healthField(knowledge::ataHealth,197).meaning);
+ if(v.uncorrectable>0)flag(v,2,std::to_wstring(v.uncorrectable)+knowledge::healthField(knowledge::ataHealth,198).meaning);
+ if(v.reallocated>0)flag(v,1,std::to_wstring(v.reallocated)+knowledge::healthField(knowledge::ataHealth,5).meaning);
  if(v.celsius>=HotCelsius)flag(v,1,L"Running hot: "+std::to_wstring(v.celsius)+L" \u00B0C.");
  // Device Statistics page 07h, qword at 8: Percentage Used Endurance Indicator, used only when supported (bit 63) and valid (bit 62).
  if(stats){const BYTE*page=stats+7*512;uint64_t q=0;for(int i=8;i--;)q=q<<8|page[8+i];if(page[2]==7&&q>>63&1&&q>>62&1)v.used=int(q&0xFF);}
@@ -98,12 +99,12 @@ inline std::wstring grouped(long long x){std::wstring s=std::to_wstring(x);for(s
 // `window` writes the degree sign on the card; the ASCII report keeps "C".
 inline std::vector<Stat> stats(const Drive&d,bool window=false){const auto&v=d.health;const bool nvme=d.bus==L"NVMe"||v.critical>=0;const std::wstring none=L"Not reported";
  auto n=[&](long long x,const wchar_t*unit){return x<0?none:std::to_wstring(x)+unit;};auto lv=[](long long x,long long watch,long long replace){return x<0?-1:x>=replace?2:x>=watch?1:0;};
- std::vector<Stat> s{{L"Temperature",n(v.celsius,window?L" \u00B0C":L" C"),v.celsius<0?-1:nvme?(v.critical>=0&&v.critical&2?1:0):lv(v.celsius,HotCelsius,LLONG_MAX)},{L"Power-on hours",v.hours<0?none:grouped(v.hours),-1},{L"Wear",n(v.used,L"% used"),lv(v.used,WornPercent,100)}};
+ std::vector<Stat> s{{knowledge::healthField(knowledge::nvmeHealth,1).label,n(v.celsius,window?L" \u00B0C":L" C"),v.celsius<0?-1:nvme?(v.critical>=0&&v.critical&2?1:0):lv(v.celsius,HotCelsius,LLONG_MAX)},{knowledge::healthField(knowledge::nvmeHealth,128).label,v.hours<0?none:grouped(v.hours),-1},{knowledge::healthField(knowledge::nvmeHealth,5).label,n(v.used,L"% used"),lv(v.used,WornPercent,100)}};
  if(nvme){wchar_t hex[8];swprintf_s(hex,L"0x%02X",unsigned(v.critical&0xFF));
-  s.push_back({L"Critical warning",v.critical<0?none:v.critical?std::wstring(hex):L"None",v.critical<0?-1:v.critical&0x3D?2:v.critical?1:0});
-  s.push_back({L"Media errors",n(v.mediaErrors,L""),lv(v.mediaErrors,1,LLONG_MAX)});
-  s.push_back({L"Spare / threshold",v.spare<0?none:std::to_wstring(v.spare)+L"% / "+std::to_wstring(v.spareThreshold)+L"%",v.spare<0?-1:v.spareThreshold&&v.spare<v.spareThreshold?2:0});}
- else{s.push_back({L"Reallocated",n(v.reallocated,L""),lv(v.reallocated,1,LLONG_MAX)});s.push_back({L"Pending",n(v.pending,L""),lv(v.pending,1,1)});s.push_back({L"Uncorrectable",n(v.uncorrectable,L""),lv(v.uncorrectable,1,1)});}
+  s.push_back({knowledge::healthField(knowledge::nvmeHealth,0).label,v.critical<0?none:v.critical?std::wstring(hex):L"None",v.critical<0?-1:v.critical&0x3D?2:v.critical?1:0});
+  s.push_back({knowledge::healthField(knowledge::nvmeHealth,160).label,n(v.mediaErrors,L""),lv(v.mediaErrors,1,LLONG_MAX)});
+  s.push_back({knowledge::healthField(knowledge::nvmeHealth,3).label,v.spare<0?none:std::to_wstring(v.spare)+L"% / "+std::to_wstring(v.spareThreshold)+L"%",v.spare<0?-1:v.spareThreshold&&v.spare<v.spareThreshold?2:0});}
+ else{s.push_back({knowledge::healthField(knowledge::ataHealth,5).label,n(v.reallocated,L""),lv(v.reallocated,1,LLONG_MAX)});s.push_back({knowledge::healthField(knowledge::ataHealth,197).label,n(v.pending,L""),lv(v.pending,1,1)});s.push_back({knowledge::healthField(knowledge::ataHealth,198).label,n(v.uncorrectable,L""),lv(v.uncorrectable,1,1)});}
  return s;}
 inline std::wstring ascii(std::wstring s){for(size_t p;(p=s.find(L'\u00B0'))!=std::wstring::npos;)s.erase(p,1); // the card writes "°C", the report keeps "C"
  for(auto&c:s)if(c<32||c>126)c=c==L'\t'?L' ':L'?';return s;}
@@ -111,11 +112,20 @@ inline std::wstring ascii(std::wstring s){for(size_t p;(p=s.find(L'\u00B0'))!=st
 inline void line(std::wstring&out,const wchar_t*label,const std::wstring&value){std::wstring head=L"  "+std::wstring(label)+L":",rest=ascii(value.empty()?L"-":value);head.resize(22,L' ');
  while(!rest.empty()){size_t n=rest.size();if(n>58){n=rest.rfind(L' ',58);if(n==std::wstring::npos||!n)n=58;}out+=head+rest.substr(0,n)+L"\r\n";rest.erase(0,n);while(!rest.empty()&&rest[0]==L' ')rest.erase(0,1);head.assign(22,L' ');}}
 // One disk as plain text: the report section and the card's accessible name.
-inline std::wstring driveBlock(const Drive&d){std::wstring o=ascii(d.model.empty()?d.name:d.name+L"  "+d.model).substr(0,80)+L"\r\n";
- line(o,L"Verdict",drive_health::word(d.health.level));line(o,L"Why",d.health.reason);line(o,L"Bus",d.bus);line(o,L"Size",d.size);line(o,L"Serial",d.serial);line(o,L"Mounted as",d.mounts);
- if(hasFigures(d.health))for(auto&s:stats(d))line(o,s.label,s.value);return o;}
-inline std::wstring reportText(const std::vector<Drive>&drives,bool elevated,const std::wstring&computer,const std::wstring&stamp){std::wstring o=L"Waymark Drive Health\r\n";
- line(o,L"Version",WAYMARK_VERSION_TEXT);line(o,L"Computer",computer);line(o,L"Date",stamp);line(o,L"Administrator",elevated?L"yes":L"no");
+inline std::wstring driveBlock(const Drive&d,bool share=false,bool fullSerial=false){
+ const auto scrub=[share](const std::wstring& value){return share?report_privacy::redact(value):value;};
+ const auto serial=share&&!fullSerial&&!d.serial.empty()?L"..."+d.serial.substr(d.serial.size()-(std::min)(size_t(4),d.serial.size()-1)):d.serial;
+ std::wstring o=ascii(scrub(d.model.empty()?d.name:d.name+L"  "+d.model)).substr(0,80)+L"\r\n";
+ line(o,L"Verdict",drive_health::word(d.health.level));line(o,L"Why",scrub(d.health.reason));line(o,L"Bus",scrub(d.bus));line(o,L"Size",scrub(d.size));line(o,L"Serial",scrub(serial));if(!share)line(o,L"Mounted as",d.mounts);
+ if(hasFigures(d.health))for(auto&s:stats(d))line(o,s.label,s.value);
+ for(const auto& [code,count]:{std::pair{144u,d.health.unsafeShutdowns},std::pair{176u,d.health.errorEntries}}){
+  if(count<0)continue;
+  const auto& field=knowledge::healthField(knowledge::nvmeHealth,code);
+  line(o,field.label,grouped(count)+L". "+field.meaning);
+ }
+ return o;}
+inline std::wstring reportText(const std::vector<Drive>&drives,bool elevated,const std::wstring&stamp,bool fullSerial=false){std::wstring o=L"Waymark Drive Health\r\n";
+ line(o,L"Version",WAYMARK_VERSION_TEXT);line(o,L"Date",stamp);line(o,L"Administrator",elevated?L"yes":L"no");
  line(o,L"Note",L"Read-only. Health as each drive reports it; nothing was written to any disk.");
- if(drives.empty())o+=L"\r\nNo disks found.\r\n";for(auto&d:drives)o+=L"\r\n"+driveBlock(d);return o;}
+ if(drives.empty())o+=L"\r\nNo disks found.\r\n";for(auto&d:drives)o+=L"\r\n"+driveBlock(d,true,fullSerial);return o;}
 }

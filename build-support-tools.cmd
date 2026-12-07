@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 set "ARCH=%~1"
 if /i "%ARCH%"=="X64" (set "VCARCH=amd64") else if /i "%ARCH%"=="X86" (set "VCARCH=x86") else (exit /b 2)
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" %VCARCH% >nul
+call "%~dp0tools\vcvars.cmd" %VCARCH% >nul
 if errorlevel 1 exit /b 1
 if not exist "build\Support\%ARCH%" mkdir "build\Support\%ARCH%"
 call "%~dp0tools\release\build-identity.cmd" || exit /b 1

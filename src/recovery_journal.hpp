@@ -88,9 +88,14 @@ inline std::string bcdRecord(const std::wstring& backup,const std::wstring& stor
  for(const auto ch:leaf)record+=static_cast<char>(ch);
  return record+"\n"+partition+"\n";
 }
-template<class Files> bool beginBcdRebuild(Files& files,const std::wstring& store,const std::wstring& backup){
+template<class Files> std::string publishBcdMarker(Files& files,const std::wstring& store,const std::wstring& backup){
  const auto partition=files.partitionIdentity(store);
- if(partition.empty()||files.state(backup)!=BcdFile::Missing||!files.create(bcdMarker(store),bcdRecord(backup,store,partition)))return false;
+ if(partition.empty()||files.state(backup)!=BcdFile::Missing||!files.create(bcdMarker(store),bcdRecord(backup,store,partition)))return {};
+ return partition;
+}
+template<class Files> bool beginBcdRebuild(Files& files,const std::wstring& store,const std::wstring& backup){
+ const auto partition=publishBcdMarker(files,store,backup);
+ if(partition.empty())return false;
  if(files.partitionIdentity(store)==partition&&files.move(store,backup))return true;
  files.remove(bcdMarker(store)); // the original was never moved
  return false;

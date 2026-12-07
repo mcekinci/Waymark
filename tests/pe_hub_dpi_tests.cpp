@@ -13,6 +13,6 @@ int main(){static_assert(sizeof(tools)/sizeof(tools[0])==7);
  wchar_t head[64]{};GetWindowTextW(heading,head,64);const bool named=!wcscmp(head,L"Recovery Hub");if(!named)std::cerr<<"FAIL header is Recovery Hub\n";
  HIGHCONTRASTW hc{sizeof(hc)};SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(hc),&hc,0);const bool system=(hc.dwFlags&HCF_HIGHCONTRASTON)!=0;ui::highContrast=!system;SendMessageW(w,WM_THEMECHANGED,0,0);const bool reread=ui::highContrast==system;if(!reread)std::cerr<<"FAIL a theme or High Contrast change is re-read while the hub is open\n";
  ui::taskDialog=probe;pe=true;launch(w,0);pe=false;ui::taskDialog=TaskDialogIndirect;
- const bool dialog=shown==1&&seen.pszMainIcon==TD_ERROR_ICON&&seen.dwCommonButtons==TDCBF_OK_BUTTON&&!wcscmp(seen.pszWindowTitle,L"Recovery Hub")&&seenContent.find(L"Windows error")==0;if(!dialog)std::cerr<<"FAIL a launch error is a TaskDialog titled Recovery Hub\n";
+ const bool dialog=shown==1&&seen.pszMainIcon==TD_ERROR_ICON&&seen.dwCommonButtons==TDCBF_OK_BUTTON&&!wcscmp(seen.pszWindowTitle,L"Recovery Hub")&&seenContent==checked_tools::blocked(tools[FilesTool].name);if(!dialog)std::cerr<<"FAIL a launch error is a TaskDialog titled Recovery Hub\n";
  const bool ok=dialog&&named&&reread&&scrolled&&ui::dpi==144&&reinterpret_cast<HFONT>(SendMessageW(buttons[0],WM_GETFONT,0,0))==ui::body&&now.right-now.left==1350&&now.bottom-now.top==1050;DestroyWindow(w);
  if(!ok){std::cerr<<"FAIL hub DPI change\n";return 1;}std::cout<<"PASS hub follows a DPI change: tile fonts and window rect\n";return 0;}

@@ -5,6 +5,7 @@
 #define _UNICODE
 #define NOMINMAX
 #include "waybsod_core.hpp"
+#include "tool_links.hpp"
 #include "native_ui.hpp"
 #include "home_model.hpp"
 #include <shellapi.h>
@@ -116,13 +117,13 @@ std::vector<std::wstring> installs(){
 }
 
 // --windows "D:\Windows": the offline Windows that Windows Recovery or the PE Hub is working on, read first.
-std::wstring askedWindows(){int n=0;std::wstring out;if(auto** args=CommandLineToArgvW(GetCommandLineW(),&n)){for(int i=1;i+1<n;++i)if(!_wcsicmp(args[i],L"--windows")){out=args[i+1];break;}LocalFree(args);}
+std::wstring askedWindows(){int n=0;std::wstring out;if(auto** args=CommandLineToArgvW(GetCommandLineW(),&n)){if(n==3&&!_wcsicmp(args[1],L"--windows"))out=args[2];LocalFree(args);}
  while(!out.empty()&&(out.back()==L'\\'||out.back()==L'/'))out.pop_back();return out;}
 struct App {
  HWND window=nullptr,heading=nullptr,subtitle=nullptr,windowsBox=nullptr,rescan=nullptr,summary=nullptr,banner=nullptr,crashTitle=nullptr,crashes=nullptr,driverTitle=nullptr,drivers=nullptr,detail=nullptr,suggested=nullptr,save=nullptr,copy=nullptr,status=nullptr,close=nullptr;
  HIMAGELIST rows=nullptr;std::vector<std::wstring> places;std::unique_ptr<Scan> scan;bool busy=false,preview=false;std::size_t current=0;
  std::vector<std::size_t> driverRows; // the selected crash's modules: stack ones first, in stack order, then by name
- std::wstring message;ULONGLONG messageUntil=0;
+ std::wstring message;ULONGLONG messageUntil=0;std::uint64_t dumpRoute=0;
 } app;
 const Crash* selected(){if(!app.scan)return nullptr;const int row=ListView_GetNextItem(app.crashes,-1,LVNI_SELECTED);return row>=0&&static_cast<std::size_t>(row)<app.scan->crashes.size()?&app.scan->crashes[static_cast<std::size_t>(row)]:nullptr;}
 const DriverInfo* infoOf(const std::wstring& name){if(!app.scan)return nullptr;const auto it=app.scan->drivers.find(lower(name));return it==app.scan->drivers.end()?nullptr:&it->second;}
@@ -228,7 +229,8 @@ void drawDetail(HDC dc,RECT area){
  para(when(c->time)+L" · "+sourceName(c->source),1,ui::muted,0);
  para(k?k->plain:L"No plain explanation for this code yet; search the code name on Microsoft Learn.",4,ui::ink,0);top+=ui::d(4);
  {RECT row{area.left,top,area.right,top+ui::d(24)};const auto chip=ui::chip(dc,row,std::wstring(confidenceName(c->cause.confidence))+(c->cause.confidence>Confidence::None?L" confidence":L""),confidenceTone(c->cause.confidence),false,true);
-  words(dc,L"Caused by  "+causeText(*c),RECT{row.left,row.top,(chip.right>chip.left?chip.left:row.right)-ui::d(6),row.bottom},ui::strong,ui::ink,DT_LEFT|DT_VCENTER);top=row.bottom+ui::d(3);}
+  words(dc,L"Likely driver  "+causeText(*c),RECT{row.left,row.top,(chip.right>chip.left?chip.left:row.right)-ui::d(6),row.bottom},ui::strong,ui::ink,DT_LEFT|DT_VCENTER);top=row.bottom+ui::d(3);}
+ if(const auto* known=knowledge::driver(c->cause.driver))para(known->meaning,1,ui::muted,0);
  if(const auto* d=c->cause.driver.empty()?nullptr:infoOf(c->cause.driver);d&&d->found)para((d->company.empty()?std::wstring(L"Unknown publisher"):d->company)+(d->version.empty()?L"":L" · version "+d->version)+(d->installed?L" · installed "+when(d->installed).substr(0,10):L""),1,ui::muted,0);
  para(c->cause.why,3,ui::muted,0);top+=ui::d(4);
  title(L"What to try",ui::strong,ui::ink);
@@ -289,7 +291,7 @@ void showDrivers(){
   std::sort(rest.begin(),rest.end(),[&](std::size_t a,std::size_t b){return _wcsicmp(c->modules[a].name.c_str(),c->modules[b].name.c_str())<0;});app.driverRows.insert(app.driverRows.end(),rest.begin(),rest.end());}
  ListView_SetItemCountEx(app.drivers,static_cast<int>(app.driverRows.size()),0);InvalidateRect(app.drivers,nullptr,FALSE);
  setLabel(app.driverTitle,c?(c->modules.empty()?L"Drivers: none in this record":L"Drivers loaded at the crash ("+std::to_wstring(c->modules.size())+L")"):L"Drivers");
- setLabel(app.detail,c?shortCode(c->code)+L". Caused by "+causeText(*c)+L". "+(lookup(c->code)?lookup(c->code)->plain:L""):L"");InvalidateRect(app.detail,nullptr,FALSE);refreshSuggestion();
+ setLabel(app.detail,c?shortCode(c->code)+L". Likely driver "+causeText(*c)+L". "+(lookup(c->code)?lookup(c->code)->plain:L""):L"");InvalidateRect(app.detail,nullptr,FALSE);refreshSuggestion();
 }
 void refresh(){
  const auto count=app.scan?static_cast<int>(app.scan->crashes.size()):0;ListView_SetItemCountEx(app.crashes,count,0);
@@ -300,7 +302,18 @@ void refresh(){
  EnableWindow(app.copy,app.scan&&!app.busy&&copyable&&!bench_log::lastFolder().empty());EnableWindow(app.rescan,!app.busy);
  showDrivers();for(HWND w:{app.summary,app.banner,app.crashes})InvalidateRect(w,nullptr,FALSE);status();
 }
+#ifdef WAYBSOD_PREVIEW
+bool knowledgePreview=false;
+#endif
 void startScan(){
+#ifdef WAYBSOD_PREVIEW
+ if(knowledgePreview){
+  app.scan=std::make_unique<Scan>();app.scan->found.push_back(L"Synthetic crash record");app.scan->eventsRead=true;
+  Crash c;c.code=0x154;c.source=Source::LogOnly;c.cause={L"stornvme.sys",Confidence::Medium,L"Driver named in the preview record."};
+  FILETIME now{};GetSystemTimeAsFileTime(&now);c.time=ticks(now);
+  app.scan->crashes.push_back(std::move(c));refresh();return;
+ }
+#endif
  if(app.busy)return;app.busy=true;app.current=0;
  const auto pick=SendMessageW(app.windowsBox,CB_GETCURSEL,0,0);const auto windows=pick>=0&&static_cast<std::size_t>(pick)<app.places.size()?app.places[static_cast<std::size_t>(pick)]:ownWindows();
  refresh();const HWND target=app.window;
@@ -309,11 +322,11 @@ void startScan(){
 bool copyText(const std::wstring& text){if(!OpenClipboard(app.window))return false;EmptyClipboard();const auto bytes=(text.size()+1)*sizeof(wchar_t);HGLOBAL h=GlobalAlloc(GMEM_MOVEABLE,bytes);bool ok=false;if(h){if(void* p=GlobalLock(h)){memcpy(p,text.c_str(),bytes);GlobalUnlock(h);ok=SetClipboardData(CF_UNICODETEXT,h)!=nullptr;}if(!ok)GlobalFree(h);}CloseClipboard();return ok;}
 std::wstring stampName(){std::wstring s=bench_log::now();for(auto& ch:s)if(ch==L':'||ch==L' ')ch=L'-';return s;}
 void saveReport(){
- if(!app.scan||app.busy)return;wchar_t computer[MAX_COMPUTERNAME_LENGTH+1]{};DWORD n=MAX_COMPUTERNAME_LENGTH+1;GetComputerNameW(computer,&n);
- const auto text=report(app.scan->crashes,app.scan->found,app.scan->windows,bench_log::now(),computer,app.scan->restarts);
+ if(!app.scan||app.busy)return;
+ const auto text=report(app.scan->crashes,app.scan->found,bench_log::now(),app.scan->restarts);
  const auto folder=bench_log::lastFolder();std::wstring outcome;
  if(!folder.empty()&&bench_log::plainFolder(folder)){const auto path=folder+(folder.back()==L'\\'?L"":L"\\")+L"WayBSOD-report-"+stampName()+L".txt";
-  if(atomic_text_save::save(path,L"\xFEFF"+text,atomic_text_save::Mode::CreateOnly)){if(!app.preview)bench_log::append(folder,{bench_log::now(),L"WayBSOD",L"Report",path,L"",L"",L"saved"});outcome=L"Report saved to "+path;}}
+  if(atomic_text_save::save(path,L"\xFEFF"+text,atomic_text_save::Mode::CreateOnly)){if(!app.preview)bench_log::append(folder,{bench_log::now(),L"WayBSOD",L"Report",path.substr(path.find_last_of(L"\\/")+1),L"",L"",L"saved"});outcome=L"Report saved to "+path;}}
  if(outcome.empty())outcome=copyText(text)?L"Report copied to the clipboard":L"Could not save or copy the report";
  app.message=outcome;app.messageUntil=GetTickCount64()+8000;status();
 }
@@ -325,7 +338,7 @@ void copyDumps(){
  for(const auto& c:app.scan->crashes){if(c.source==Source::LogOnly||c.path.empty())continue;WIN32_FILE_ATTRIBUTE_DATA a{};
   if(!GetFileAttributesExW(c.path.c_str(),GetFileExInfoStandard,&a)||(static_cast<std::uint64_t>(a.nFileSizeHigh)<<32|a.nFileSizeLow)>(64ull<<20)){++skipped;continue;}
   const auto name=c.path.substr(c.path.find_last_of(L'\\')+1);if(CopyFileW(c.path.c_str(),(target+L"\\"+name).c_str(),TRUE))++copied;else ++skipped;}
- if(!app.preview)bench_log::append(folder,{bench_log::now(),L"WayBSOD",L"Copy dumps",target,L"",L"",std::to_wstring(copied)+L" copied"});
+ if(!app.preview)bench_log::append(folder,{bench_log::now(),L"WayBSOD",L"Copy dumps",target.substr(target.find_last_of(L"\\/")+1),L"",L"",std::to_wstring(copied)+L" copied"});
  app.message=std::to_wstring(copied)+L" dump files copied to "+target+(skipped?L" ("+std::to_wstring(skipped)+L" too large or unreadable, left in place)":L"");app.messageUntil=GetTickCount64()+10000;status();
 }
 void layout(){
@@ -371,14 +384,24 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   for(auto [slot,id]:{std::pair<HWND*,int>{&app.summary,idSummary},{&app.banner,idBanner},{&app.detail,idDetail}})*slot=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,w,(HMENU)(INT_PTR)id,nullptr,nullptr);
   app.crashTitle=ui::text(w,L"Crashes",idCrashTitle,ui::strong,SS_CENTERIMAGE);app.driverTitle=ui::text(w,L"Drivers",idDriverTitle,ui::strong,SS_CENTERIMAGE);
   app.rows=ImageList_Create(1,ui::d(26),ILC_COLOR32,1,0);
-  app.crashes=makeList(w,idCrashes,L"Crashes",{L"When",L"Stop code",L"Caused by",L"Confidence",L"Source"});
+  app.crashes=makeList(w,idCrashes,L"Crashes",{L"When",L"Stop code",L"Likely driver",L"Confidence",L"Source"});
   app.drivers=makeList(w,idDrivers,L"Drivers",{L"Driver",L"Publisher",L"Version",L"Installed",L"On the stack"});
   app.save=ui::button(w,L"Save report",idSave);app.copy=ui::button(w,L"Copy dumps",idCopy);app.close=ui::button(w,L"Close",idClose);
   app.status=ui::text(w,L"",idStatus,ui::captionFont,SS_CENTERIMAGE|SS_ENDELLIPSIS);ui::secondary(app.status);
   app.suggested=CreateWindowExW(0,WC_LINK,L"",WS_CHILD|WS_TABSTOP|LWS_TRANSPARENT,0,0,1,1,w,(HMENU)(INT_PTR)idSuggested,nullptr,nullptr);
   SendMessageW(app.suggested,WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),FALSE);
   SetTimer(w,1,1000,nullptr);layout();startScan();return 0;}
- case ScanDone:{std::unique_ptr<Scan> result(reinterpret_cast<Scan*>(b));app.scan=std::move(result);app.busy=false;refresh();
+ case ScanDone:{std::unique_ptr<Scan> result(reinterpret_cast<Scan*>(b));app.scan=std::move(result);app.busy=false;
+  if(app.dumpRoute){
+   const auto& crashes=app.scan->crashes;
+   const auto found=std::find_if(crashes.begin(),crashes.end(),[](const auto& crash){
+    return tool_links::identity(crash.path)==app.dumpRoute;
+   });
+   if(found!=crashes.end())app.current=static_cast<std::size_t>(found-crashes.begin());
+   app.dumpRoute=0;
+  }
+  refresh();
+  if(!app.scan->crashes.empty())ListView_EnsureVisible(app.crashes,static_cast<int>(app.current),FALSE);
   if(!app.preview)bench_log::appendToLast({bench_log::now(),L"WayBSOD",L"Crash review",app.scan->found.front(),L"",L"",std::to_wstring(blueScreens())+L" blue screens"});return 0;}
  case WM_SIZE:layout();return 0;
  case WM_DPICHANGED:ui::changeDpi(w,a,b);ui::symbolSize(ui::brandControl,28);layout();return 0;
@@ -395,13 +418,16 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
    const auto* tool=suggestedRoute(reinterpret_cast<NMLINK*>(b)->item.szID);
    if(tool){
     const auto path=suggestedPath(*tool);
-    if(!path.empty()){
-     const auto folder=path.substr(0,path.find_last_of(L'\\'));
-     SHELLEXECUTEINFOW open{};open.cbSize=sizeof(open);open.hwnd=w;open.fMask=SEE_MASK_FLAG_NO_UI;
-     open.lpFile=path.c_str();open.lpParameters=tool->args;open.lpDirectory=folder.c_str();open.nShow=SW_SHOWNORMAL;
-     if(ShellExecuteExW(&open)||GetLastError()==ERROR_CANCELLED)return 0;
+    std::wstring args=tool->args?tool->args:L"";
+    if(const auto* crash=selected()){
+     if(wcscmp(tool->name,L"Drive Health")==0){
+      const auto drive=tool_links::volume(std::wstring_view(crash->path).substr(0,2));
+      if(drive)args=tool_links::encode(tool_links::Kind::Volume,drive);
+     }else if(wcscmp(tool->name,L"WayNet")==0){
+      args=tool_links::encode(tool_links::Kind::Network,tool_links::identity(crash->cause.driver));
+     }
     }
-    ui::notify(w,L"WayBSOD",(std::wstring(L"Could not open ")+tool->name).c_str(),L"Check that the tool is available in this Waymark installation.",TD_ERROR_ICON);
+    tool_links::open(w,path,args,tool->name);
    }
    return 0;
   }
@@ -426,10 +452,15 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
  }
  return DefWindowProcW(w,m,a,b);}
 }
-int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int){
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR command,int){
+ app.dumpRoute=tool_links::route(tool_links::Kind::Dump);
+ SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
  ui::awareness();INITCOMMONCONTROLSEX common{sizeof(common),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES|ICC_LINK_CLASS};InitCommonControlsEx(&common);
 #ifdef WAYBSOD_PREVIEW
  app.preview=true;
+ knowledgePreview=command&&!wcscmp(command,L"--fixture-knowledge");
+#else
+ (void)command;
 #endif
  WNDCLASSW cls{};cls.hInstance=instance;cls.lpfnWndProc=windowProc;cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);cls.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));cls.lpszClassName=L"Waymark.WayBSOD";RegisterClassW(&cls);
  HWND w=CreateWindowExW(WS_EX_CONTROLPARENT,cls.lpszClassName,app.preview?L"Waymark - WayBSOD (preview, this user's rights)":L"Waymark - WayBSOD",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,1180,800,nullptr,nullptr,instance,nullptr);

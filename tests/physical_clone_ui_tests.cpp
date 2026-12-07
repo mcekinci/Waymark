@@ -21,7 +21,11 @@ static EXECUTION_STATE WINAPI recordAwake(EXECUTION_STATE s){lastAwake=s;return 
 static void waitHardware(HWND host){const auto deadline=GetTickCount64()+5000;while(hardwareScan&&GetTickCount64()<deadline){SendMessageW(host,WM_TIMER,4,0);Sleep(1);}checkUi(!hardwareScan,"hardware scan completes");}
 static void chooseOperation(HWND host,int index){SendMessageW(host,WM_COMMAND,MAKEWPARAM(120+index,BN_CLICKED),0);const auto deadline=GetTickCount64()+5000;while(imageScan&&GetTickCount64()<deadline){finishImageScan(host);Sleep(1);}checkUi(!imageScan,"the fixture waits for its image scan before touching catalogue state");waitHardware(host);}
 static void fakeList(const physical::Disk&disk){hardwareDisks.push_back(disk);SendMessageW(diskCombo,CB_ADDSTRING,0,(LPARAM)L"Fixture hardware disk");SendMessageW(diskCombo,CB_SETCURSEL,0,0);}
-static int dialogAnswer=IDCANCEL,dialogsShown=0;static std::wstring dialogContent,dialogInstruction;static HRESULT WINAPI fakeDialog(const TASKDIALOGCONFIG*c,int*pressed,int*,BOOL*){++dialogsShown;dialogContent=c->pszContent?c->pszContent:L"";dialogInstruction=c->pszMainInstruction?c->pszMainInstruction:L"";*pressed=dialogAnswer;return S_OK;} // no real dialog
+static BOOL WINAPI shortReportWrite(HANDLE file,LPCVOID bytes,DWORD count,LPDWORD written,LPOVERLAPPED reserved){
+ return WriteFile(file,bytes,count-1,written,reserved);
+}
+static int dialogAnswer=IDCANCEL,dialogsShown=0,finalCaptureAnswer=0;
+static std::wstring dialogContent,dialogInstruction,dialogExpanded;static HRESULT WINAPI fakeDialog(const TASKDIALOGCONFIG*c,int*pressed,int*,BOOL*){++dialogsShown;dialogContent=c->pszContent?c->pszContent:L"";dialogInstruction=c->pszMainInstruction?c->pszMainInstruction:L"";dialogExpanded=c->pszExpandedInformation?c->pszExpandedInformation:L"";*pressed=finalCaptureAnswer&&dialogInstruction==L"Start the capture?"?finalCaptureAnswer:dialogAnswer;return S_OK;} // no real dialog
 int main(){try{
  const auto fixtureRoot=fs::path(fullPath(L"build"))/(L"UiClone-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
  fs::create_directories(fixtureRoot/L"Runtime-test");
@@ -38,11 +42,77 @@ int main(){try{
   auto savedDestination=text(destinationBox);SetWindowTextW(destinationBox,(folder/L"next.wimg").c_str());
   physical::Disk disk;disk.state.identity="fixture";disk.state.layoutIdentity="layout";fakeList(disk);
   {std::ofstream p(resumePartial(old).c_str());p<<"old partial";std::ofstream j(journalPath(old).c_str(),std::ios::binary);j<<"WAYMARK-RESUME 1\nsource fixture|layout\nlength "<<2ull*Chunk<<"\nchunk "<<wimg::HeaderBytes<<" 1 0 0\n";}
+  CaptureStart capture;capture.destination=text(destinationBox);capture.sourceId=L"fixture|layout";capture.live=true;capture.level=wimg::Medium;capture.freeSpace=true;capture.comment=L"New comment";
   CaptureDiscard discard;dialogsShown=0;dialogAnswer=IDCANCEL;
-  checkUi(!offerResume(host,discard)&&dialogsShown==1&&discard.image.empty()&&fs::exists(resumePartial(old))&&fs::exists(journalPath(old)),"cancelling the older journal prompt preserves the interrupted capture");
-  dialogAnswer=IDNO;checkUi(offerResume(host,discard)&&discard.image==old&&fs::exists(resumePartial(old))&&fs::exists(journalPath(old)),"choosing a new capture preserves existing work until final approval");
+  checkUi(!offerResume(host,capture,discard)&&dialogsShown==1&&discard.image.empty()&&fs::exists(resumePartial(old))&&fs::exists(journalPath(old)),"cancelling the older journal prompt preserves the interrupted capture");
+  dialogAnswer=IDNO;checkUi(offerResume(host,capture,discard)&&discard.image==old&&fs::exists(resumePartial(old))&&fs::exists(journalPath(old)),"choosing a new capture preserves existing work until final approval");
   checkUi(discardCapture(discard)&&!fs::exists(resumePartial(old))&&!fs::exists(journalPath(old)),"confirmed discard removes the recorded interrupted capture");
+  {std::ofstream j(journalPath(old).c_str(),std::ios::binary);j<<"WAYMARK-RESUME 2\nsource "<<utf8(resumeSource(capture.sourceId))<<"\nlength "<<2ull*Chunk<<"\ncompression 0\nfree 0\nchunk "<<wimg::HeaderBytes<<" 1 0 0\n";}
+  const auto next=capture.destination;
+  dialogAnswer=IDYES;checkUi(offerResume(host,capture,discard)&&capture.resuming&&capture.destination==old&&
+   capture.level==wimg::NoCompression&&!capture.freeSpace&&text(destinationBox)==next,"resume uses the journal's settings without changing controls");
+  const auto reviewed=captureOutputReview(capture,2ull*Chunk,100ull*Chunk,false);
+  checkUi(reviewed.find(old)!=reviewed.npos&&reviewed.find(L"compression none")!=reviewed.npos&&reviewed.find(L"every sector")!=reviewed.npos&&reviewed.find(L"keeps its existing comment")!=reviewed.npos&&reviewed.find(L"New comment")==reviewed.npos,
+   "confirmation and report use the worker's resolved capture settings");
+  CaptureStart nextAttempt;nextAttempt.destination=next;nextAttempt.sourceId=capture.sourceId;nextAttempt.level=wimg::Medium;
+  dialogAnswer=IDCANCEL;checkUi(!offerResume(host,nextAttempt,discard)&&!nextAttempt.resuming&&nextAttempt.destination==next&&
+   nextAttempt.level==wimg::Medium,"cancelling leaves the next capture settings alone");
   hardwareDisks.clear();SendMessageW(diskCombo,CB_RESETCONTENT,0,0);SetWindowTextW(destinationBox,savedDestination.c_str());ui::taskDialog=dialog;}
+ {
+  const auto folder=fixtureRoot/L"CaptureWorker";fs::create_directories(folder);
+  const auto source=folder/L"source.img",interrupted=folder/L"interrupted.wimg",newImage=folder/L"new.wimg";
+  const std::vector<char> bytes(2*Chunk,42);
+  std::ofstream(source,std::ios::binary).write(bytes.data(),bytes.size());
+  std::atomic<bool> stop{false};Progress progress;Hooks saved;
+  saved.journalEvery=1;saved.resumable=true;saved.sourceId=L"offline-fixture|layout";saved.compression=wimg::NoCompression;
+  saved.comment=L"Saved comment";
+  int writes=0;
+  saved.write=[&](HANDLE file,const void* data,DWORD count,DWORD* written){
+   if(++writes==3){SetLastError(ERROR_DISK_FULL);return FALSE;}
+   return WriteFile(file,data,count,written,nullptr);
+  };
+  wimg::testThreads()=1;
+  const auto partial=copy(source.wstring(),interrupted.wstring(),stop,progress,saved);
+  Journal journal;
+  checkUi(!partial.success&&readJournal(journalPath(interrupted.wstring()),journal)&&journal.chunks.size()==1&&journal.source==resumeSource(saved.sourceId)&&journal.source.find(saved.sourceId)==journal.source.npos,
+   "the scratch capture leaves one durable chunk to resume");
+  auto before=ui::taskDialog;ui::taskDialog=fakeDialog;dialogAnswer=IDYES;finalCaptureAnswer=100;
+  const auto oldDestination=text(destinationBox);
+  physical::Disk offlineDisk;offlineDisk.path=source.wstring();offlineDisk.state.number=71;offlineDisk.state.bytes=bytes.size();
+  offlineDisk.state.offline=true;offlineDisk.state.identity="offline-fixture";offlineDisk.state.layoutIdentity="layout";offlineDisk.rawReadable=true;
+  testCaptureSource=source.wstring();fakeList(offlineDisk);
+  SendMessageW(intelligentBox,BM_SETCHECK,BST_CHECKED,0);
+  selectedCompression=comboIndex(wimg::High);SetWindowTextW(commentBox,L"New comment");
+  SetWindowTextW(destinationBox,newImage.c_str());
+  start(host);
+  checkUi(job&&dialogExpanded.find(interrupted.wstring())!=dialogExpanded.npos&&
+   dialogExpanded.find(L"keeps its existing comment")!=dialogExpanded.npos&&dialogExpanded.find(L"New comment")==dialogExpanded.npos,
+   "Start confirms the interrupted filename and explains which comment is kept");
+  job->worker.join();
+  checkUi(job->result.success&&job->result.message.find(L"resumed")!=job->result.message.npos&&
+   job->captureOptions.find(L"Compression: none")!=job->captureOptions.npos&&
+   job->captureOptions.find(L"every sector")!=job->captureOptions.npos&&!fs::exists(newImage),
+   "the actual worker resumes the confirmed path and uses the journal's settings");
+  Handle stored(CreateFileW(interrupted.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
+  const auto resumed=wimg::open(stored.h);
+  checkUi(resumed&&std::wstring(resumed->header.comment)==L"Saved comment","the resumed image retains its header comment");
+  stored.close();
+  SendMessageW(host,WM_APP+1,0,0);
+  checkUi(report.find(L"keeps its existing comment")!=report.npos&&report.find(L"New comment")==report.npos,
+   "the manual resume report explains the retained comment");
+  waitHardware(host);fakeList(offlineDisk);SetWindowTextW(destinationBox,newImage.c_str());
+  start(host);
+  checkUi(job&&SendMessageW(intelligentBox,BM_GETCHECK,0,0)==BST_CHECKED&&
+   dialogExpanded.find(L"off (every sector)")!=dialogExpanded.npos,
+   "a fresh offline capture reviews whole-sector copying with the live preference still on");
+  job->worker.join();
+  checkUi(job->result.success&&job->captureOptions.find(L"every sector")!=job->captureOptions.npos,
+   "the fresh offline worker receives whole-sector settings");
+  SendMessageW(host,WM_APP+1,0,0);waitHardware(host);
+  testCaptureSource.clear();finalCaptureAnswer=0;ui::taskDialog=before;wimg::testThreads()=0;
+  selectedCompression=comboIndex(wimg::Medium);SetWindowTextW(commentBox,L"");
+  SetWindowTextW(destinationBox,oldDestination.c_str());resultShown=false;
+ }
  checkUi(GetDlgItem(host,204)&&GetDlgItem(host,205),"image name and editable pattern controls must exist");
  checkUi(text(GetDlgItem(host,204)).empty()&&text(GetDlgItem(host,205))==image_naming::defaultPattern,"default image name and pattern");
  const std::vector<std::wstring> savedSnapshots{L"volume-1 snapshot-a",L"volume-2 snapshot-b"};
@@ -70,6 +140,12 @@ int main(){try{
  SetWindowTextW(sourceBox,L"\\\\.\\PhysicalDrive99");showHardwareSelection(host);checkUi(text(sourceBox).empty(),"blocked hardware selection must clear a stale source path");
  checkUi(hardwareDisks.size()==1&&SendMessageW(diskCombo,CB_GETCOUNT,0,0)==1,"online inaccessible disk must remain visible");checkUi(!IsWindowEnabled(GetDlgItem(host,105))&&GetDlgItem(host,103)==nullptr,"online disk capture must be disabled; the redundant Use selected disk button is gone");auto reason=statusAll();checkUi(reason.substr(0,reason.find(L"Serial ")).find(L"Online")==std::wstring::npos&&reason.find(L"error 5")!=std::wstring::npos,"capture reads mounted disks, so only the access-denied reason is shown");checkUi(reason.find(L"error 5")<reason.find(L"Serial "),"imaging blockers must appear before scrollable hardware details");checkUi(physical::capacityLabel(256060514304ull)==L"256.1 GB"&&physical::capacityLabel(1000204886016ull)==L"1.0 TB","short hardware capacity must use readable units");
  hardwareDisks[0].state.offline=true;hardwareDisks[0].rawReadable=true;showHardwareSelection(host);checkUi(IsWindowEnabled(GetDlgItem(host,105)),"offline raw-readable source must become reviewable");checkUi(text(sourceBox)==L"\\\\.\\PhysicalDrive1","selected source disk path must match the visible hardware");
+ checkUi(!(GetWindowLongPtrW(intelligentBox,GWL_STYLE)&WS_VISIBLE)&&!captureFreeSpace(&hardwareDisks[0],true),
+   "offline capture hides and ignores the live preference");
+ hardwareDisks[0].state.offline=false;showHardwareSelection(host);
+ checkUi((GetWindowLongPtrW(intelligentBox,GWL_STYLE)&WS_VISIBLE)&&captureFreeSpace(&hardwareDisks[0],true)&&
+   SendMessageW(intelligentBox,BM_GETCHECK,0,0)==BST_CHECKED,"returning to live preserves the preference");
+ hardwareDisks[0].state.offline=true;
  hardwareDisks[0].state.number=2;showHardwareSelection(host);checkUi(text(sourceBox)==L"\\\\.\\PhysicalDrive2","capture selection must replace the previous source path automatically");
  {const auto folder=fs::path(fullPath(L"build"))/(L"UiNaming-"+std::to_wstring(GetCurrentProcessId()));fs::remove_all(folder);fs::create_directories(folder);auto nameOf=[&]{return fs::path(text(destinationBox)).filename().wstring();};
   SetWindowTextW(destinationBox,(folder/L"x.wimg").c_str());checkUi(namingFolder==folder.wstring(),"the destination box sets the naming folder");
@@ -78,6 +154,18 @@ int main(){try{
   SetWindowTextW(destinationBox,(folder/L"mine.wimg").c_str());hardwareDisks[0].model=L"Third";SendMessageW(host,WM_COMMAND,MAKEWPARAM(104,CBN_SELCHANGE),0);checkUi(nameOf()==L"mine.wimg","a destination chosen by hand is not renamed when another disk is selected");
   SetWindowTextW(GetDlgItem(host,204),L"Bench");{const auto id=idOf();std::ofstream((folder/(id+L"-Bench"+stamp+L".wimg")).c_str())<<'x';SetWindowTextW(GetDlgItem(host,204),L"");SetWindowTextW(GetDlgItem(host,204),L"Bench");checkUi(nameOf()==id+L"-Bench"+stamp+L"-2.wimg","an existing file with the same name gets -2");}
   SetWindowTextW(GetDlgItem(host,204),L"Bench");fs::remove_all(folder);}
+ {
+  jobRow.known=true;jobRow.parts.resize(1);jobRow.parts[0].length=8ull<<20;
+  Result result;auto observed=std::make_shared<physical::Disk>();observed->parts=jobRow.parts;
+  observed->parts[0].length=64ull<<20;result.destinationLayout=observed;
+  chooseOperation(host,3);
+  jobImage.clear();job=std::make_unique<Job>();job->result=result;job->done=true;SendMessageW(host,WM_APP+1,0,0);
+  checkUi(jobRow.known&&jobRow.parts[0].length==64ull<<20&&jobRow.name==L"Observed destination","the completion row uses the read-back size");
+  result.destinationLayout.reset();result.incomplete=true;
+  job=std::make_unique<Job>();job->result=result;job->done=true;SendMessageW(host,WM_APP+1,0,0);
+  checkUi(!jobRow.known&&jobRow.parts.empty()&&jobRow.detail.find(L"incomplete")!=jobRow.detail.npos,
+   "an unavailable layout cannot show the preview as observed");
+ }
  chooseOperation(host,3);checkUi(text(sourceBox).empty(),"switching operation must clear a stale hardware source");fakeList(disk);showHardwareSelection(host);checkUi(!IsWindowEnabled(GetDlgItem(host,105))&&statusAll().rfind(L"Source unavailable",0)==0&&statusAll().find(L"choose a destination disk")!=std::wstring::npos,"clone must remain disabled and ask for a destination");
  {
   physical::Reviewed target;
@@ -264,15 +352,80 @@ int main(){try{
  {jobImage.clear();keepAwake=recordAwake;job=std::make_unique<Job>();jobStarted(host);checkUi(lastAwake==(ES_CONTINUOUS|ES_SYSTEM_REQUIRED),"the PC stays awake while a job runs");
   job->result.success=true;job->done=true;SendMessageW(host,WM_APP+1,0,0);checkUi(lastAwake==ES_CONTINUOUS,"and may sleep again once it ends");keepAwake=SetThreadExecutionState;}
  {chooseOperation(host,2);auto root=fs::path(fullPath(L"build"))/(L"UiReport-"+std::to_wstring(GetCurrentProcessId()));fs::create_directories(root);jobImage=(root/L"card.wimg").wstring();
-  auto finish=[&]{job=std::make_unique<Job>();job->result.success=true;job->result.sha256=L"abc123";job->done=true;SendMessageW(host,WM_APP+1,0,0);};auto readAll=[](const fs::path&p){std::ifstream f(p,std::ios::binary);return std::string((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());};
-  finish();checkUi(readAll(root/L"card.wimg.report.txt").find("abc123")!=std::string::npos,"the report is saved next to the image");finish();auto log=readAll(root/L"Waymark-activity-log.csv");
-  checkUi(std::count(log.begin(),log.end(),'\n')==3&&log.rfind("Date,Operation",0)==0&&log.find("Verify,card.wimg")!=std::string::npos,"the bench log has one header and a line per job");
-  SetFileAttributesW((root/L"Waymark-activity-log.csv").c_str(),FILE_ATTRIBUTE_READONLY);finish();checkUi(text(statusBox).find(L"could not be saved next to the image")!=std::wstring::npos,"a read-only log is reported and nothing crashes");
-  SetFileAttributesW((root/L"Waymark-activity-log.csv").c_str(),FILE_ATTRIBUTE_NORMAL);jobImage.clear();fs::remove_all(root);}
+  Handle folder;pinReportFolder(folder,jobImage);
+  auto finish=[&]{
+   job=std::make_unique<Job>();pinReportFolder(job->reportFolder,jobImage);job->result.success=true;
+   job->result.sha256=L"abc123";job->result.message=L"Disk serial PRIVATE-SERIAL";job->done=true;SendMessageW(host,WM_APP+1,0,0);
+  };
+  auto readAll=[](const fs::path&p){std::ifstream f(p,std::ios::binary);return std::string((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());};
+  static_assert(std::is_same_v<decltype(&savePinnedReport),bool(*)(const Handle&,const std::wstring&,const std::wstring&,const std::wstring&)>,
+   "the sidecar writer offers create-only publication");
+  const auto shortName=L"short-report.txt";
+  const auto countFiles=[&]{return std::distance(fs::directory_iterator(root),fs::directory_iterator{});};
+  const auto beforeShort=countFiles();
+  reportWrite=shortReportWrite;
+  checkUi(!savePinnedReport(folder,jobImage,shortName,L"partial report")&&GetLastError()==ERROR_WRITE_FAULT&&
+   !fs::exists(root/shortName)&&countFiles()==beforeShort,"an actual short report write removes its staged sibling and publishes nothing");
+  reportWrite=WriteFile;
+  const auto old=root/L"card.wimg.report.txt";std::ofstream(old)<<"existing";
+  checkUi(!savePinnedReport(folder,jobImage,old.filename().wstring(),L"replacement")&&readAll(old)=="existing",
+   "create-only publication leaves an occupied name untouched");
+  const auto other=root/L"other";fs::create_directory(other);
+  checkUi(!savePinnedReport(folder,(other/L"card.wimg").wstring(),L"unexpected.txt",L"report")&&
+   !fs::exists(other/L"unexpected.txt")&&!fs::exists(root/L"unexpected.txt"),"changed parent is refused");
+  std::atomic<bool> first{false},second{false};
+  auto publish=[&](std::atomic<bool>& success,int which){
+   const auto leaf=nextReportName(jobImage);
+   success=savePinnedReport(folder,jobImage,leaf,L"concurrent fixture "+std::to_wstring(which));
+  };
+  std::thread a([&]{publish(first,1);}),b([&]{publish(second,2);});a.join();b.join();
+  checkUi(first&&second,"concurrent reports receive distinct names");
+  report=L"WayDisk Verify";finish();finish();
+  unsigned saved=0;
+  for(const auto& entry:fs::directory_iterator(root)){
+   const auto leaf=entry.path().filename().wstring();
+   if(leaf.rfind(L"card.wimg.report-",0)!=0)continue;
+   const auto body=readAll(entry.path());
+   checkUi(body.find("PRIVATE-SERIAL")==std::string::npos,"automatic reports exclude disk serials");
+   if(body.find("abc123")!=std::string::npos)++saved;
+  }
+  checkUi(saved==2&&readAll(old)=="existing"&&report.find(L"PRIVATE-SERIAL")==report.npos,"automatic and manual reports both omit identifying details");
+  auto log=readAll(root/L"Waymark-activity-log.csv");
+  checkUi(std::count(log.begin(),log.end(),'\n')==3&&log.rfind("Date,Operation",0)==0&&log.find("Verify,card.wimg,,")!=std::string::npos&&log.find("PRIVATE-SERIAL")==std::string::npos,"the bench log has one header and a line per job");
+  SetFileAttributesW((root/L"Waymark-activity-log.csv").c_str(),FILE_ATTRIBUTE_READONLY);finish();
+  checkUi(text(statusBox).find(L"activity row could not be saved")!=std::wstring::npos&&
+   text(statusBox).find(L"report could not be saved")==std::wstring::npos,"report and activity errors are tracked independently");
+  SetFileAttributesW((root/L"Waymark-activity-log.csv").c_str(),FILE_ATTRIBUTE_NORMAL);
+  folder.close();jobImage.clear();fs::remove_all(root);}
  {chooseOperation(host,2);imageEntries.clear();ImageEntry one;one.folder=L"C:\\Q";one.name=L"a.wimg";one.path=L"C:\\Q\\a.wimg";imageEntries.push_back(one);one.name=L"b.wimg";one.path=L"C:\\Q\\b.wimg";imageEntries.push_back(one);imageFilter.clear();collapsedFolders.clear();fillImagesList();
   ListView_SetItemState(imagesList,0,LVIS_SELECTED,LVIS_SELECTED);checkUi(text(GetDlgItem(host,105))==L"Verify all 2 images"&&folderSelection().size()==2,"a folder row verifies the whole folder");
   batch=folderSelection();batchAt=0;batchOk=batchBad=0;batchLines.clear();job=std::make_unique<Job>();job->result.success=true;job->done=true;SendMessageW(host,WM_APP+1,0,0);
   checkUi(batch.empty()&&statusHeadline==L"1 intact, 1 failed"&&text(statusBox).find(L"could not start")!=std::wstring::npos,"the folder summary counts every image, including one that could not start");imageEntries.clear();}
+ {chooseOperation(host,2);
+  const auto folder=fixtureRoot/L"BatchVerify";fs::create_directories(folder);
+  const auto a=(folder/L"first.raw").wstring(),b=(folder/L"second.raw").wstring();const auto log=folder/L"Waymark-activity-log.csv";
+  std::ofstream(a)<<"first";std::ofstream(b)<<"second";std::ofstream(log)<<"existing activity";
+  checkUi(SetFileAttributesW(log.c_str(),FILE_ATTRIBUTE_READONLY)!=FALSE,"block the first activity append");
+  testVerifyFolder=folder;
+  batch={a,b};batchAt=0;batchOk=batchBad=batchHashed=batchNotRun=0;batchLines.clear();
+  jobImage=a;jobExport=false;report=L"";
+  job=std::make_unique<Job>();pinReportFolder(job->reportFolder,a);job->result.success=true;job->done=true;
+  reportWrite=shortReportWrite;
+  SendMessageW(host,WM_APP+1,0,0);
+  reportWrite=WriteFile;
+  checkUi(job&&batchAt==1&&SetFileAttributesW(log.c_str(),FILE_ATTRIBUTE_NORMAL)!=FALSE,"the batch starts the second image after the first save failures");
+  job->worker.join();
+  checkUi(job->result.success,"second image verifies using the actual worker");
+  SendMessageW(host,WM_APP+1,0,0);testVerifyFolder.clear();
+  const auto screen=text(statusBox);
+  for(const auto& summary:{screen,report}){
+   const auto first=summary.find(L"first.raw (");
+   const auto second=summary.find(L"second.raw",first);
+   checkUi(first!=summary.npos&&second!=summary.npos&&summary.find(L"report save failed",first)<second&&
+    summary.find(L"activity save failed",first)<second&&summary.find(L"save failed",second)==summary.npos,
+    "the screen and manual report attach both failed saves only to the first image");
+  }
+ }
  {HDC screen=GetDC(nullptr);HDC dc=CreateCompatibleDC(screen);HBITMAP bitmap=CreateCompatibleBitmap(screen,ui::d(360),ui::d(28));auto old=SelectObject(dc,bitmap);SetWindowPos(eraseBox,nullptr,0,0,ui::d(360),ui::d(28),SWP_NOMOVE|SWP_NOZORDER);EnableWindow(eraseBox,TRUE);
   SendMessageW(eraseBox,BM_SETCHECK,BST_CHECKED,0);NMCUSTOMDRAW c{};c.hdr.hwndFrom=eraseBox;c.hdr.code=NM_CUSTOMDRAW;c.dwDrawStage=CDDS_PREPAINT;c.hdc=dc;LRESULT drawn=0;const bool handled=ui::customDraw(LPARAM(&c),drawn);bool accent=false;
   for(int x=0;x<ui::d(40)&&!accent;++x)for(int y=0;y<ui::d(28)&&!accent;++y)accent=GetPixel(dc,x,y)==ui::accent;SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);ReleaseDC(nullptr,screen);
@@ -304,6 +457,10 @@ int main(){try{
           "failed migration reads the portable folders and posts a save warning");
   checkUi(WritePrivateProfileStringW(L"NetworkDrivers",L"FirstStart",L"later",oldSettings.c_str()),
           "seed the portable WayNet decision");
+  checkUi(!network_catalog::suppressFirstStart(L"",100)&&!network_catalog::suppressFirstStart(L"later",100)&&
+          !network_catalog::suppressFirstStart(L"download",100)&&network_catalog::suppressFirstStart(L"never",100)&&
+          network_catalog::suppressFirstStart(L"retry:200",100)&&!network_catalog::suppressFirstStart(L"retry:200",200),
+          "WayNet only suppresses permanently for the explicit opt-out");
   const auto fallback=network_catalog::firstStartChoice(network_catalog::settings());
   checkUi(fallback.value==L"later"&&fallback.saveFailed,"WayNet reports the failed migration and reads the old decision");
   checkUi(network_catalog::firstStartChoice(localSettings).value==L"never","WayNet keeps the newer local decision");}

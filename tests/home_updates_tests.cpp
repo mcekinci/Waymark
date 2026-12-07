@@ -2,6 +2,8 @@
 #include "../src/home_update_check.hpp"
 #include <cstdlib>
 #include <iostream>
+#include <fstream>
+#include <iterator>
 
 void need(bool condition, const char* message) {
  if (!condition) { std::cerr << message << '\n'; std::exit(1); }
@@ -9,6 +11,15 @@ void need(bool condition, const char* message) {
 
 int main() {
  using namespace home_updates;
+ const WinHttpApi http;
+ need(static_cast<bool>(http),"resolve WinHTTP offline");
+ wchar_t actual[MAX_PATH]{},system[MAX_PATH]{},wow64[MAX_PATH]{};
+ need(GetModuleFileNameW(http.module,actual,_countof(actual))!=0,"WinHTTP module path");
+ GetSystemDirectoryW(system,_countof(system));
+ GetSystemWow64DirectoryW(wow64,_countof(wow64));
+ const auto module=[](const wchar_t* dir){return std::wstring(dir)+L"\\winhttp.dll";};
+ need(!_wcsicmp(actual,module(system).c_str())||(wow64[0]&&!_wcsicmp(actual,module(wow64).c_str())),
+      "WinHTTP comes from Windows' architecture-specific system directory");
  need(compare("0.9.7","0.9.7")==0,"equal");
  need(compare("v0.10.0","0.9.7")==1,"v prefix and numeric ordering");
  need(compare("0.9.6","0.9.7")==-1,"older");
@@ -25,6 +36,23 @@ int main() {
  auto prerelease=fixture;
  prerelease.replace(prerelease.rfind("false"),5,"true");
  need(parse(prerelease,"0.9.7").state==State::Current,"prerelease ignored");
+ need(parseReleaseList("["+draft+","+prerelease+","+fixture+"]","0.9.7").state==State::Newer,
+      "release-list fallback selects the first published beta");
+ need(parseReleaseList("["+draft+"]","0.9.7").state==State::NoReleases&&
+      parseReleaseList("[]","0.9.7").state==State::NoReleases,"an empty published list is a successful result");
+ auto dated=fixture;
+ dated.insert(dated.size()-1,R"(,"published_at":"2026-12-05T18:25:46Z")");
+ need(parse(dated,"0.9.7").published=="2026-12-05","published date is parsed");
+ std::ifstream notesFile("tests/fixtures/waymark-0.9.7.7-release.md",std::ios::binary);
+ const std::string notes((std::istreambuf_iterator<char>(notesFile)),{});
+ const auto revised=highlights(notes);
+ const auto oldTop=notes.find("**Public beta.**");
+ need(oldTop!=notes.npos&&highlights(std::string_view(notes).substr(oldTop)).items==revised.items&&
+      revised.items.front().find("Setup checks")==0&&revised.more==3,"published body and older top choose the seven What's new highlights");
+ need(highlights("- First\n- Second").items[1]=="Second","leading bullets");
+ need(highlights("| Table |\n|---|\n<h2>HTML</h2>\n\nFirst *paragraph* with [link](https://example.com).\nMore text.\n\nOther").items.front()==
+      "First paragraph with link. More text.","table, HTML, links and multiline paragraph");
+ need(highlights("Only a paragraph.").items.front()=="Only a paragraph.","paragraph fallback");
  auto offsite=fixture;
  offsite.replace(offsite.find("github.com"),10,"example.org");
  need(parse(offsite,"0.9.7").state==State::Error,"off-site URL rejected");
@@ -93,6 +121,16 @@ int main() {
  need(checkWithReservation(fixturePath,false,clock,fetch).has_value()&&fetches==beforeRetry+1&&
       readPreferences(fixturePath,reopened)&&reopened.checkedMs==now&&reservation(fixturePath)==0,
       "reopening after expiry retries and commits only the completed result");
+ ++now;
+ need(checkWithReservation(fixturePath,true,clock,[]{return Result{State::Offline};}).has_value()&&
+      readPreferences(fixturePath,reopened)&&reopened.result==State::Offline&&reopened.successfulMs==now-1&&
+      automaticDelay(reopened,now)==retryInterval,"offline attempt preserves the last success and uses the short backoff");
+ need(!checkWithReservation(fixturePath,false,clock,fetch),"offline retry waits for the backoff");
+ now+=retryInterval;
+ need(checkWithReservation(fixturePath,false,clock,fetch).has_value()&&readPreferences(fixturePath,reopened)&&
+      reopened.successfulMs==now&&automaticDelay(reopened,now)==day,"connection returns within the daily window");
+ need(WritePrivateProfileStringW(L"HomeUpdates",L"State",L"1 123 1",fixturePath)&&readPreferences(fixturePath,reopened)&&
+      reopened.successfulMs==0&&automaticDelay(reopened,now)==0,"legacy offline checks never receive the daily throttle");
  const bool removed=DeleteFileW(fixturePath)!=FALSE;
  need(defaults&&original&&written&&readBack&&std::wstring_view(unchanged)==L"fixture"&&removed,
       "update preferences round trip in the shared INI without changing other sections");

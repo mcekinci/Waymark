@@ -294,23 +294,137 @@ inline LRESULT CALLBACK listProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_
   if(c->dwDrawStage==CDDS_POSTPAINT){RECT r{},last{};GetClientRect(header,&r);const int n=int(SendMessageW(header,HDM_GETITEMCOUNT,0,0));if(n>0&&SendMessageW(header,HDM_GETITEMRECT,n-1,reinterpret_cast<LPARAM>(&last)))r.left=last.right;if(r.right>r.left)paint(r);return CDRF_DODEFAULT;}}}
  if(m==WM_NCDESTROY)RemoveWindowSubclass(w,listProc,8);return DefSubclassProc(w,m,a,b);}
 inline void polishList(HWND list){SetWindowSubclass(list,listProc,8,0);reportListColors(list);InvalidateRect(list,nullptr,TRUE);}
-// Drop-down lists drawn like the edit fields and disk cards: a rounded border (accent while focused), the chosen text and
-// a chevron. Only the closed field is painted here; the open list stays the native one, so the keyboard and screen
-// readers behave as before. High contrast keeps the stock control.
+inline std::wstring comboItem(HWND combo,int index){
+ const auto length=SendMessageW(combo,CB_GETLBTEXTLEN,index,0);
+ if(length<=0)return {};
+ std::wstring text(std::size_t(length)+1,L'\0');
+ SendMessageW(combo,CB_GETLBTEXT,index,reinterpret_cast<LPARAM>(text.data()));
+ text.resize(std::size_t(length));return text;
+}
+// Paint the native ComboLBox without changing its items, navigation, notifications or accessibility provider.
+inline void paintComboList(HWND list,HWND combo,HDC dc){
+ RECT client{};GetClientRect(list,&client);FillRect(dc,&client,paper);
+ const auto chosen=INT_PTR(GetPropW(list,L"WaymarkOpeningSelection"))-2;
+ const auto focus=SendMessageW(list,LB_GETCARETINDEX,0,0);
+ const auto count=SendMessageW(combo,CB_GETCOUNT,0,0);
+ const auto saved=SaveDC(dc);
+ SelectObject(dc,body);SetBkMode(dc,TRANSPARENT);
+ for(auto i=SendMessageW(combo,CB_GETTOPINDEX,0,0);i>=0&&i<count;++i){
+  RECT row{};if(SendMessageW(list,LB_GETITEMRECT,WPARAM(i),reinterpret_cast<LPARAM>(&row))==LB_ERR||row.top>=client.bottom)break;
+  RECT tint=row;InflateRect(&tint,-d(3),-1);
+  if(i==focus||i==chosen)roundRect(dc,tint,d(5),i==focus?tintAccent():tintSoft(),i==focus?hairline():CLR_NONE);
+  if(i==chosen){
+   RECT tick{row.left+d(7),row.top,row.left+d(25),row.bottom};
+   glyph(dc,tick,0xE73E,accent,12);
+  }
+  RECT label=row;label.left+=d(30);label.right-=d(8);
+  SetTextColor(dc,i==focus?accent:ink);
+  const auto text=comboItem(combo,int(i));
+  DrawTextW(dc,text.c_str(),-1,&label,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+ }
+ RestoreDC(dc,saved);
+}
+inline constexpr UINT comboShowAll=WM_APP+15;
+inline LRESULT CALLBACK comboListProc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR data){
+ const auto combo=reinterpret_cast<HWND>(data);
+ if(m==WM_NCDESTROY){RemovePropW(w,L"WaymarkOpeningSelection");RemoveWindowSubclass(w,comboListProc,11);}
+ if(m==comboShowAll){
+  if(!highContrast&&IsWindowVisible(w)){
+   RECT client{};GetClientRect(w,&client);
+   const auto height=SendMessageW(combo,CB_GETITEMHEIGHT,0,0);
+   const auto count=SendMessageW(combo,CB_GETCOUNT,0,0);
+   if(height>0&&count>0&&count<=client.bottom/height)SendMessageW(combo,CB_SETTOPINDEX,0,0);
+  }
+  return 0;
+ }
+ if(!highContrast){
+  if(m==WM_WINDOWPOSCHANGED&&(reinterpret_cast<WINDOWPOS*>(lp)->flags&SWP_SHOWWINDOW))
+   PostMessageW(w,comboShowAll,0,0);
+  if(m==WM_PAINT){PAINTSTRUCT ps{};auto dc=BeginPaint(w,&ps);paintComboList(w,combo,dc);EndPaint(w,&ps);return 0;}
+  if(m==WM_ERASEBKGND)return 1;
+  if(m==WM_PRINTCLIENT){paintComboList(w,combo,reinterpret_cast<HDC>(wp));return 0;}
+  if(m==WM_NCPAINT){
+   const auto result=DefSubclassProc(w,m,wp,lp);
+   auto dc=GetWindowDC(w);if(!dc)return result;
+   RECT bounds{};GetWindowRect(w,&bounds);OffsetRect(&bounds,-bounds.left,-bounds.top);
+   auto edge=CreateSolidBrush(accent);FrameRect(dc,&bounds,edge);DeleteObject(edge);ReleaseDC(w,dc);
+   return result;
+  }
+ }
+ const auto result=DefSubclassProc(w,m,wp,lp);
+ if(!highContrast&&(m==WM_MOUSEMOVE||m==WM_MOUSEWHEEL||m==WM_VSCROLL||m==LB_SETCARETINDEX||m==LB_SETCURSEL||m==WM_KEYDOWN))
+  InvalidateRect(w,nullptr,FALSE);
+ return result;
+}
 inline LRESULT CALLBACK comboProc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){
  if(highContrast&&(m==WM_PAINT||m==WM_ERASEBKGND))return DefSubclassProc(w,m,wp,lp);
  switch(m){
  case WM_PAINT:{PAINTSTRUCT ps;HDC dc=BeginPaint(w,&ps);RECT r{};GetClientRect(w,&r);HDC mem=CreateCompatibleDC(dc);HBITMAP bmp=CreateCompatibleBitmap(dc,r.right,r.bottom);auto oldBitmap=SelectObject(mem,bmp);
   HBRUSH back=CreateSolidBrush(surfaceBack(w));FillRect(mem,&r,back);DeleteObject(back);const bool on=IsWindowEnabled(w)!=FALSE,focus=GetFocus()==w;RECT box=r;InflateRect(&box,-1,-1);
   roundRect(mem,box,d(6),on?white:RGB(245,247,249),focus?accent:RGB(196,206,216),focus?1.6f:1.f);
-  std::wstring t;const int n=int(SendMessageW(w,CB_GETCURSEL,0,0));if(n>=0){const int len=int(SendMessageW(w,CB_GETLBTEXTLEN,n,0));if(len>0){t.resize(size_t(len)+1);SendMessageW(w,CB_GETLBTEXT,n,(LPARAM)t.data());t.resize(size_t(len));}}
+  const auto t=comboItem(w,int(SendMessageW(w,CB_GETCURSEL,0,0)));
   auto oldFont=SelectObject(mem,(HFONT)SendMessageW(w,WM_GETFONT,0,0));SetBkMode(mem,TRANSPARENT);SetTextColor(mem,on?ink:muted);RECT text{r.left+d(10),r.top,r.right-d(30),r.bottom};DrawTextW(mem,t.c_str(),-1,&text,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);SelectObject(mem,oldFont);
   glyph(mem,RECT{r.right-d(30),r.top,r.right-d(8),r.bottom},0xE70D,on?muted:RGB(170,180,190),10);BitBlt(dc,0,0,r.right,r.bottom,mem,0,0,SRCCOPY);SelectObject(mem,oldBitmap);DeleteObject(bmp);DeleteDC(mem);EndPaint(w,&ps);return 0;}
  case WM_ERASEBKGND:return 1;
  case WM_SETFOCUS:case WM_KILLFOCUS:case WM_ENABLE:case CB_SETCURSEL:{const LRESULT result=DefSubclassProc(w,m,wp,lp);InvalidateRect(w,nullptr,FALSE);return result;}
+ case WM_KEYDOWN:case WM_CHAR:case WM_SYSKEYDOWN:{
+  const auto result=DefSubclassProc(w,m,wp,lp);COMBOBOXINFO info{};info.cbSize=sizeof(info);
+  if(SendMessageW(w,CB_GETDROPPEDSTATE,0,0)&&GetComboBoxInfo(w,&info))InvalidateRect(info.hwndList,nullptr,FALSE);
+  return result;}
  case WM_NCDESTROY:RemoveWindowSubclass(w,comboProc,10);break;}
  return DefSubclassProc(w,m,wp,lp);}
-inline void dropdown(HWND c){if(!highContrast)SetWindowSubclass(c,comboProc,10,0);}
+inline LRESULT CALLBACK comboOwnerProc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){
+ if(m==WM_COMMAND&&lp){
+  const auto combo=reinterpret_cast<HWND>(lp);DWORD_PTR unused=0;
+  const auto event=HIWORD(wp);
+  if((event==CBN_DROPDOWN||event==CBN_CLOSEUP||event==CBN_SELCHANGE)&&GetWindowSubclass(combo,comboProc,10,&unused)){
+   COMBOBOXINFO info{};info.cbSize=sizeof(info);
+   if(GetComboBoxInfo(combo,&info)){
+    if(event==CBN_DROPDOWN&&!highContrast){
+     const auto count=SendMessageW(combo,CB_GETCOUNT,0,0);
+     const auto stockWidth=SendMessageW(combo,CB_GETDROPPEDWIDTH,0,0);
+     if(count>0&&stockWidth>0){
+      auto dc=GetDC(combo);
+      if(dc){
+       auto font=SelectObject(dc,body);LONG longest=0;
+       for(LRESULT i=0;i<count;++i){
+        const auto text=comboItem(combo,int(i));SIZE size{};
+        GetTextExtentPoint32W(dc,text.c_str(),int(text.size()),&size);longest=std::max(longest,size.cx);
+       }
+       SelectObject(dc,font);ReleaseDC(combo,dc);
+       const auto needed=longest+d(56);
+       if(needed>stockWidth&&SendMessageW(combo,CB_SETDROPPEDWIDTH,WPARAM(needed),0)!=CB_ERR)
+        SetPropW(info.hwndList,L"WaymarkStockDropWidth",reinterpret_cast<HANDLE>(stockWidth));
+      }
+     }
+     SetPropW(info.hwndList,L"WaymarkOpeningSelection",reinterpret_cast<HANDLE>(SendMessageW(combo,CB_GETCURSEL,0,0)+2));
+     if(count>0){
+      const auto height=SendMessageW(combo,CB_GETITEMHEIGHT,0,0);
+      if(height>0&&SendMessageW(combo,CB_SETITEMHEIGHT,0,d(28))!=CB_ERR)
+       SetPropW(info.hwndList,L"WaymarkStockRowHeight",reinterpret_cast<HANDLE>(height));
+     }
+    }else if(event==CBN_CLOSEUP){
+     const auto width=RemovePropW(info.hwndList,L"WaymarkStockDropWidth");
+     if(width)SendMessageW(combo,CB_SETDROPPEDWIDTH,reinterpret_cast<WPARAM>(width),0);
+     const auto height=GetPropW(info.hwndList,L"WaymarkStockRowHeight");
+     if(height)SendMessageW(combo,CB_SETITEMHEIGHT,0,reinterpret_cast<LPARAM>(height));
+     RemovePropW(info.hwndList,L"WaymarkStockRowHeight");
+     RemovePropW(info.hwndList,L"WaymarkOpeningSelection");
+    }
+    InvalidateRect(info.hwndList,nullptr,FALSE);InvalidateRect(combo,nullptr,FALSE);
+   }
+  }
+ }
+ if(m==WM_NCDESTROY)RemoveWindowSubclass(w,comboOwnerProc,12);
+ return DefSubclassProc(w,m,wp,lp);
+}
+inline void dropdown(HWND c){
+ if((GetWindowLongW(c,GWL_STYLE)&CBS_DROPDOWNLIST)!=CBS_DROPDOWNLIST)return;
+ COMBOBOXINFO info{};info.cbSize=sizeof(info);
+ if(!GetComboBoxInfo(c,&info))return;
+ if(SetWindowSubclass(c,comboProc,10,0)&&SetWindowSubclass(GetParent(c),comboOwnerProc,12,0))
+  SetWindowSubclass(info.hwndList,comboListProc,11,reinterpret_cast<DWORD_PTR>(c));
+}
 // Read-only text boxes show their scroll bar only when the text does not fit.
 inline void fitScroll(HWND e){RECT r{};GetClientRect(e,&r);HDC dc=GetDC(e);auto old=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(e,WM_GETFONT,0,0)));TEXTMETRICW tm{};GetTextMetricsW(dc,&tm);SelectObject(dc,old);ReleaseDC(e,dc);ShowScrollBar(e,SB_VERT,LONG(SendMessageW(e,EM_GETLINECOUNT,0,0))*tm.tmHeight>r.bottom);}
 // They are read-only, so Tab, Enter and Esc go to the window (next control, default button, close) instead of being trapped.

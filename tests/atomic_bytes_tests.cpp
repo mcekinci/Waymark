@@ -58,5 +58,8 @@ int main(){
  assert(atomic_text_save::save(L"fixture",L"Report",Mode::CreateOnly)&&fake::target=="Report");
  assert(!atomic_text_save::save_bytes(L"fixture",binary,Mode::CreateOnly));
  assert(fake::target=="Report"&&fake::temporary.empty()&&GetLastError()==ERROR_ALREADY_EXISTS);
+ fake::reset(fake::shortWrite);fake::targetExists=false;
+ assert(!atomic_text_save::save_bytes(L"fixture",binary,Mode::CreateOnly)&&!fake::targetExists&&fake::temporary.empty()&&
+  fake::closes==1&&fake::deletes==1&&GetLastError()==ERROR_WRITE_FAULT);
  puts("PASS atomic binary/text and injected failures");
 }

@@ -20,13 +20,23 @@ int main(){if(modeFromName(L"capture",4)!=1||modeFromName(L"Verify",1)!=2||modeF
  auto host=CreateWindowW(cls.lpszClassName,L"Fixture",WS_POPUP|WS_VSCROLL,0,0,900,640,nullptr,nullptr,cls.hInstance,nullptr);requireUi(host!=nullptr,"create imaging fixture");
  for(UINT scale:{96u,144u}){RECT bounds{0,0,1350,900};SendMessageW(host,WM_DPICHANGED,MAKELONG(scale,scale),LPARAM(&bounds));SetWindowPos(host,nullptr,0,0,ui::d(900),ui::d(480),SWP_NOZORDER|SWP_NOMOVE);{int cx=0,cy=0;HIMAGELIST icons=ListView_GetImageList(imagesList,LVSIL_SMALL);requireUi(icons&&ImageList_GetIconSize(icons,&cx,&cy)&&cx==ui::d(16)&&cy==ui::d(16),"image list icons follow the DPI");}
   SendMessageW(host,WM_COMMAND,MAKEWPARAM(121,BN_CLICKED),0);
+  physical::Disk choice;choice.state.bytes=64ull<<30;choice.rawReadable=true;
+  hardwareDisks={choice};SendMessageW(diskCombo,CB_ADDSTRING,0,LPARAM(L"Fixture"));SendMessageW(diskCombo,CB_SETCURSEL,0,0);
+  imageLayout(host);const auto liveComment=rectIn(host,commentBox);
+  hardwareDisks[0].state.offline=true;imageLayout(host);
+  const auto offlineComment=rectIn(host,commentBox);
+  requireUi(!(GetWindowLongPtrW(intelligentBox,GWL_STYLE)&WS_VISIBLE)&&offlineComment.left<liveComment.left,
+   "the offline comment field fills the space left by the hidden switch");
+  hardwareDisks[0].state.offline=false;imageLayout(host);
+  requireUi((GetWindowLongPtrW(intelligentBox,GWL_STYLE)&WS_VISIBLE)!=0,"the live switch returns at compact sizes");
+  hardwareDisks.clear();SendMessageW(diskCombo,CB_RESETCONTENT,0,0);
   status(toneGood,L"Ready to capture");imageLayout(host);
   const RECT compact=rectIn(host,banner),map=rectIn(host,layoutTop);
   requireUi(compact.bottom-compact.top==ui::d(28)&&map.top>=compact.bottom,"the ready strip is compact with the disk map below it");
   status(toneWarn,L"Source unavailable",L"This disk could not be read.");imageLayout(host);
   requireUi(rectIn(host,banner).bottom-rectIn(host,banner).top>=ui::d(84),"a warning still has room for its details");
   for(int operationId:{121,123,124,122}){SendMessageW(host,WM_COMMAND,MAKEWPARAM(operationId,BN_CLICKED),0);if(operationId==124){SetWindowTextW(sourceBox,(fixtureRoot/L"fixture.wimg").c_str());setRestoreStep(host,1);}imageLayout(host);
-   if(operationId==121)for(auto c:{intelligentBox,skipBox,verifyBox})labelFits(c);if(operationId==124)for(auto c:{eraseBox,zeroBox,partsBox,growBox})labelFits(c);
+   if(operationId==121)for(auto c:{skipBox,verifyBox})labelFits(c);if(operationId==124)for(auto c:{eraseBox,zeroBox,partsBox,growBox})labelFits(c);
    SendMessageW(host,WM_VSCROLL,SB_BOTTOM,0);RECT client{};GetClientRect(host,&client);auto action=rectIn(host,GetDlgItem(host,105));requireUi((action.top>=0&&action.bottom<=client.bottom),"primary action reachable at scroll bottom");auto status=rectIn(host,statusBox);requireUi(status.bottom<=action.top,"status content must not overlap footer action");
    SCROLLINFO scroll{sizeof(scroll),SIF_ALL};GetScrollInfo(host,SB_VERT,&scroll);requireUi(scroll.nMax<ui::d(2000),"scroll extent stays finite across modes");SendMessageW(host,WM_VSCROLL,SB_TOP,0);SendMessageW(GetDlgItem(host,105),WM_SETFOCUS,0,0);MSG msg{};while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}action=rectIn(host,GetDlgItem(host,105));requireUi(action.top>=0&&action.bottom<=client.bottom,"keyboard focus reveals footer action");
   }
@@ -74,7 +84,7 @@ int main(){if(modeFromName(L"capture",4)!=1||modeFromName(L"Verify",1)!=2||modeF
   requireUi(rectIn(host,nameBox).top<rectIn(host,destinationBox).top,"classic Capture puts naming before the destination");
   SendMessageW(host,WM_VSCROLL,SB_BOTTOM,0);
   const auto action=rectIn(host,GetDlgItem(host,105));
-  for(HWND option:{intelligentBox,skipBox,verifyBox})
+  for(HWND option:{skipBox,verifyBox})
    requireUi(rectIn(host,option).bottom<=action.top,"scrolling brings every option above the footer");
  }
  // B1: dialogs use the house seam and default to the safe answer; stock message boxes are gone

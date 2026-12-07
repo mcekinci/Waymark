@@ -1,3 +1,4 @@
+#include "report_privacy.hpp"
 #include "wdiag_results.hpp"
 #include <msxml6.h>
 #include <algorithm>
@@ -68,5 +69,5 @@ Findings ParseNativeResults(const std::vector<unsigned char>& bytes,const Profil
 std::wstring FormatReport(const Profile& profile,const RunOutput& run,const Findings& findings){std::wostringstream out;out<<L"WDIAG diagnostics\r\n"<<L"Profile: "<<profile.title<<L"\r\nEngine: "<<(findings.engine.empty()?profile.engine:findings.engine)<<L"\r\nCoverage: "<<profile.coverage<<L"\r\n";
  if(!run.detail.empty())out<<run.detail<<L"\r\n";out<<L"Engine exit: "<<run.processExit<<L"\r\n";if(!findings.error.empty())out<<L"Result status: "<<findings.error<<L"\r\n";if(!findings.profileMatched&&!findings.tests.empty())out<<L"The returned tests do not fully match the selected profile.\r\n";
  for(auto& test:findings.tests){out<<L"\r\n"<<test.component<<L" / "<<test.name<<L": "<<StateLabel(test.state)<<L"\r\nRaw result: "<<test.resultRaw<<L"\r\n";if(!test.elapsedRaw.empty())out<<L"Elapsed (reported): "<<test.elapsedRaw<<L"\r\n";if(!test.errorCode.empty())out<<L"Error: "<<test.errorCode<<L"\r\n";if(!test.detail.empty())out<<test.detail<<L"\r\n";}
- if(!run.resultPath.empty())out<<L"\r\nRaw result: "<<run.resultPath<<L"\r\n";if(!run.logDirectory.empty())out<<L"Logs: "<<run.logDirectory<<L"\r\n";out<<L"\r\nResults apply only to the listed tests and tested memory coverage. No repairs or malware scans were run.\r\n";return out.str();}
+ out<<L"\r\nResults apply only to the listed tests and tested memory coverage. No repairs or malware scans were run.\r\n";return report_privacy::redact(out.str());}
 }

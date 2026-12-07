@@ -21,9 +21,34 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
  assert(w.controller().showingSearch()&&w.controller().details().find(L"7 matches")!=std::wstring::npos);
  SetWindowTextW(w.control(Filter),L"");
  assert(!w.controller().showingSearch());
+ for(int width:{640,1180,1280}){
+  SetWindowPos(w.hwnd(),nullptr,0,0,ui::d(width),ui::d(width==640?400:680),SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+  const auto list=w.control(Entries);
+  RECT viewport{};GetClientRect(list,&viewport);
+  int used=0;for(int column=0;column<9;++column)used+=ListView_GetColumnWidth(list,column);
+  assert(used<=viewport.right&&!(GetWindowLongW(list,GWL_STYLE)&WS_HSCROLL));
+  assert(ListView_GetColumnWidth(list,IoColumn)>=ui::d(88));
+  assert(viewport.bottom>=ui::d(68));
+  RECT pane{},reveal{},copy{},detail{};
+  GetWindowRect(w.control(PaneCombo),&pane);GetWindowRect(w.control(Reveal),&reveal);
+  GetWindowRect(w.control(Copy),&copy);GetWindowRect(w.control(Details),&detail);
+  assert(pane.right<reveal.left&&reveal.right<copy.left&&copy.right<=detail.right);
+  assert(reveal.right-reveal.left>=ui::d(34)-1&&copy.right-copy.left>=ui::d(34)-1);
+  assert(GetPropW(w.control(Reveal),L"WaymarkGlyphOnly")&&GetPropW(w.control(Copy),L"WaymarkGlyphOnly"));
+ }
  const auto label=[](HWND h){wchar_t value[128]{};GetWindowTextW(h,value,128);return std::wstring(value);};
  const auto click=[&](Control id){SendMessageW(w.control(id),BM_CLICK,0,0);};
  assert((GetWindowLongW(w.control(TabNetwork),GWL_STYLE)&WS_TABSTOP)!=0);
+ assert(label(w.control(StatusLegend)).find(L"U Unsigned")!=std::wstring::npos);
+ assert(ListView_GetColumnWidth(w.control(Entries),5)<ListView_GetColumnWidth(w.control(Entries),3));
+ assert(ListView_GetColumnWidth(w.control(Entries),1)>=ui::d(48));
+ assert(statusLetters(StatusUnsigned|StatusAttention)==L"U A");
+ assert(statusLetters(StatusExited|StatusStale|StatusSuspended|StatusUnsigned|StatusAttention)==L"S U A O E");
+ assert(memoryBarTone(0.099)==0&&memoryBarTone(0.10)==2&&memoryBarTone(0.249)==2&&memoryBarTone(0.25)==3);
+ if(!ui::highContrast)for(auto id:{RateCombo,FindScope,PaneCombo}){
+  COMBOBOXINFO info{};info.cbSize=sizeof(info);DWORD_PTR data=0;
+  assert(GetComboBoxInfo(w.control(id),&info)&&GetWindowSubclass(info.hwndList,ui::comboListProc,11,&data));
+ }
  wchar_t heading[64]{};LVCOLUMNW column{};column.mask=LVCF_TEXT;column.pszText=heading;column.cchTextMax=64;
  assert(ListView_GetColumn(w.control(Entries),6,&column)&&std::wstring(heading)==L"Publisher");
  assert(ListView_GetColumnWidth(w.control(Entries),6)>0&&ListView_GetColumnWidth(w.control(Entries),7)==0);

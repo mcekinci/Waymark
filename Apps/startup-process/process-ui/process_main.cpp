@@ -54,9 +54,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){try{
  int count=0;auto args=CommandLineToArgvW(GetCommandLineW(),&count);if(!args)return ERROR_NOT_ENOUGH_MEMORY;
  bool preview=count==2&&!wcscmp(args[1],L"--preview");
  const auto target=count==4&&!wcscmp(args[1],home::InspectProcess)?home::inspectProcess(args[2],args[3]):std::nullopt;
- const bool valid=count==1||preview||target.has_value();
  LocalFree(args);
- if(!valid){MessageBoxW(nullptr,L"Use --preview for synthetic observations or --inspect-process with a PID and creation time.",L"Waymark",MB_OK|MB_ICONERROR);return ERROR_INVALID_PARAMETER;}
 #ifdef PROCESSES_FORCE_PREVIEW
  preview=true;
 #endif

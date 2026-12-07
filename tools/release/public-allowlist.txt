@@ -513,6 +513,7 @@ src/image_catalogue.hpp
 src/image_naming.hpp
 src/install_plan.hpp
 src/job_events_tab.hpp
+src/knowledge_base.hpp
 src/launch_payload.cpp
 src/locked_ntfs.hpp
 src/log_tail.hpp
@@ -546,10 +547,13 @@ src/registry_viewer.hpp
 src/root-x86.ld
 src/runtime_home.hpp
 src/secure_launch.hpp
+src/checked_tool_launch.hpp
+src/tool_links.hpp
 src/support_tools.cpp
 src/target_lock.hpp
 src/temp_cleaner.cpp
 src/temp_cleaner_core.hpp
+src/tool_route_kind.hpp
 src/ui_tokens.hpp
 src/vss_live.hpp
 src/waybsod.cpp
@@ -621,6 +625,7 @@ tests/fixtures/fast_payload.hpp
 tests/fixtures/fat32-v2.wimg
 tests/fixtures/fat32_v2.hpp
 tests/fixtures/legacy_home_commands.hpp
+tests/fixtures/waymark-0.9.7.7-release.md
 tests/fixtures/wimg_golden.hpp
 tests/glyph_sheet_tests.cpp
 tests/grouped_list_tests.cpp
@@ -641,6 +646,7 @@ tests/imaging_bench.cpp
 tests/imaging_scroll_paint_tests.cpp
 tests/imaging_small_screen_tests.cpp
 tests/imaging_ui_inert.hpp
+tests/knowledge_base_tests.cpp
 tests/live_clone_vhd_test.cpp
 tests/locked_ntfs_tests.cpp
 tests/native_diagnostics_tests.cpp
@@ -690,6 +696,7 @@ tests/workspace_model_tests.cpp
 tests/workspace_routes_tests.cpp
 tools/archive_engine_manifest.json
 tools/build_fast_payload.py
+tools/launch_catalog.py
 tools/check_home_launches.py
 tools/face_status_route.py
 tools/init-arm64-build.cmd
@@ -736,6 +743,7 @@ tools/release_checksums.py
 tools/sign_files.py
 tools/stage_archive_engine.py
 tools/stage_home_workspace.py
+tools/vcvars.cmd
 tools/vendor_payloads.py
 
 src/network_catalog_paths.hpp

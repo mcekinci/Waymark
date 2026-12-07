@@ -13,6 +13,7 @@
 #include <cwctype>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 #pragma comment(lib,"wevtapi.lib")
 namespace net_windows {
@@ -82,6 +83,7 @@ inline std::wstring windowsFolder(){return directoryPath(GetSystemWindowsDirecto
 
 struct Installed {
  std::wstring inf,version,provider,date,file; // file: the driver program, when the device has a service
+ bool infReadable=false;
  bool missing=false;                          // that file is not on the disk
 };
 // DEVPKEY_Device_Driver*, spelled out: devpkey.h needs initguid.h before every header.
@@ -103,7 +105,16 @@ inline Installed installed(HDEVINFO h,SP_DEVINFO_DATA& d){
  const auto text=[&](ULONG id){
   const auto key=driverKey(id);DEVPROPTYPE type=0;wchar_t b[512]{};
   return SetupDiGetDevicePropertyW(h,&d,&key,&type,reinterpret_cast<BYTE*>(b),sizeof(b)-sizeof(wchar_t),nullptr,0)&&type==DEVPROP_TYPE_STRING?std::wstring(b):std::wstring();};
- out.inf=text(5);out.version=text(3);out.provider=text(9);
+ {
+  const auto key=driverKey(5);
+  DEVPROPTYPE type=0;
+  wchar_t value[512]{};
+  if(SetupDiGetDevicePropertyW(h,&d,&key,&type,reinterpret_cast<BYTE*>(value),sizeof(value)-sizeof(wchar_t),nullptr,0)){
+   out.infReadable=type==DEVPROP_TYPE_STRING;
+   if(out.infReadable)out.inf=value;
+  }else out.infReadable=GetLastError()==ERROR_NOT_FOUND;
+ }
+ out.version=text(3);out.provider=text(9);
  {const auto key=driverKey(2);DEVPROPTYPE type=0;FILETIME f{};
   if(SetupDiGetDevicePropertyW(h,&d,&key,&type,reinterpret_cast<BYTE*>(&f),sizeof(f),nullptr,0))out.date=dateText(f);}
  wchar_t service[256]{};
@@ -211,18 +222,69 @@ inline std::wstring explain(ULONG problem,const Installed& now,int integrity,con
  if(!block.id&&!now.missing&&integrity!=1)line(L"Windows records no reason, so the cause is not confirmed.");
  return said;}
 
-struct Outcome {DWORD error=0;bool reboot=false;std::wstring step,installed;}; // installed: the INF Windows now reports for the adapter (oemNN.inf)
+struct Outcome {DWORD error=0;bool reboot=false;std::wstring step,installed;bool undoSaved=false;}; // installed: the INF Windows now reports for the adapter (oemNN.inf)
 // The selected device only. A package from a folder is first copied to Windows' driver store, which changes no device.
 inline bool remember(const std::wstring& instance,const std::wstring& installedInf,const std::wstring& prior);
 inline std::wstring previous(const std::wstring& instance,const std::wstring& installedInf);
 inline bool infName(const std::wstring& name);
+inline bool prepareUndo(const std::wstring& instance,const std::wstring& installedInf,const std::wstring& prior);
+struct AdapterLock {
+ HANDLE handle=nullptr;
+ bool acquired=false;
+ explicit AdapterLock(const std::wstring& instance){
+  auto name=lower(instance);
+  for(auto& c:name)if(c==L'\\')c=L'/';
+  handle=CreateMutexW(nullptr,FALSE,(L"Global\\WaymarkNetworkBind-"+name).c_str());
+  if(handle){
+   const DWORD wait=WaitForSingleObject(handle,0);
+   acquired=wait==WAIT_OBJECT_0||wait==WAIT_ABANDONED;
+  }
+ }
+ ~AdapterLock(){if(handle){if(acquired)ReleaseMutex(handle);CloseHandle(handle);}}
+ AdapterLock(const AdapterLock&)=delete;
+ AdapterLock& operator=(const AdapterLock&)=delete;
+};
 struct Upgrade {
  std::wstring previousVersion,previousDate,version,date;
  bool (*trusted)(const fs::path&,const SP_INF_SIGNER_INFO_W&)=nullptr;
 };
+// Both validation calls run with the adapter lock held. The second checks for changes
+// during the rollback record write, immediately before Windows binds the selected driver.
+template<class Current,class Bind,class Observe>
+inline Outcome bindReviewed(const std::wstring& instance,const std::wstring& staged,
+                            const std::wstring& expected,bool restoring,Current current,Bind bind,Observe observe){
+ const bool changes=!restoring&&!expected.empty()&&lower(staged)!=lower(expected);
+ constexpr auto changed=L"The adapter or its driver changed after the confirmation";
+ if(!current())return {ERROR_REQUEST_ABORTED,false,changed};
+ if(changes&&!prepareUndo(instance,staged,expected))
+  return {ERROR_WRITE_FAULT,false,L"Saving the previous driver for Roll back"};
+ if(!current())return {ERROR_REQUEST_ABORTED,false,changed};
+ BOOL reboot=FALSE;
+ const DWORD error=bind(reboot);
+ const auto observed=observe();
+ if(error){
+  if(changes&&observed.infReadable&&lower(observed.inf)==lower(expected))
+   remember(instance,expected,previous(instance,expected));
+  return {error,false,L"Installing the driver on this adapter",observed.inf};
+ }
+ Outcome out{ERROR_SUCCESS,reboot!=FALSE,L"",observed.inf};
+ if(restoring){
+  if(observed.infReadable&&lower(observed.inf)==lower(staged))remember(instance,L"",L"");
+ }else if(expected.empty()){
+  remember(instance,L"",L"");
+ }else{
+  out.undoSaved=!previous(instance,observed.inf.empty()?staged:observed.inf).empty();
+  if(changes&&observed.infReadable&&lower(observed.inf)==lower(staged))remember(instance,staged,expected);
+ }
+ return out;
+}
+
 // expected: the INF that was installed when the technician confirmed.
 inline Outcome installOne(const std::wstring& instance,const std::wstring& inf,const std::wstring& expected,bool restoring,const Upgrade* upgrade=nullptr){
  Outcome out;const auto fail=[&](const wchar_t* step,DWORD error){out.step=step;out.error=error?error:ERROR_GEN_FAILURE;return out;};
+ if(instance.empty())return fail(L"Opening the adapter",ERROR_INVALID_DATA);
+ AdapterLock lock(instance);
+ if(!lock.acquired)return fail(L"Locking this adapter for installation",ERROR_BUSY);
  if(!setupPath(inf))return fail(pathTooLong,ERROR_FILENAME_EXCED_RANGE);
  HDEVINFO h=SetupDiCreateDeviceInfoList(nullptr,nullptr);if(h==INVALID_HANDLE_VALUE)return fail(L"Opening the device list",GetLastError());
  struct Close {HDEVINFO h;~Close(){SetupDiDestroyDeviceInfoList(h);}} close{h};
@@ -231,7 +293,7 @@ inline Outcome installOne(const std::wstring& instance,const std::wstring& inf,c
  ULONG status=0,problem=0;
  if(CM_Get_DevNode_Status(&status,&problem,d.DevInst,0)!=CR_SUCCESS)return fail(L"Reading the adapter",ERROR_DEV_NOT_EXIST);
  const auto existing=installed(h,d);
- if(lower(existing.inf)!=lower(expected))return fail(L"The adapter's driver changed after the confirmation",ERROR_REQUEST_ABORTED);
+ if(!existing.infReadable||lower(existing.inf)!=lower(expected))return fail(L"The adapter's driver changed after the confirmation",ERROR_REQUEST_ABORTED);
  if(upgrade){
   const auto old=fs::path(windowsFolder())/L"INF"/expected;
   SP_INF_SIGNER_INFO_W signer{},previousSigner{};
@@ -244,6 +306,28 @@ inline Outcome installOne(const std::wstring& instance,const std::wstring& inf,c
  std::vector<BYTE> raw(65536);DWORD type=0,bytes=0;std::vector<std::wstring> hardware;
  if(SetupDiGetDeviceRegistryPropertyW(h,&d,SPDRP_HARDWAREID,&type,raw.data(),DWORD(raw.size()-4),&bytes)&&type==REG_MULTI_SZ)
   for(auto p=reinterpret_cast<const wchar_t*>(raw.data());*p;p+=wcslen(p)+1)hardware.emplace_back(p);
+
+ const auto stillReviewed=[&]{
+  HDEVINFO current=SetupDiCreateDeviceInfoList(nullptr,nullptr);
+  if(current==INVALID_HANDLE_VALUE)return false;
+  Close currentList{current};
+  SP_DEVINFO_DATA device{};device.cbSize=sizeof(device);
+  if(!SetupDiOpenDeviceInfoW(current,instance.c_str(),nullptr,0,&device)||
+     device.DevInst!=d.DevInst||!IsEqualGUID(device.ClassGuid,d.ClassGuid))return false;
+  ULONG currentStatus=0,currentProblem=0;
+  if(CM_Get_DevNode_Status(&currentStatus,&currentProblem,device.DevInst,0)!=CR_SUCCESS)return false;
+  const auto now=installed(current,device);
+  if(!now.infReadable||lower(now.inf)!=lower(expected))return false;
+  DWORD property=0;
+  std::vector<BYTE> ids(raw.size());
+  std::vector<std::wstring> currentHardware;
+  if(SetupDiGetDeviceRegistryPropertyW(current,&device,SPDRP_HARDWAREID,&property,ids.data(),DWORD(ids.size()-4),nullptr)&&property==REG_MULTI_SZ)
+   for(auto p=reinterpret_cast<const wchar_t*>(ids.data());*p;p+=wcslen(p)+1)currentHardware.emplace_back(p);
+  if(currentHardware!=hardware)return false;
+  if(restoring)return lower(previous(instance,expected))==lower(leaf(inf));
+  if(upgrade)return !currentProblem&&now.version==upgrade->previousVersion&&now.date==upgrade->previousDate;
+  return currentProblem&&currentProblem!=CM_PROB_DISABLED&&currentProblem!=CM_PROB_NEED_RESTART&&worthOffering(inf,now,currentProblem);
+ };
 
  std::wstring stored=inf;const auto slash=inf.find_last_of(L"\\/");const auto folder=slash==std::wstring::npos?L"":inf.substr(0,slash);
  if(lower(folder)!=lower(windowsFolder()+L"\\INF")){
@@ -271,18 +355,13 @@ inline Outcome installOne(const std::wstring& instance,const std::wstring& inf,c
   HMODULE library=LoadLibraryExW(L"newdev.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
   using Install=BOOL(WINAPI*)(HWND,HDEVINFO,PSP_DEVINFO_DATA,PSP_DRVINFO_DATA_W,DWORD,PBOOL);
   auto install=library?reinterpret_cast<Install>(reinterpret_cast<void*>(GetProcAddress(library,"DiInstallDevice"))):nullptr;
-  BOOL reboot=FALSE;
   if(!install)fail(L"Windows' driver installer is unavailable",ERROR_PROC_NOT_FOUND);
-  else{
-   const auto staged=leaf(stored);
-   const auto prior=upgrade?previous(instance,expected):L"";
-   if(upgrade&&!remember(instance,staged,expected))fail(L"Saving the previous driver for Roll back",ERROR_WRITE_FAULT);
-   else if(!install(nullptr,h,&d,&chosen,0,&reboot)){
-    const auto error=GetLastError();
-    if(upgrade&&lower(installed(h,d).inf)==lower(expected))remember(instance,expected,prior);
-    fail(L"Installing the driver on this adapter",error);
-   }else{out.reboot=reboot!=FALSE;out.installed=installed(h,d).inf;}
-  }
+  else out=bindReviewed(instance,leaf(stored),expected,restoring,stillReviewed,
+   [&](BOOL& reboot){
+    if(install(nullptr,h,&d,&chosen,0,&reboot))return DWORD(ERROR_SUCCESS);
+    const DWORD error=GetLastError();
+    return error?error:DWORD(ERROR_GEN_FAILURE);
+   },[&]{return installed(h,d);});
   if(library)FreeLibrary(library);}
  SetupDiDestroyDriverInfoList(h,&d,SPDIT_COMPATDRIVER);return out;}
 
@@ -293,24 +372,40 @@ inline std::wstring undoFile(bool create=false){
  const auto file=folder/L"NetworkRescue-previous.ini";
  return setupPath(file)?file.wstring():ioPath(file).wstring();}
 inline bool infName(const std::wstring& name){
- return name.size()>4&&name.size()<MAX_PATH&&name.find_first_of(L"\\/:*?\"<>|")==std::wstring::npos&&
+ return name.size()>4&&name.size()<MAX_PATH&&name.find_first_of(L"\\/:*?\"<>|;")==std::wstring::npos&&
   !_wcsicmp(name.c_str()+name.size()-4,L".inf");}
 inline std::wstring previous(const std::wstring& instance,const std::wstring& installedInf){
  const auto file=undoFile();if(file.empty()||instance.empty()||!infName(installedInf))return L"";
- wchar_t value[2*MAX_PATH]{};const DWORD count=GetPrivateProfileStringW(L"Previous",instance.c_str(),L"",value,DWORD(std::size(value)),file.c_str());
+ wchar_t value[4*MAX_PATH+4]{};
+ const DWORD count=GetPrivateProfileStringW(L"Previous",instance.c_str(),L"",value,DWORD(std::size(value)),file.c_str());
  if(count>=std::size(value)-1)return L"";
- const std::wstring record(value,count);const auto split=record.find(L'|');
- if(split==std::wstring::npos||_wcsicmp(record.substr(0,split).c_str(),installedInf.c_str()))return L"";
- const auto prior=record.substr(split+1);return infName(prior)&&_wcsicmp(prior.c_str(),installedInf.c_str())?prior:L"";}
+ std::wstring_view remaining(value,count);
+ while(!remaining.empty()){
+  const auto end=remaining.find(L';');
+  const auto record=remaining.substr(0,end);
+  const auto split=record.find(L'|');
+  if(split!=record.npos&&lower(std::wstring(record.substr(0,split)))==lower(installedInf)){
+   const std::wstring prior(record.substr(split+1));
+   return infName(prior)&&lower(prior)!=lower(installedInf)?prior:L"";
+  }
+  if(end==remaining.npos)break;
+  remaining.remove_prefix(end+1);
+ }
+ return L"";
+}
 inline bool remember(const std::wstring& instance,const std::wstring& installedInf,const std::wstring& prior){
  const auto file=undoFile(true);if(file.empty()||instance.empty())return false;
  if(prior.empty())return WritePrivateProfileStringW(L"Previous",instance.c_str(),nullptr,file.c_str())!=FALSE;
- if(!infName(installedInf)||!infName(prior)||!_wcsicmp(installedInf.c_str(),prior.c_str()))return false;
+ if(!infName(installedInf)||!infName(prior)||lower(installedInf)==lower(prior))return false;
  const auto record=installedInf+L"|"+prior;
- return WritePrivateProfileStringW(L"Previous",instance.c_str(),record.c_str(),file.c_str())!=FALSE;}
-inline bool saveUndo(const std::wstring& instance,const std::wstring& before,const std::wstring& now,bool restoring){
- if(!infName(now))return false;
- if(restoring||before.empty()){remember(instance,L"",L"");return false;}
- if(!_wcsicmp(before.c_str(),now.c_str()))return !previous(instance,now).empty();
- return remember(instance,now,before);}
+ return WritePrivateProfileStringW(L"Previous",instance.c_str(),record.c_str(),file.c_str())!=FALSE;
+}
+inline bool prepareUndo(const std::wstring& instance,const std::wstring& installedInf,const std::wstring& prior){
+ const auto file=undoFile(true);
+ if(file.empty()||!infName(installedInf)||!infName(prior)||lower(installedInf)==lower(prior))return false;
+ const auto old=previous(instance,prior);
+ auto record=installedInf+L"|"+prior;
+ if(!old.empty())record+=L";"+prior+L"|"+old;
+ return WritePrivateProfileStringW(L"Previous",instance.c_str(),record.c_str(),file.c_str())!=FALSE;
+}
 }

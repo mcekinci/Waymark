@@ -1,4 +1,4 @@
-// Hidden Job controls (Event Log, Preferences, About) with memory-only registry, clipboard and save boundaries; no dialogs.
+// Hidden Job controls (WayLog, Preferences, About) with memory-only registry, clipboard and save boundaries; no dialogs.
 #include "bench_state_fixture.hpp"
 #define WAYMARK_JOB_TEST
 #include "../src/waymark_job.cpp"
@@ -11,7 +11,16 @@ static bool tidy(){RECT client;GetClientRect(window,&client);std::vector<RECT> s
   wchar_t cls[32]{};GetClassNameW(c,cls,32);if(!wcscmp(cls,L"ComboBox")){COMBOBOXINFO i{sizeof(i)};GetComboBoxInfo(c,&i);r.bottom=r.top+(i.rcButton.bottom-i.rcButton.top)+2;} // the drop-down list height is not on screen
   if(r.left<0||r.right>client.right+1||r.top<0&&r.bottom>0)return false;RECT x;for(auto&o:seen)if(IntersectRect(&x,&r,&o))return false;seen.push_back(r);}return true;}
 static void finishRead(){for(int i=0;i<500&&!job_events::poll([](const std::wstring& s){sayFor(EventsView,s);});++i)Sleep(10);}
-int main(){
+int wmain(int argc,wchar_t** argv){
+ if(argc==2&&!wcscmp(argv[1],L"--fixture-drive-link")){
+  io.real=true;
+  win_events::Event event{};
+  wchar_t system[MAX_PATH]{};
+  if(!GetWindowsDirectoryW(system,_countof(system)))return 2;
+  event.message=std::wstring(L"Delayed write failed on ")+system[0]+L":";
+  openEventTool(win_events::Action::DriveHealth,&event);
+  return 0;
+ }
  SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
  bench_log::key()=L"Software\\Waymark-JobTest-NotPresent-"+std::to_wstring(GetCurrentProcessId()); // read only, never created
  io.folder=bench_log::lastFolder;io.saveFolder=bench_log::writeFolder;io.clipboard=rawClipboard;io.attributes=[](const std::wstring& path){return path==L"C:\\"?DWORD(FILE_ATTRIBUTE_DIRECTORY):DWORD(INVALID_FILE_ATTRIBUTES);};
@@ -19,7 +28,20 @@ int main(){
  WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=proc;wc.lpszClassName=L"WaymarkJobTest";assert(RegisterClassW(&wc));
  HWND w=CreateWindowW(wc.lpszClassName,L"",WS_OVERLAPPEDWINDOW|WS_VSCROLL,0,0,1000,780,nullptr,nullptr,wc.hInstance,nullptr);assert(w&&window==w);
  job_events::reader=[](std::vector<win_events::Event>&){return false;};setPage(LogPage);finishRead(); // no real log is read here
- assert(text(nav[0])==L"Event Log"&&text(nav[1])==L"Preferences");
+ if(argc==2&&!wcscmp(argv[1],L"--fixture-knowledge")){
+  job_events::reader=[](std::vector<win_events::Event>& out){
+   win_events::Event event{};FILETIME now{};GetSystemTimeAsFileTime(&now);event.time=(std::int64_t(now.dwHighDateTime)<<32)|now.dwLowDateTime;event.level=3;event.id=10016;event.log=L"System";
+   event.provider=L"Microsoft-Windows-DistributedCOM";
+   event.message=L"The application-specific permission settings did not grant Local Activation permission.";
+   out.push_back(std::move(event));return true;
+  };
+  SendMessageW(w,WM_COMMAND,job_events::Refresh,0);finishRead();
+  if(text(job_events::detailMeaning)!=L"A COM activation request lacked the specified permissions.")return 2;
+  SetWindowTextW(w,L"WayLog - knowledge preview");ShowWindow(w,SW_SHOW);
+  MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
+  return 0;
+ }
+ assert(text(nav[0])==L"WayLog"&&text(nav[1])==L"Preferences");
  assert(pageFrom(L"x.exe --page notes")==InvalidPage&&pageFrom(L"x.exe")==LogPage);
 
  // Preferences: each failure below used to claim Saved or silently retain old settings.
@@ -59,13 +81,13 @@ int main(){
  assert(text(title)==L"About Waymark");assert(text(subtitle)==L"Version details and third-party notices.");
  RECT aboutBounds{};GetClientRect(aboutText,&aboutBounds);assert(aboutBounds.bottom>=ui::d(60)&&aboutBounds.bottom<=ui::d(360));
  assert(text(aboutText).find(L"GSL")==std::wstring::npos&&text(aboutText).find(L"journal")==std::wstring::npos);
- const auto aboutStyle=GetWindowLongW(aboutText,GWL_STYLE);assert((aboutStyle&(ES_MULTILINE|ES_READONLY|WS_TABSTOP|WS_VSCROLL))==(ES_MULTILINE|ES_READONLY|WS_TABSTOP)&&"About text is sized to its content, no scroll bar");assert(text(aboutText).find(L"Technician toolkit")!=std::wstring::npos&&text(aboutText).find(L"Windows:")!=std::wstring::npos&&text(aboutText).find(L"Event Log only reads")==std::wstring::npos);
+ const auto aboutStyle=GetWindowLongW(aboutText,GWL_STYLE);assert((aboutStyle&(ES_MULTILINE|ES_READONLY|WS_TABSTOP|WS_VSCROLL))==(ES_MULTILINE|ES_READONLY|WS_TABSTOP)&&"About text is sized to its content, no scroll bar");assert(text(aboutText).find(L"Technician toolkit")!=std::wstring::npos&&text(aboutText).find(L"Windows:")!=std::wstring::npos&&text(aboutText).find(L"WayLog only reads")==std::wstring::npos);
  const auto savedAbout=text(aboutText);const std::wstring longAbout=L"Running from C:\\"+std::wstring(2000,L'x')+L"\r\nEND OF DETAILS";SetWindowTextW(aboutText,longAbout.c_str());assert(text(aboutText)==longAbout);SendMessageW(aboutText,EM_SETSEL,longAbout.size(),longAbout.size());SetWindowTextW(aboutText,savedAbout.c_str());
- assert(pageFrom(L"x.exe --page about")==AboutPage);setPage(SettingsPage);assert(text(subtitle)==L"Where reports are saved, and how Home looks.");setPage(LogPage);assert(text(title)==L"Event Log"&&text(subtitle).find(L"Windows errors and warnings")==0);
+ assert(pageFrom(L"x.exe --page about")==AboutPage);setPage(SettingsPage);assert(text(subtitle)==L"Where reports are saved, and how Home looks.");setPage(LogPage);assert(text(title)==L"WayLog"&&text(subtitle).find(L"Windows errors and warnings")==0);
  puts("PASS pages, titles, About text and responsive layouts");
 
- // Event Log: two tabs (System events, App events), groups by meaning, level text, the full text with its hint, Copy, Save events, a failed read.
- {win_events::Event a,b,d,e;a.log=L"System";a.provider=L"disk";a.id=7;a.level=2;a.time=3;a.message=L"The device has a bad block.\r\nMore detail.";
+ // WayLog: two tabs (System events, App events), groups by meaning, level text, the full text with its hint, Copy, Save events, a failed read.
+ {win_events::Event a,b,d,e;a.log=L"System";a.provider=L"disk";a.id=7;a.level=2;a.time=3;a.message=L"The device has a bad block.\r\nMore detail.\r\nC:" L"\\Users\\WayLogFixture\\logs.txt";
   b.log=L"Application";b.provider=L"Vendor";b.id=1;b.level=3;b.time=2;b.message=L"Slow start";
   d.log=L"Application";d.provider=L"Application Error";d.id=1000;d.level=2;d.time=1;d.message=L"Faulting application name: demo.exe, version: 1";
   e=b;e.id=2;e.time=0;e.message=L"Third app event";
@@ -75,7 +97,16 @@ int main(){
   wchar_t cell[128]{};ListView_GetItemText(job_events::list,0,0,cell,128);assert(!wcscmp(cell,L"The device has a bad block."));ListView_GetItemText(job_events::list,0,1,cell,128);assert(!wcscmp(cell,L"Error"));
   assert(viewMessages[EventsView].find(L"2 errors and 2 warnings in the last 7 days")!=std::wstring::npos);
   assert(ListView_GetNextItem(job_events::list,-1,LVNI_SELECTED)==0&&IsWindowEnabled(job_events::buttons[1])&&IsWindowEnabled(job_events::buttons[2])&&job_events::bannerTone==2&&job_events::bannerText==viewMessages[EventsView]); // the first open row is selected and the result is a banner
-  assert(text(job_events::detail).find(L"Back up")!=std::wstring::npos&&text(job_events::detail).find(L"More detail.")!=std::wstring::npos);
+  assert(text(job_events::detailAdvice).find(L"Back up")!=std::wstring::npos&&text(job_events::detail).find(L"More detail.")!=std::wstring::npos);
+  assert(job_events::actionForFinding()==win_events::Action::DriveHealth);
+  assert(text(job_events::findingsTitle).find(L"Select a finding")!=std::wstring::npos);
+  assert(ListView_GetImageList(job_events::list,LVSIL_STATE));
+  assert(ListView_GetItemState(job_events::list,0,LVIS_STATEIMAGEMASK)==INDEXTOSTATEIMAGEMASK(1));
+  assert(text(job_events::detail).find(L"WayLogFixture")!=std::wstring::npos);
+  SendMessageW(job_events::detail,EM_SETSEL,0,-1);SendMessageW(job_events::detail,WM_COPY,0,0);
+  assert(fixture::clipboard.find(L"WayLogFixture")==std::wstring::npos&&fixture::clipboard.find(L"%USERPROFILE%")!=std::wstring::npos);
+  SendMessageW(w,WM_COMMAND,job_events::Copy,0);
+  assert(fixture::clipboard.find(L"WayLogFixture")==std::wstring::npos&&fixture::clipboard.find(L"%USERPROFILE%")!=std::wstring::npos);
   job::layout();assert(tidy());
   SendMessageW(w,WM_COMMAND,job_events::AppTab,0);assert(job_events::app&&ListView_GetItemCount(job_events::list)==3&&"App events hold program crashes and apps");
   ListView_GetItemText(job_events::list,0,0,cell,128);assert(!wcscmp(cell,L"demo.exe crashed")||!wcscmp(cell,L"Slow start"));
@@ -98,6 +129,7 @@ int main(){
   SendMessageW(w,WM_COMMAND,job_events::SystemTab,0);assert(!job_events::app&&ListView_GetItemCount(job_events::list)==1);
   SendMessageW(w,WM_COMMAND,job_events::SaveTab,0);saved();
   assert(scope==L"Save all system events (1)"&&body.find(L"bad block")!=std::wstring::npos&&body.find(L"Slow start")==std::wstring::npos);
+  assert(body.find(L"WayLogFixture")==std::wstring::npos&&body.find(L"%USERPROFILE%")!=std::wstring::npos);
   job_events::reader=[](std::vector<win_events::Event>&){return false;};SendMessageW(w,WM_COMMAND,job_events::Refresh,0);finishRead();
   assert(job_events::failed&&ListView_GetItemCount(job_events::list)==0&&viewMessages[EventsView].find(L"could not be read")!=std::wstring::npos&&!IsWindowEnabled(job_events::buttons[2])&&!IsWindowEnabled(job_events::buttons[3]));
   {NMLVEMPTYMARKUP m{};m.hdr.hwndFrom=job_events::list;m.hdr.code=LVN_GETEMPTYMARKUP;LRESULT r=0;assert(job_events::notify(reinterpret_cast<LPARAM>(&m),r)&&std::wstring(m.szMarkup).find(L"could not be read")!=std::wstring::npos&&std::wstring(m.szMarkup).find(L"No system events")==std::wstring::npos&&"a failed read never reads as a clean PC");}
@@ -108,9 +140,101 @@ int main(){
   assert(win_events::title(u)==L"Microsoft.ScreenSketch update failed (0x80073D02)"&&"a failed update leads with its own name and code");
   u.message=L"Installation Failure: Windows failed to install the following update with error 0x8024200B: Intel System Driver Update (2.4.10400.27).";
   assert(win_events::title(u)==L"Intel System Driver Update (2.4.10400.27) failed (0x8024200B)"&&"an update name that says Update is not doubled");
-  assert(job_events::groupHeader(win_events::Crashes,4,8,4).find(L"4 events, 8 times  \x00B7  all errors")!=std::wstring::npos&&job_events::groupHeader(win_events::Crashes,3,181,1).find(L"3 events, 181 times  \x00B7  1 error")!=std::wstring::npos&&"group headers tell events from occurrences");}
- puts("PASS Event Log: System / App tabs, groups, levels, hint text, Copy, Save events, failed read");
+  assert(job_events::groupHeader(win_events::Crashes,8,8).find(L"8 entries  \x00B7  all errors")!=std::wstring::npos);
+  assert(job_events::groupHeader(win_events::Crashes,181,1).find(L"181 entries  \x00B7  1 error")!=std::wstring::npos);}
+ {
+  constexpr std::int64_t start=134080704000000000;
+  win_events::Event update{start,2,20,L"System",L"Microsoft-Windows-WindowsUpdateClient"};
+  const std::wstring lead=L"Installation Failure: Windows failed to install the following update with error 0x80073D02: ";
+  job_events::reader=[=](std::vector<win_events::Event>& out) mutable {
+   update.message=lead+L"AppUp.IntelArcSoftware.";out.push_back(update);
+   ++update.time;update.message=lead+L"OpenAI.Codex.";out.push_back(update);
+   for(int i=0;i<6;++i){
+    const auto time=start+i*2*win_events::ticksPerHour;
+    out.push_back({time,3,6062,L"System",L"Netwtw14",L"Wi-Fi Driver Info"});
+    out.push_back({time,3,1,L"Application",L"Demo Updater",L"Update check skipped"});
+    out.push_back({time,2,1000,L"Application",L"Application Error",L"Faulting application name: demo.exe, version: 1"});
+   }
+   return true;
+  };
+  SendMessageW(w,WM_COMMAND,job_events::Refresh,0);finishRead();
+  const auto list=job_events::list;
+  const auto groupAt=[&](int at){
+   LVITEMW item{};item.mask=LVIF_GROUPID;item.iItem=at;
+   assert(ListView_GetItem(list,&item));
+   return item.iGroupId;
+  };
+  assert(ListView_GetGroupCount(list)==2&&grouped::collapsed(list,job_events::repeatingGroup));
+  assert(ListView_GetItemCount(list)==2&&groupAt(1)==job_events::repeatingGroup&&groupAt(0)==win_events::Updates);
+  assert(ListView_GetNextItem(list,-1,LVNI_SELECTED)==0);
+  job_events::toggleRow(0);
+  assert(ListView_GetItemCount(list)==4&&text(job_events::detailTitle)==L"Windows Update: 2 apps failed to install (0x80073D02)");
+  const auto detail=text(job_events::detail);
+  assert(detail==L"AppUp.IntelArcSoftware\r\nOpenAI.Codex");
+  assert(text(job_events::detailMeaning).find(L"Windows Update reported a failure")==0);
+  ListView_SetGroupState(list,job_events::repeatingGroup,LVGS_COLLAPSED,0);
+  wchar_t cell[160]{};ListView_GetItemText(list,3,0,cell,160);
+  assert(std::wstring(cell).find(L"about every 2 h since")!=std::wstring::npos);
+  assert(job_events::bannerText.find(L"8 errors and 2 warnings (10 repeats folded from 2 repeating events)")!=std::wstring::npos);
+  SendMessageW(w,WM_COMMAND,job_events::AppTab,0);
+  assert(ListView_GetGroupCount(list)==2&&grouped::collapsed(list,job_events::repeatingGroup));
+  assert(groupAt(0)==win_events::ProgramCrashes&&groupAt(1)==job_events::repeatingGroup);
+  ListView_GetItemText(list,0,0,cell,160);
+  assert(std::wstring(cell).find(L"demo.exe crashed \x00B7 about every 2 h")!=std::wstring::npos);
+  assert(std::any_of(job_events::findings.begin(),job_events::findings.end(),[](const auto& f){return f.label.find(L"demo.exe")!=std::wstring::npos;}));
+  SendMessageW(w,WM_COMMAND,job_events::SystemTab,0);
+  assert(!grouped::collapsed(list,job_events::repeatingGroup));
+ }
+ {
+  constexpr std::int64_t start=134090954400000000;
+  job_events::reader=[start](std::vector<win_events::Event>& out){
+   for(int i=0;i<14;++i)out.push_back({start+i*10000000ll,2,50,L"System",L"Ntfs",
+    LR"(Delayed Write Failed for "E:)" LR"(\Users\WayLogFixture\part.txt")"});
+   out.push_back({start+win_events::ticksPerMinute,2,140,L"System",L"Ntfs",L"Transaction log flush failed on E:."});
+   for(int i=0;i<4;++i)out.push_back({start+3*win_events::ticksPerHour+i*10000000ll,2,55,L"System",L"Ntfs",L"Corruption on D:."});
+   for(int i=0;i<6;++i)out.push_back({start+i*2*win_events::ticksPerHour,3,129,L"System",L"storport",
+    L"Storage reset.\r\nThe full Windows message ends here."});
+   out.push_back({start+4*win_events::ticksPerMinute,1,41,L"System",L"Microsoft-Windows-Kernel-Power",L"Unexpected shutdown"});
+   out.push_back({start+2*win_events::ticksPerHour+4*win_events::ticksPerMinute,2,6008,L"System",L"EventLog",L"Unexpected shutdown"});
+   return true;
+  };
+  SendMessageW(w,WM_COMMAND,job_events::Refresh,0);finishRead();
+  assert(job_events::timelineSelection()&&job_events::timelineSelection()->members.size()==19);
+  assert(text(job_events::detailTitle)==L"Likely drive loss while writing: E:"&&text(job_events::messageTitle)==L"Timeline");
+  assert(text(job_events::detail).find(L"and 11 more")!=std::wstring::npos);
+  assert(ListView_GetSelectedCount(job_events::list)==19);
+  assert(ListView_GetItemCount(job_events::list)>19&&text(job_events::findingAction)==L"Open Drive Health");
+  std::size_t count=0;
+  const auto copied=job_events::exportText(false,count);
+  assert(count==19&&copied.find(L"WayLogFixture")==std::wstring::npos&&copied.find(L"%USERPROFILE%")!=std::wstring::npos);
+  SendMessageW(w,WM_COMMAND,job_events::Copy,0);assert(fixture::clipboard==copied);
+  std::wstring savedTimeline;
+  io.pickSave=[](const std::wstring&,const std::wstring&,std::wstring& path){path=L"C:\\fixture\\timeline.txt";return 1;};
+  io.writeText=[&](const std::wstring&,const std::wstring& body){savedTimeline=body;return true;};
+  SendMessageW(w,WM_COMMAND,job_events::Save,0);
+  for(int i=0;i<500&&eventsSaving;++i){Sleep(5);pollEventSave();}
+  assert(!eventsSaving&&savedTimeline==copied);
+  io.pickSave=nullptr;io.writeText=nullptr;
+  SendMessageW(w,WM_COMMAND,job_events::AppTab,0);
+  assert(!job_events::timelineSelection()&&job_events::exportText(false,count).empty()&&count==0);
+  const auto reset=std::find_if(job_events::findings.begin(),job_events::findings.end(),[](const auto& f){return f.label==L"Disk resets before crashes";});
+  assert(reset!=job_events::findings.end());
+  SendMessageW(job_events::findingsList,LB_SETCURSEL,WPARAM(reset-job_events::findings.begin()),0);
+  SendMessageW(w,WM_COMMAND,MAKEWPARAM(job_events::FindingsList,LBN_SELCHANGE),LPARAM(job_events::findingsList));
+  assert(ListView_GetSelectedCount(job_events::list)==4&&!job_events::repeatingPresent);
+  int repeater=-1;
+  for(std::size_t i=0;i<job_events::shown.size();++i){
+   const auto row=job_events::shown[i];
+   if(row.event==job_events::wholeRow&&job_events::eventFor(row).id==129)repeater=int(i);
+  }
+  assert(repeater>=0);
+  NMITEMACTIVATE click{};click.hdr.hwndFrom=job_events::list;click.hdr.code=NM_CLICK;click.iItem=repeater;
+  LRESULT result=0;assert(job_events::notify(LPARAM(&click),result));
+  assert(!job_events::timelineSelection()&&text(job_events::detail)==L"Storage reset.\r\nThe full Windows message ends here.");
+  assert(text(job_events::detailChips).find(L"about every 2 h")!=std::wstring::npos);
+ }
+ puts("PASS WayLog: System / App tabs, groups, levels, hint text, Copy, Save events, failed read");
  io.closeMetadata=[](){return IDNO;};
  SendMessageW(w,WM_CLOSE,0,0);assert(!IsWindow(w));
- puts("PASS: Event Log keeps only Windows events; Preferences/About and responsive layouts retained");
+ puts("PASS: WayLog keeps only Windows events; Preferences/About and responsive layouts retained");
  return 0;}

@@ -17,7 +17,7 @@
 #include "install_plan.hpp"
 #include "bootstrap_ui.hpp"
 #include "packed_runtime.hpp"
-#include "secure_launch.hpp"
+#include "checked_tool_launch.hpp"
 #if defined(FAST_SETUP)||defined(FAST_UNINSTALL)||defined(FAST_UI_TEST)||defined(FAST_UI_PREVIEW)
 #pragma warning(disable:4505) // Setup and its uninstaller do not use the launcher start-up path
 #endif
@@ -155,20 +155,41 @@ static bool Extract(State&s){RemoveStaleCabinets(s.root);if(!Directory(s.root))r
 }
 static bool Start(const std::wstring&path,const std::wstring&args,const wchar_t*target,
                    const std::wstring&fallback){
- auto dir=Parent(path);std::wstring line=L"\""+path+L"\"";if(!args.empty()){line+=L" ";line+=args;}
- STARTUPINFOW si{sizeof(si)};PROCESS_INFORMATION pi{};
- if(CreateProcessW(path.c_str(),line.data(),nullptr,nullptr,FALSE,0,nullptr,dir.c_str(),&si,&pi)){CloseHandle(pi.hThread);CloseHandle(pi.hProcess);return true;}
-#if defined(COMPACT_TEST)
- (void)target;(void)fallback;
- return false; // Test builds never request elevation.
-#else
- if(GetLastError()!=ERROR_ELEVATION_REQUIRED)return false;
  const auto expected=std::find_if(std::begin(payloadFiles),std::end(payloadFiles),[&](const PayloadFile& entry){
   return Selected(entry)&&!wcscmp(entry.name,target);
  });
- secure_launch::Pin pinned;
- if(expected==std::end(payloadFiles)||!pinned.open(path)||!MatchesManifest(pinned.file.value,*expected))return false;
- SHELLEXECUTEINFOW sh{sizeof(sh)};sh.fMask=SEE_MASK_NOCLOSEPROCESS|SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;sh.lpVerb=L"runas";sh.lpFile=pinned.path.c_str();sh.lpParameters=fallback.empty()?nullptr:fallback.c_str();sh.lpDirectory=dir.c_str();sh.nShow=SW_SHOWNORMAL;
+ std::vector<secure_launch::Pin> held;
+ const auto pin=[&](const std::wstring& file,const PayloadFile& entry){
+  secure_launch::Pin pinned;
+  if(pinned.open(file)&&MatchesManifest(pinned.file.value,entry)){held.push_back(std::move(pinned));return true;}
+  SetLastError(ERROR_INVALID_IMAGE_HASH);
+  return false;
+ };
+ if(expected==std::end(payloadFiles)||!pin(path,*expected)){
+  SetLastError(ERROR_INVALID_IMAGE_HASH);
+  return false;
+ }
+ const auto image=held.front().path;
+ const auto dir=Parent(image);
+ const auto relativeDir=Parent(target);
+ const auto root=path.substr(0,path.size()-wcslen(target)-1);
+ for(const auto& entry:payloadFiles){
+  const std::wstring name=entry.name;
+  const bool sibling=Parent(name)==relativeDir;
+  const bool library=name.size()>4&&!_wcsicmp(name.c_str()+name.size()-4,L".dll");
+  const bool worker=relativeDir.find(L"\\Processes")!=std::wstring::npos&&
+      name.find(relativeDir+L"\\WaymarkProcessEnv-")==0;
+  if(Selected(entry)&&((sibling&&library)||worker)&&!pin(root+L"\\"+name,entry))return false;
+ }
+ const DWORD error=secure_launch::create(image,args);
+ if(!error)return true;
+ SetLastError(error);
+#if defined(COMPACT_TEST)
+ (void)fallback;
+ return false;
+#else
+ if(error!=ERROR_ELEVATION_REQUIRED||wcscmp(target,DashboardRoute(DetectArchitecture(GetProcAddress,GetModuleHandleW))))return false;
+ SHELLEXECUTEINFOW sh{sizeof(sh)};sh.fMask=SEE_MASK_NOCLOSEPROCESS|SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;sh.lpVerb=L"runas";sh.lpFile=image.c_str();sh.lpParameters=fallback.empty()?nullptr:fallback.c_str();sh.lpDirectory=dir.c_str();sh.nShow=SW_SHOWNORMAL;
  const bool ok=ShellExecuteExW(&sh)!=FALSE&&sh.hProcess!=nullptr;if(sh.hProcess)CloseHandle(sh.hProcess);return ok;
 #endif
 }
@@ -186,6 +207,38 @@ bool ask=true;const wchar_t*key=L"Software\\Waymark";
  if(!failed)RegDeleteTreeW(HKEY_CURRENT_USER,key);
  if(ask){if(failed)bootui::notice(L"Some Waymark files are still in use",L"They were not removed. Close every Waymark tool, then choose Remove from this PC again.");else bootui::notice(L"Waymark was removed from this PC",L"Reports and images saved in your own folders are kept.",TD_INFORMATION_ICON);}
  return failed?7:0;}
+#if !defined(FAST_FILES) && !defined(COMPACT_EXTERNAL_PAYLOAD) && !defined(FAST_SETUP) && !defined(FAST_UNINSTALL) && !defined(FAST_UI_TEST) && !defined(FAST_UI_PREVIEW)
+static constexpr std::string_view sealMagic="WAYMARK-BOOTSTRAP-SEAL-20261206";
+static const volatile char bootstrapSeal[256]="WAYMARK-BOOTSTRAP-SEAL-20261206";
+static bool MatchesBootstrap(HANDLE file){
+ std::string expected(sizeof(bootstrapSeal),'\0');
+ for(size_t i=0;i<expected.size();++i)expected[i]=bootstrapSeal[i];
+ if(expected.compare(0,sealMagic.size(),sealMagic)!=0)return false;
+ DWORD layout[4]{};  // Unsigned image length, checksum, security directory and seal offsets.
+ memcpy(layout,expected.data()+sealMagic.size()+1,sizeof(layout));
+ const auto [length,checksum,certificate,seal]=layout;
+ LARGE_INTEGER size{};
+ if(!length||!GetFileSizeEx(file,&size)||size.QuadPart<length||size.QuadPart>length+16ll*1024*1024)return false;
+ auto readAt=[&](DWORD offset,void* buffer,DWORD bytes){
+  LARGE_INTEGER position{};
+  position.QuadPart=offset;
+  DWORD read=0;
+  return SetFilePointerEx(file,position,nullptr,FILE_BEGIN)&&ReadFile(file,buffer,bytes,&read,nullptr)&&read==bytes;
+ };
+ DWORD cert[2]{};
+ if(!readAt(certificate,cert,sizeof(cert)))return false;
+ if(size.QuadPart==length){
+  if(cert[0]||cert[1])return false;
+ }else if(cert[0]!=((static_cast<ULONGLONG>(length)+7)&~7ull)||!cert[1]||
+          static_cast<ULONGLONG>(cert[0])+cert[1]!=static_cast<ULONGLONG>(size.QuadPart))return false;
+ std::string found(expected.size(),'\0');
+ if(!readAt(seal,found.data(),static_cast<DWORD>(found.size()))||found!=expected)return false;
+ const auto digest=expected.substr(sealMagic.size()+1+sizeof(layout),64);
+ return secure_launch::sha256Ranges(file,length,{{checksum,4},{certificate,8},{seal,sizeof(bootstrapSeal)}})
+        ==std::wstring(digest.begin(),digest.end());
+}
+#endif
+
 static bool AllowedRoot(const std::wstring&root,const std::wstring&base){if(root!=base&&root.rfind(base+L"-",0)!=0)return false;if(Parent(root)!=Parent(base))return false;wchar_t full[32768];DWORD n=GetFullPathNameW(root.c_str(),32768,full,nullptr);return n&&n<32768&&root==full&&GetFileAttributesW(root.c_str())!=INVALID_FILE_ATTRIBUTES;}
 static bool InspectTimed(State& state){
  if(install_plan::entry(state.root)==install_plan::Entry::Directory)timing.open(state.root);
@@ -201,12 +254,12 @@ static bool ToolsReady(const std::wstring& root){
  }
  return true;
 }
-static std::wstring RemovalHome(const std::wstring& runtime,const std::wstring& exeDir,
+static std::wstring RemovalHome(const std::wstring& runtime,const std::wstring&,
                                 const std::wstring& local,const std::wstring& kind){
  if(runtime.size()>120||install_plan::entry(runtime)!=install_plan::Entry::Directory)return {};
  const auto home=Parent(runtime);
  if(install_plan::entry(home)!=install_plan::Entry::Directory)return {};
- if(home!=exeDir+L"\\Waymark-Data"&&(local.empty()||home!=local+L"\\Waymark"))return {};
+ if(local.empty()||home!=local+L"\\Waymark")return {};
  return AllowedRoot(runtime,home+L"\\"+kind)?home:L"";
 }
 static int Run(){
@@ -264,18 +317,26 @@ static int Run(){
   if(size>=_countof(active))return 2;
   std::wstring runtime=active;
   if(!size){
-   const auto beside=exeDir+L"\\Waymark-Data\\"+folder;
    if(local[0])runtime=std::wstring(local)+L"\\Waymark\\"+folder;
-   if(install_plan::entry(runtime)==install_plan::Entry::Missing||runtime.empty())runtime=beside;
   }
   const auto home=RemovalHome(runtime,exeDir,local,folder);
   if(home.empty()){Error(L"Waymark could not identify its portable cache",L"Reopen Waymark and try Remove from this PC again.");return 2;}
   return RemoveFromPc(home,waitFor);
  }
- std::wstring base=runtime_home::choose(exeDir,local,folder);
- if(base.empty())return 2;
+ if(mode==L"--prepare-tools"||mode==L"--prepare-network")headless=true;
+ const auto choice=runtime_home::chooseCache(local,folder);
+ const auto& base=choice.path;
+ if(base.empty()){
+  Error(L"Waymark could not open its portable cache",choice.reason.c_str());
+  return 2;
+ }
  std::wstring root=requested.empty()?base:requested;bool optional=!requested.empty();
- if(root.size()>120||(optional&&!AllowedRoot(root,base)))return 2;
+ if(root.size()>120||(optional&&!AllowedRoot(root,base))){
+  const auto reason=(root.size()>120?L"The cache path exceeds the supported length: ":
+                                    L"The requested runtime is outside the portable cache: ")+root;
+  Error(L"Waymark could not open its portable cache",reason.c_str());
+  return 2;
+ }
  const bool progressive=hasHomeCab&&mode.empty()&&!noLaunch;
  Preparing(false,progressive?400:180);
  auto mutexName=std::wstring(L"Local\\WaymarkFast-")+payloadIdentity;
@@ -302,13 +363,50 @@ static int Run(){
   for(const auto& f:payloadFiles)if(f.group==2&&(!f.arch||f.arch==native)&&GetFileAttributesW((root+L"\\"+f.name).c_str())!=INVALID_FILE_ATTRIBUTES){mask|=4;break;}
  }
  if(progressive)mask=homeMask;
+ secure_launch::DirectoryChain cache;
+ const auto hold=[&]{
+#ifdef COMPACT_TEST
+  return Directory(root)&&cache.open(root);
+#else
+  return root.size()<=120&&runtime_home::holdCache(root,cache);
+#endif
+ };
+ if(!hold()){
+  unlock();Finish();
+  const auto reason=L"The portable cache is unsafe or unavailable: "+root;
+  Error(L"Waymark could not open its portable cache",reason.c_str());
+  return 2;
+ }
  State s{root};bool valid=InspectTimed(s);
- if(!valid&&!optional&&!canceled){root=base+L"-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());s=State{root};valid=InspectTimed(s);} // a file that cannot be replaced (in use): a fresh folder
+ if(!valid&&!optional&&!canceled){
+  root=base+L"-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
+  s=State{root};
+  valid=hold()&&InspectTimed(s);
+ } // a file that cannot be replaced (in use): a fresh folder
  const bool ready=valid&&Extract(s)&&Remember(s);
  if(ready)bootui::progress(1000);
  Finish();
  if(!ready){unlock();if(!canceled)Error(L"Waymark could not prepare its tools",L"These portable tools could not be prepared or verified. Check the free space on this drive and reopen Waymark.");return 3;}
  if(install_plan::entry(root)==install_plan::Entry::Directory){timing.open(root);timing.record(L"initial files ready",timing.start);}
+#ifndef COMPACT_TEST
+#if !defined(FAST_FILES) && !defined(COMPACT_EXTERNAL_PAYLOAD) && !defined(FAST_SETUP) && !defined(FAST_UNINSTALL) && !defined(FAST_UI_TEST) && !defined(FAST_UI_PREVIEW)
+ if(!optional){
+  const auto callback=root+L"\\.waymark-maintenance.exe";
+  const auto verified=[&] {
+   secure_launch::Pin maintenance;
+   return maintenance.open(callback)&&MatchesBootstrap(maintenance.file.value);
+  };
+  if(!verified()){
+   secure_launch::Pin source;
+   if(!source.open(module)||!MatchesBootstrap(source.file.value)||
+      !CopyFileW(source.path.c_str(),callback.c_str(),TRUE)||!verified()){
+    unlock();Error(L"Waymark could not prepare its tools",L"The protected maintenance component could not be verified. Reopen a trusted copy of Waymark.");
+    return 3;
+   }
+  }
+ }
+#endif
+#endif
  if(!progressive)unlock();
  if(mode==L"--repair"&&!headless)bootui::notice(L"The files in the current Waymark cache passed verification",nullptr,TD_INFORMATION_ICON);
  if(optional)return 0;
@@ -320,6 +418,7 @@ static int Run(){
  SetEnvironmentVariableW(L"WAYMARK_OWNER_EXE",nullptr);SetEnvironmentVariableW(L"WAYMARK_RUNTIME_ROOT",nullptr);
 #else
  SetEnvironmentVariableW(L"WAYMARK_OWNER_EXE",module);SetEnvironmentVariableW(L"WAYMARK_RUNTIME_ROOT",root.c_str());
+ SetEnvironmentVariableW(L"WAYMARK_EDITION",L"Packed");
 #endif
  unsigned route=mode==L"--files"?5:mode==L"--toolkit"?6:mode==L"--processes"?9:0;
  auto target=PayloadRoute(architecture,route,payloadFiles);
@@ -333,6 +432,7 @@ static int Run(){
  const auto launch=timing.clock();
  const auto fallback=route==0?packed_runtime::elevationArguments(parameters,root,module):parameters;
  const bool opened=Start(root+L"\\"+target,parameters,target,fallback);
+ const auto launchError=opened?ERROR_SUCCESS:GetLastError();
  timing.record(L"launch",launch,target);
  bool finished=true;
  if(pending){
@@ -350,6 +450,12 @@ static int Run(){
   timing.record(finished?L"background ready":L"background failed",background);
  }
  if(progressive)unlock();
+ if(!opened&&launchError==ERROR_INVALID_IMAGE_HASH){
+  const auto* slash=wcsrchr(target,L'\\');
+  const auto warning=checked_tools::blocked(slash?slash+1:target);
+  Error(L"Waymark blocked the selected tool",warning.c_str());
+  return 5;
+ }
  if(!opened){Error(L"The selected application could not start",L"Waymark prepared its tools, but Windows would not open the application. Try again, and approve administrator access if Windows asks.");return 5;}
  runtime_home::sweepOld(Parent(base),kind,folder); // the copy of an older build (once, after an update)
  return finished?0:3;
@@ -357,7 +463,14 @@ static int Run(){
 #if defined(FAST_SETUP)||defined(FAST_UNINSTALL)||defined(FAST_UI_TEST)
 #include "waymark_setup.hpp" // FAST_UI_TEST: the window fixture (tests/bootstrap_ui_tests.cpp) supplies its own entry point
 #elif defined(COMPACT_TEST)
-int wmain(int argc,wchar_t**argv){if(argc==2&&wcscmp(argv[1],L"--self-test")==0){for(auto p:{L"",L"..\\x",L"C:\\x",L"\\x",L"Apps/x",L"Apps\\..\\x",L"Apps\\file.",L"Apps\\\\x"})if(SafeRelative(p))return 10;for(const auto&f:payloadFiles)if(!SafeRelative(f.name)||f.group>=sizeof(payloadCabs)/sizeof(payloadCabs[0])||f.arch>3)return 11;if(AllowedRoot(L"C:\\wrong",L"C:\\right"))return 12;std::puts("PASS: component manifest, native selection, path traversal and cache boundary policy.");return 0;}return Run();}
+int wmain(int argc,wchar_t**argv){
+#if !defined(FAST_FILES) && !defined(COMPACT_EXTERNAL_PAYLOAD)
+ if(argc==3&&!wcscmp(argv[1],L"--verify-bootstrap")){
+  secure_launch::Pin file;
+  return file.open(argv[2])&&MatchesBootstrap(file.file.value)?0:1;
+ }
+#endif
+ if(argc==2&&wcscmp(argv[1],L"--self-test")==0){for(auto p:{L"",L"..\\x",L"C:\\x",L"\\x",L"Apps/x",L"Apps\\..\\x",L"Apps\\file.",L"Apps\\\\x"})if(SafeRelative(p))return 10;for(const auto&f:payloadFiles)if(!SafeRelative(f.name)||f.group>=sizeof(payloadCabs)/sizeof(payloadCabs[0])||f.arch>3)return 11;if(AllowedRoot(L"C:\\wrong",L"C:\\right"))return 12;std::puts("PASS: component manifest, native selection, path traversal and cache boundary policy.");return 0;}return Run();}
 #else
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
 #ifdef FAST_UI_PREVIEW

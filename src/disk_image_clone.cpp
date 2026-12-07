@@ -28,6 +28,7 @@
 #pragma comment(lib,"comdlg32.lib")
 #pragma comment(lib,"comctl32.lib")
 #include "wimg_format.hpp"
+namespace physical {struct Disk;}
 namespace image {
 namespace fs=std::filesystem;
 constexpr DWORD Chunk=4*1024*1024; // 4 MiB per request: far fewer round trips to USB sticks and SSDs than 1 MiB
@@ -135,7 +136,7 @@ struct Hooks {
  std::function<void(const fs::path&)>beforePublish;
  std::function<ULONGLONG(const fs::path&)>freeSpace=[](const fs::path&directory){ULARGE_INTEGER avail{};require(GetDiskFreeSpaceExW(directory.c_str(),&avail,nullptr,nullptr)!=FALSE,"Cannot determine destination free space.");return avail.QuadPart;};
 };
-struct Result {bool success=false,cancelled=false,incomplete=false;ULONGLONG bytes=0;DWORD error=0;std::wstring sha256,message,partial;std::vector<std::pair<ULONGLONG,ULONGLONG>> bad; /* unreadable [start,end) byte ranges written as zeros */};
+struct Result {bool success=false,cancelled=false,incomplete=false;ULONGLONG bytes=0;DWORD error=0;std::wstring sha256,message,partial;std::shared_ptr<physical::Disk> destinationLayout;std::vector<std::pair<ULONGLONG,ULONGLONG>> bad; /* unreadable [start,end) byte ranges written as zeros */};
 // "<sha256> *<file name>" beside every created image (sha256sum format), so Verify and Restore can check it later.
 static std::wstring sidecarPath(const std::wstring&image){return image+L".sha256";}
 static std::wstring readSidecar(const std::wstring&image){Handle f(CreateFileW(sidecarPath(image).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));if(!f.valid())return L"";char data[64]{};DWORD got=0;if(!ReadFile(f.h,data,64,&got,nullptr)||got!=64)return L"";std::wstring hash(data,data+64);return std::all_of(hash.begin(),hash.end(),[](wchar_t c){return iswxdigit(c)!=0;})?hash:L"";}
@@ -204,10 +205,10 @@ static void openJournalSide(Handle& handle,HANDLE folder,const std::wstring& des
  if(status<0)throw Failure("Cannot create a unique resume journal beside the image.",error(status));
  handle.h=opened;
 }
-static void replaceJournalSide(HANDLE handle,const std::wstring& destination){
+static void publishJournalSide(HANDLE handle,const std::wstring& destination,bool replace){
  const size_t bytes=destination.size()*sizeof(wchar_t);
  std::vector<BYTE> storage(sizeof(FILE_RENAME_INFO)+bytes);
- auto rename=reinterpret_cast<FILE_RENAME_INFO*>(storage.data());rename->ReplaceIfExists=TRUE;
+ auto rename=reinterpret_cast<FILE_RENAME_INFO*>(storage.data());rename->ReplaceIfExists=replace?TRUE:FALSE;
  rename->FileNameLength=DWORD(bytes);memcpy(rename->FileName,destination.data(),bytes);
  using NtSet=NTSTATUS(NTAPI*)(HANDLE,PIO_STATUS_BLOCK,PVOID,ULONG,FILE_INFORMATION_CLASS);
  using ToWin32=ULONG(NTAPI*)(NTSTATUS);
@@ -222,7 +223,14 @@ static void replaceJournalSide(HANDLE handle,const std::wstring& destination){
 }
 static std::string utf8(const std::wstring&w){std::string s(size_t(WideCharToMultiByte(CP_UTF8,0,w.c_str(),int(w.size()),nullptr,0,nullptr,nullptr)),'\0');WideCharToMultiByte(CP_UTF8,0,w.c_str(),int(w.size()),s.data(),int(s.size()),nullptr,nullptr);return s;}
 static std::wstring fromUtf8(const std::string&s){std::wstring w(size_t(MultiByteToWideChar(CP_UTF8,0,s.c_str(),int(s.size()),nullptr,0)),L'\0');MultiByteToWideChar(CP_UTF8,0,s.c_str(),int(s.size()),w.data(),int(w.size()));return w;}
-static bool writeText(HANDLE h,const std::string&s){DWORD wrote=0;return s.empty()||(WriteFile(h,s.data(),DWORD(s.size()),&wrote,nullptr)&&wrote==s.size());}
+static bool writeText(HANDLE h,const std::string&s,decltype(&WriteFile) write=WriteFile){
+ if(s.empty())return true;
+ if(s.size()>MAXDWORD){SetLastError(ERROR_FILE_TOO_LARGE);return false;}
+ DWORD wrote=0;
+ if(!write(h,s.data(),DWORD(s.size()),&wrote,nullptr))return false;
+ if(wrote==s.size())return true;
+ SetLastError(ERROR_WRITE_FAULT);return false;
+}
 // A line cut short by a crash ends the list; every chunk listed was flushed to the partial image before it was listed.
 static bool readJournal(const std::wstring&path,Journal&j){Handle f(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));LARGE_INTEGER size{};
  if(!f.valid()||!GetFileSizeEx(f.h,&size)||size.QuadPart>(64ll<<20))return false;std::string text(size_t(size.QuadPart),'\0');DWORD got=0;if(!text.empty()&&(!ReadFile(f.h,text.data(),DWORD(text.size()),&got,nullptr)||got!=text.size()))return false;
@@ -233,7 +241,13 @@ static bool readJournal(const std::wstring&path,Journal&j){Handle f(CreateFileW(
   if(key=="source")j.source=fromUtf8(rest);else if(key=="length")j.length=_strtoui64(rest.c_str(),nullptr,10);else if(key=="sector")j.sector=DWORD(strtoul(rest.c_str(),nullptr,10));
   else if(key=="compression")j.compression=atoi(rest.c_str());else if(key=="free")j.free=rest=="1";else if(key=="snapshot")j.snapshots.push_back(fromUtf8(rest));}
  return true;}
-static std::string journalHeader(const Hooks&hooks,ULONGLONG length){std::string s="WAYMARK-RESUME 2\nsource "+utf8(hooks.sourceId)+"\nlength "+std::to_string(length)+"\nsector "+std::to_string(hooks.sector)+"\ncompression "+std::to_string(hooks.compression)+"\nfree "+(hooks.unused?"1":"0")+"\n";
+static std::wstring resumeSource(const std::wstring& source){
+ const auto bytes=utf8(source);
+ Sha256 digest;
+ digest.add(reinterpret_cast<const BYTE*>(bytes.data()),DWORD(bytes.size()));
+ return L"sha256:"+hex(digest.finish());
+}
+static std::string journalHeader(const Hooks&hooks,ULONGLONG length){std::string s="WAYMARK-RESUME 2\nsource "+utf8(resumeSource(hooks.sourceId))+"\nlength "+std::to_string(length)+"\nsector "+std::to_string(hooks.sector)+"\ncompression "+std::to_string(hooks.compression)+"\nfree "+(hooks.unused?"1":"0")+"\n";
  for(auto&x:hooks.snapshots)s+="snapshot "+utf8(x)+"\n";return s;}
 static Result copy(const std::wstring&source,const std::wstring&destination,std::atomic<bool>&cancel,Progress&progress,Hooks hooks={}){
  Result result;fs::path temporary;Handle output,journal;bool ownsPartial=false,ownsJournal=false,resumable=false,resumedRun=false;size_t journaled=0;std::wstring journalFile;
@@ -258,7 +272,7 @@ static Result copy(const std::wstring&source,const std::wstring&destination,std:
   if(cancel)throw Failure("Cancelled.",ERROR_CANCELLED);
   std::vector<wimg::Entry> resumed;
   if(resumable){temporary=resumePartial(dst);Journal j;
-   if(hooks.resume&&readJournal(journalFile,j)&&j.format==2&&j.source==hooks.sourceId&&j.length==length&&j.sector==hooks.sector&&j.compression==hooks.compression&&j.free==bool(hooks.unused)&&j.snapshots==hooks.snapshots&&!j.chunks.empty()&&j.chunks.size()*ULONGLONG(Chunk)<length)
+   if(hooks.resume&&readJournal(journalFile,j)&&j.format==2&&j.source==resumeSource(hooks.sourceId)&&j.length==length&&j.sector==hooks.sector&&j.compression==hooks.compression&&j.free==bool(hooks.unused)&&j.snapshots==hooks.snapshots&&!j.chunks.empty()&&j.chunks.size()*ULONGLONG(Chunk)<length)
     output.h=CreateFileW(temporary.c_str(),GENERIC_READ|GENERIC_WRITE|DELETE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
    if(output.valid()){resumed=j.chunks;journaled=resumed.size();ownsJournal=true;}}
   else temporary=fs::path(dst).wstring()+L".waymark-partial-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
@@ -307,7 +321,7 @@ static Result copy(const std::wstring&source,const std::wstring&destination,std:
    try{
     require(writeText(journal.h,journalHeader(hooks,length)),"Cannot rewrite the resume journal beside the image.");
     commitJournal();
-    replaceJournalSide(journal.h,sibling);
+    publishJournalSide(journal.h,sibling,true);
    }catch(...){FILE_DISPOSITION_INFO remove{TRUE};SetFileInformationByHandle(journal.h,FileDispositionInfo,&remove,sizeof(remove));journal.close();journaled=previous;throw;}
   }
   {struct Item {bool skip=false;DWORD n=0;std::vector<std::pair<ULONGLONG,ULONGLONG>> bad;std::exception_ptr failed;};

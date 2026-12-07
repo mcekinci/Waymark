@@ -7,6 +7,7 @@
 #define NOMINMAX
 #include "waysense_sources.hpp"
 #include "native_ui.hpp"
+#include "tool_links.hpp"
 #include "bench_log.hpp"
 #include "pe_keyboard.hpp"
 #include "atomic_text_save.hpp"
@@ -29,7 +30,10 @@ const wchar_t* const Subtitle=L"Live temperatures, clocks, load, power and batte
 struct Row {bool header=false;std::size_t index=0;}; // header: index into the board's groups; else into its rows
 struct App {
  HWND timeline=nullptr,series=nullptr,logInterval=nullptr;
- std::array<HWND,6> devices{};int device=0,timelineX=-1;
+#ifdef WAYSENSE_PREVIEW
+ bool csvPreview=false;
+#endif
+ std::array<HWND,6> devices{};int device=0,timelineX=-1;bool temperaturesOnly=false;
  std::vector<std::pair<std::wstring,std::wstring>> seriesKeys;
  HWND window=nullptr,heading=nullptr,subtitle=nullptr,pause=nullptr,reset=nullptr,summary=nullptr,banner=nullptr,pawn=nullptr,listTitle=nullptr,list=nullptr,save=nullptr,log=nullptr,status=nullptr,close=nullptr;
  HIMAGELIST rows=nullptr;bool preview=false,reduced=false,paused=false,pawnReady=false,installing=false;
@@ -86,7 +90,11 @@ void rebuildView(){
  else for(std::size_t g=0;g<groups.size();++g){
   const auto matches=[&](int device){return groups[g].rfind(prefixes[device],0)==0;};
   if(app.device<4?!matches(app.device):(matches(0)||matches(1)||matches(2)||matches(3)))continue;
-  v.push_back({true,g});for(std::size_t i=0;i<rows.size();++i)if(rows[i].group==groups[g])v.push_back({false,i});}
+  const auto header=v.size();
+  v.push_back({true,g});
+  for(std::size_t i=0;i<rows.size();++i)
+   if(rows[i].group==groups[g]&&(!app.temperaturesOnly||rows[i].kind==Kind::Temperature))v.push_back({false,i});
+  if(v.size()==header+1)v.pop_back();}
  const bool grew=v.size()!=app.view.size();app.view=std::move(v);
  if(grew)ListView_SetItemCountEx(app.list,static_cast<int>(app.view.size()),LVSICF_NOSCROLL|LVSICF_NOINVALIDATEALL);
  InvalidateRect(app.list,nullptr,FALSE);
@@ -235,10 +243,10 @@ void drawBanner(HDC dc,RECT area){
  const auto& rows=app.board.rows();const int worst=app.board.worst();const Series* top=nullptr;
  for(const auto& s:rows)if(s.level()==worst&&worst>=2&&(!top||s.last>top->last))top=&s;
  std::wstring headline=rows.empty()?L"Reading sensors…":top?top->group+L": "+top->name+L" at "+format(top->kind,top->last)+(top&&top->limit.low?(worst==3?L", below its limit":L", getting low"):worst==3?L", over its limit":L", running high"):L"All readings are within their limits";
- if(app.paused)headline=L"Paused · "+headline;
  std::wstring rest;
  if(!app.pawnReady&&!app.missing.empty())rest=app.missing.front()+(canInstallPawn()?L". Install PawnIO to add it.":L".");
  if(top&&top->name==L"Battery health")headline=L"Battery health "+format(top->kind,top->last)+L" of design capacity";
+ if(app.paused)headline=L"Paused \x00b7 "+headline;
  ui::banner(dc,area,rows.empty()?0:worst>=2?worst:1,headline,ui::ground,ui::d(30));
  words(dc,rest,RECT{area.left+ui::d(50),area.top+ui::d(28),area.right-ui::d(12),area.bottom-ui::d(6)},ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
 }
@@ -248,7 +256,14 @@ void status(){
  std::wstring s;
  if(!app.message.empty()&&GetTickCount64()<app.messageUntil)s=app.message;
  else if(app.installing)s=L"Installing PawnIO…";
- else if(app.csvFile!=INVALID_HANDLE_VALUE)s=L"Logging every second to "+app.csvPath+L" ("+std::to_wstring(app.csvLines)+L" samples)";
+ else if(app.csvFile!=INVALID_HANDLE_VALUE
+#ifdef WAYSENSE_PREVIEW
+         ||app.csvPreview
+#endif
+ ){
+  const auto interval=std::to_wstring(app.csvInterval/1000)+L" s";
+  s=(app.paused?L"CSV paused \x00b7 every ":L"CSV logging every ")+interval+L" \x00b7 "+std::to_wstring(app.csvLines)+L" samples";
+ }
  else{std::size_t live=0;for(const auto& r:app.board.rows())live+=r.fresh;s=std::to_wstring(live)+L" sensors read every second";
   if(bench_log::lastFolder().empty())s+=L" · choose a report folder in Waymark to save or log";}
  setLabel(app.status,s);
@@ -256,7 +271,11 @@ void status(){
 void refresh(){
  rebuildView();refreshSeries();for(HWND w:{app.summary,app.banner,app.timeline})InvalidateRect(w,nullptr,FALSE);
  const bool folder=!bench_log::lastFolder().empty(),hasRows=!app.board.rows().empty();
- EnableWindow(app.save,hasRows);EnableWindow(app.log,(folder&&hasRows)||app.csvFile!=INVALID_HANDLE_VALUE);
+ EnableWindow(app.save,hasRows);EnableWindow(app.log,(folder&&hasRows)||app.csvFile!=INVALID_HANDLE_VALUE
+#ifdef WAYSENSE_PREVIEW
+  ||app.csvPreview
+#endif
+ );
  const bool showPawn=canInstallPawn();if(showPawn!=(IsWindowVisible(app.pawn)!=FALSE)){ShowWindow(app.pawn,showPawn?SW_SHOWNA:SW_HIDE);layout();}
  status();
 }
@@ -265,6 +284,9 @@ void refresh(){
 bool writeUtf8(HANDLE f,const std::wstring& text){const int n=WideCharToMultiByte(CP_UTF8,0,text.c_str(),static_cast<int>(text.size()),nullptr,0,nullptr,nullptr);if(n<=0)return true;
  std::string b(static_cast<std::size_t>(n),'\0');WideCharToMultiByte(CP_UTF8,0,text.c_str(),static_cast<int>(text.size()),b.data(),n,nullptr,nullptr);DWORD wrote=0;return WriteFile(f,b.data(),static_cast<DWORD>(n),&wrote,nullptr)&&wrote==static_cast<DWORD>(n);}
 void stopLog(bool failed=false){
+#ifdef WAYSENSE_PREVIEW
+ if(app.csvPreview){app.csvPreview=false;setLabel(app.log,L"Log to CSV");EnableWindow(app.logInterval,TRUE);status();return;}
+#endif
  if(app.csvFile==INVALID_HANDLE_VALUE)return;CloseHandle(app.csvFile);app.csvFile=INVALID_HANDLE_VALUE;setLabel(app.log,L"Log to CSV");EnableWindow(app.logInterval,TRUE);
  if(!app.preview)bench_log::append(bench_log::lastFolder(),{bench_log::now(),L"WaySense",L"Sensor log",app.csvPath,L"",L"",std::to_wstring(app.csvLines)+L" lines"});
  say(failed?L"The log stopped: writing to "+app.csvPath+L" failed":L"Log saved to "+app.csvPath+L" ("+std::to_wstring(app.csvLines)+L" lines)",10000);
@@ -387,9 +409,26 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   app.logInterval=CreateWindowExW(0,WC_COMBOBOXW,L"CSV interval",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,0,0,1,1,w,(HMENU)(INT_PTR)idLogInterval,nullptr,nullptr);
   for(const auto* interval:{L"1 s",L"5 s",L"15 s",L"60 s"})SendMessageW(app.logInterval,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(interval));
   SendMessageW(app.logInterval,CB_SETCURSEL,0,0);SendMessageW(app.logInterval,WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),FALSE);ui::dropdown(app.logInterval);
+#ifdef WAYSENSE_PREVIEW
+  if(app.csvPreview){
+   SendMessageW(app.logInterval,CB_SETCURSEL,2,0);
+   app.csvInterval=CsvIntervals[2];
+   app.csvLines=8;
+   for(int sample=0;sample<8;++sample)
+    app.board.update({{L"CPU",L"Utilization",Kind::Load,18.0+sample,{}},
+                      {L"CPU",L"Effective clock",Kind::Clock,2200.0+50*sample,{}},
+                      {L"Drive 0",L"Temperature",Kind::Temperature,36.0,{}}},sample*15.0,L"10:00");
+   EnableWindow(app.logInterval,FALSE);
+   setLabel(app.log,L"Stop log");
+   setPaused(true);
+  }
+#endif
   app.status=ui::text(w,L"",idStatus,ui::captionFont,SS_CENTERIMAGE|SS_ENDELLIPSIS);ui::secondary(app.status);
   app.pawnFolder=findPawnFolder();app.wantPawn=!app.preview&&(!app.reduced||pawnio::shipped(app.pawnFolder))&&pawnio::present();app.since=GetTickCount64();
-  app.worker=std::thread(work,w);
+#ifdef WAYSENSE_PREVIEW
+  if(!app.csvPreview)
+#endif
+   app.worker=std::thread(work,w);
   SetTimer(w,1,1000,nullptr);layout();refresh();return 0;}
  case TickReady:applyTick();return 0;
  case PawnDone:pawnDone();return 0;
@@ -422,7 +461,13 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   else if(id==idReset){app.board.reset();refresh();say(L"Min, max and average start again from now",5000);status();}
   else if(id==idPawn)askPawn();
   else if(id==idSave)saveReport();
-  else if(id==idLog){if(app.csvFile!=INVALID_HANDLE_VALUE){stopLog();refresh();}else startLog();}
+  else if(id==idLog){
+   if(app.csvFile!=INVALID_HANDLE_VALUE
+#ifdef WAYSENSE_PREVIEW
+      ||app.csvPreview
+#endif
+   ){stopLog();refresh();}else startLog();
+  }
   else if(id==idClose)SendMessageW(w,WM_CLOSE,0,0);
   return 0;}
  case WM_TIMER:pawnDone();status();return 0;
@@ -437,9 +482,11 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
  return DefWindowProcW(w,m,a,b);}
 }
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int){
+ app.temperaturesOnly=tool_links::route(tool_links::Kind::Temperatures)!=0;
  ui::awareness();INITCOMMONCONTROLSEX common{sizeof(common),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&common);
 #ifdef WAYSENSE_PREVIEW
  app.preview=true;
+ app.csvPreview=wcsstr(GetCommandLineW(),L"--preview-csv")!=nullptr;
 #endif
  app.reduced=pe_keyboard::isPE();
  WNDCLASSW cls{};cls.hInstance=instance;cls.lpfnWndProc=windowProc;cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);cls.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));cls.lpszClassName=L"Waymark.WaySense";RegisterClassW(&cls);

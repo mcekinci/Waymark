@@ -27,6 +27,7 @@ static BOOL fixtureShellExecute(SHELLEXECUTEINFOW*){++restartRequests;return FAL
 #include "wdiag_live_view.hpp"
 #include "wdiag_burnin.hpp"
 #include "wdiag_temps.hpp"
+#include "tool_links.hpp"
 #include "atomic_text_save.hpp"
 #include "home_model.hpp"
 #ifdef FACE_DIAGNOSTICS_UI_TEST
@@ -40,7 +41,7 @@ static BOOL fixtureShellExecute(SHELLEXECUTEINFOW*){++restartRequests;return FAL
 namespace {
 using namespace face;
 // Original FACE flow: choose a check (Quick, Full, Thermal, Stability or Custom), see its tests, run them as one automation.
-constexpr int presetId=301,componentId=311,startId=202,stopId=203,copyId=204,saveId=205,restartId=206,newCheckId=207,findingDetailsId=208,profilePillId=321;
+constexpr int presetId=301,componentId=311,startId=202,stopId=203,copyId=204,saveId=205,restartId=206,newCheckId=207,findingDetailsId=208,temperaturesId=209,profilePillId=321;
 constexpr int roomId=331,beforeId=332,afterId=333;
 constexpr UINT progressMessage=WM_APP+40,batchMessage=WM_APP+41,doneMessage=WM_APP+42,cleanupMessage=WM_APP+43;
 const wchar_t* const components[]={L"CPU",L"Memory",L"Storage",L"Battery",L"Burn-in"};
@@ -184,12 +185,16 @@ void showCard(){const auto c=faceCard();SetWindowTextW(app.card,progress_card::s
 void layout(){RECT rect{};GetClientRect(app.window,&rect);const int w=MulDiv(rect.right,96,int(ui::dpi)),viewport=MulDiv(rect.bottom,96,int(ui::dpi)),inner=w-48,x=44,in=inner-40;ui::clearCards(app.window);
  auto place=[](HWND c,int x,int y,int w,int h){ui::place(c,x,y-app.scroll,w,h);};
  auto card=[](HWND c,int x,int y,int w,int h){ui::card(c,x,y-app.scroll,w,h);};
- place(ui::brandControl,24,16,40,40);place(app.heading,80,12,w-104,34);place(app.intro,80,48,w-104,measure(app.intro,w-104));
+ place(ui::brandControl,24,16,40,40);place(app.heading,80,12,w-308,34);place(app.intro,80,48,w-104,measure(app.intro,w-104));
  const bool results=app.finished&&!app.running;
  const bool configuring=!app.running&&!results;
  const bool thermal=thermalSelected();
  for(HWND c:{app.roomLabel,app.roomEdit})ShowWindow(c,thermal&&configuring?SW_SHOWNA:SW_HIDE);
  for(HWND c:{app.beforeLabel,app.beforeRun,app.afterLabel,app.afterRun,app.comparison})ShowWindow(c,thermal&&!app.running?SW_SHOWNA:SW_HIDE);
+ if(HWND temperatures=GetDlgItem(app.window,temperaturesId)){
+  ShowWindow(temperatures,configuring?SW_SHOWNA:SW_HIDE);
+  if(configuring)place(temperatures,w-24-220,12,220,34);
+ }
  const bool warn=configuring&&(GetWindowLongPtrW(app.restart,GWL_STYLE)&WS_VISIBLE)!=0; /* the administrator warning is the banner under the header, with its restart button */
  if(!configuring)ShowWindow(app.restart,SW_HIDE);
  ShowWindow(app.banner,warn?SW_SHOWNA:SW_HIDE);if(warn){place(app.banner,24,84,w-48-220,44);place(app.restart,w-24-212,88,212,36);}
@@ -563,6 +568,7 @@ void save(){if(app.report.empty())return;wchar_t path[32768]=L"WDIAG findings.tx
 LRESULT CALLBACK windowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam){if(LRESULT painted=0;ui::paintSurface(window,message,painted))return painted;
  switch(message){
  case WM_CREATE:{app.window=window;SetPropW(window,L"WaymarkCanvas",(HANDLE)1);ui::init(window);ui::surface(window);app.heading=ui::canvasText(window,L"WDIAG",1,ui::title);app.intro=ui::canvasText(window,L"Choose a check and start. Nothing on this PC is repaired or changed.",2);ui::secondary(app.intro);
+  ui::button(window,L"Open WaySense temperatures",temperaturesId);
   app.step1=ui::canvasText(window,L"What do you want to check?",3,ui::section);for(int i=0;i<presetCount;++i)app.presetButtons[i]=ui::button(window,i<custom?presets[i].name:L"Custom",presetId+i);app.presetNote=ui::canvasText(window,L"",4);
   app.step2=ui::canvasText(window,L"Choose the tests",5,ui::section);for(int c=0;c<componentCount;++c){app.labels[c]=ui::canvasText(window,components[c],20+c);ui::secondary(app.labels[c]);
    app.combos[c]=CreateWindowExW(0,WC_COMBOBOXW,L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,0,0,1,1,window,reinterpret_cast<HMENU>(INT_PTR(componentId+c)),GetModuleHandleW(nullptr),nullptr);SendMessageW(app.combos[c],WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),TRUE);ui::dropdown(app.combos[c]);}
@@ -648,6 +654,12 @@ LRESULT CALLBACK windowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
   if(id==newCheckId&&app.finished){rebuildPlan();SetFocus(app.presetButtons[app.preset]);return 0;}
   if(id>=presetId&&id<presetId+presetCount)choosePreset(id-presetId);
   else if(id==startId)start();else if(id==stopId&&app.running){SetEvent(app.cancel);EnableWindow(app.stop,FALSE);SetWindowTextW(app.stage,L"Stopping diagnostics...");}
+  else if(id==temperaturesId){
+#ifndef FACE_DIAGNOSTICS_UI_TEST
+   if(!app.running)tool_links::open(window,tool_links::path(L"Support",L"WaymarkWaySense.exe"),
+        tool_links::encode(tool_links::Kind::Temperatures,1),L"WaySense");
+#endif
+  }
   else if(id==restartId){if(!app.running&&!app.cleaning&&!app.closing&&!app.pawnGate.held()&&ui::restartElevated())closeWindow();}else if(id==copyId)copy();else if(id==saveId)save();return 0;}
  case WM_TIMER:
   if(wParam==inventoryTimer){

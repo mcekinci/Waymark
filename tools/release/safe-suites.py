@@ -1,6 +1,8 @@
 """Run every native test and fixture of one architecture; exit 1 if any result differs from the expected exit code."""
 import argparse
 import os
+import shutil
+import tempfile
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +17,7 @@ from pe_binary import PE, Editor
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('arch', choices=('X64', 'X86'))
 parser.add_argument('--review', type=Path, help='run a standalone native review build')
+parser.add_argument('--pin-fixture-temp', type=Path, help='temporary parent with pinnable ancestors for launch-trust fixtures')
 args = parser.parse_args()
 arch = args.arch
 if args.review is None:
@@ -105,6 +108,7 @@ required_fixtures = (
     'wayremove_core-tests.exe',
     'waysense_core-tests.exe',
     'window_bounds-tests.exe',
+    'knowledge_base-tests.exe',
     'windows_events-tests.exe',
     'windows_fixes-tests.exe',
     'windows_fixes_ui-tests.exe',
@@ -148,6 +152,12 @@ local_appdata = scratch / 'LocalAppData'
 local_appdata.mkdir(exist_ok=True)
 hive_env['LOCALAPPDATA'] = str(local_appdata)
 hive_fixtures = {'native_diagnostics-tests', 'recovery_async_ui-tests'}
+# These two fixtures need their own executable and test tree under pinnable ancestors.
+# Keep TEMP/TMP for the rest of the suite as supplied by the caller.
+pin_dir = tempfile.TemporaryDirectory(prefix=f'Waymark-{arch}-pin-', dir=args.pin_fixture_temp) if args.pin_fixture_temp else None
+if pin_dir:
+    for fixture in ('distribution-tests.exe', 'home_launch-tests.exe', 'home-launch-fixture.exe'):
+        shutil.copy2(native / fixture, Path(pin_dir.name) / fixture)
 failed = 0
 count = 0
 for filename in required_fixtures:
@@ -155,7 +165,13 @@ for filename in required_fixtures:
     name = exe.stem
     command_args, expected = special.get(name, ([], 0))
     cmd = [str(exe), *command_args]
+    if pin_dir and name == 'distribution-tests':
+        cmd = [str(Path(pin_dir.name) / filename), pin_dir.name]
+    if pin_dir and name == 'face-engine-tests':
+        cmd = [str(exe), str(Path(pin_dir.name) / 'FaceEngine')]
     if name == 'home_launch-tests':
+        if pin_dir:
+            command_args = ['--bin', pin_dir.name, '--arch', arch]
         cmd = [sys.executable, str(root / 'tools' / 'check_home_launches.py'), *command_args]
     count += 1
     try:
@@ -174,6 +190,8 @@ for filename in required_fixtures:
         (scratch / f'{name}.log').write_text('\n'.join(result_text), encoding='utf-8')
         if not ok:
             print('\n'.join(result_text[-8:]), flush=True)
+if pin_dir:
+    pin_dir.cleanup()
 pe_env = env.copy()
 pe_env.update(TEMP=str(scratch), TMP=str(scratch))
 count += 1

@@ -1,5 +1,6 @@
 #pragma once
 // Where the portable edition keeps its unpacked tools, and the quick start-up check of them.
+#include "secure_launch.hpp"
 #include <windows.h>
 #include <cwchar>
 #include <map>
@@ -32,39 +33,85 @@ struct StartupTiming {
   if(n>0)WriteFile(file,row,DWORD(n*sizeof(wchar_t)),&wrote,nullptr);
  }
 };
-inline bool writableFolder(const std::wstring&dir){if(!CreateDirectoryW(dir.c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)return false;
- HANDLE h=CreateFileW((dir+L"\\.waymark-write-probe").c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);if(h==INVALID_HANDLE_VALUE)return false;CloseHandle(h);return true;}
-// This PC's own disk first (%LOCALAPPDATA%\Waymark): started from a USB stick, the tools still unpack once per PC and
-// then load from the fast internal drive, or use the portable data folder beside Waymark.exe when
-// local app data is missing, read-only or too deep for the unpacked paths.
-inline std::wstring choose(const std::wstring&exeDir,const std::wstring&localAppData,const std::wstring&name,size_t limit=120){
- const auto local=localAppData+L"\\Waymark";if(!localAppData.empty()&&local.size()+1+name.size()<=limit&&writableFolder(local))return local+L"\\"+name;
- const auto beside=exeDir+L"\\Waymark-Data";if(beside.size()+1+name.size()<=limit&&writableFolder(beside))return beside+L"\\"+name;
- return {};}
+struct Choice {std::wstring path,reason;};
+inline Choice chooseCache(const std::wstring& localAppData,const std::wstring& name,size_t limit=120) {
+ const auto home=localAppData+L"\\Waymark";
+ const auto path=home+L"\\"+name;
+ if(localAppData.empty())return {{},L"Windows did not provide a Local AppData folder."};
+ if(path.size()>limit)return {{},L"The portable cache path exceeds the supported length: "+path};
+ secure_launch::DirectoryChain local;
+ if(!local.open(localAppData)||local.path!=localAppData)return {{},L"Waymark could not safely open "+localAppData+L"."};
+ if(!CreateDirectoryW(home.c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)
+  return {{},L"Waymark could not create "+home+L"."};
+ if(!local.open(home))return {{},L"Waymark could not safely open "+home+L"."};
+ return {path,{}};
+}
+inline std::wstring choose(const std::wstring&,const std::wstring& localAppData,const std::wstring& name,size_t limit=120) {
+ return chooseCache(localAppData,name,limit).path;
+}
+inline bool holdCache(const std::wstring& path,secure_launch::DirectoryChain& chain) {
+ const auto slash=path.find_last_of(L'\\');
+ if(slash==path.npos||!chain.open(path.substr(0,slash)))return false;
+ if(!secure_launch::createProtectedDirectory(path)&&GetLastError()!=ERROR_ALREADY_EXISTS)return false;
+ secure_launch::DirectoryChain held;
+ if(!held.open(path,READ_CONTROL))return false;
+ if(!secure_launch::protectedObject(held.parents.back().value,true))return false;
+ chain=std::move(held);
+ return true;
+}
 struct Fact {unsigned long long size=0,written=0;std::wstring digest;};
 using Stamp=std::map<std::wstring,Fact>; // relative name -> what it was when its SHA-256 last matched
 inline bool facts(const std::wstring&path,Fact&f){WIN32_FILE_ATTRIBUTE_DATA a{};if(!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&a)||(a.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))return false;
  f.size=(static_cast<unsigned long long>(a.nFileSizeHigh)<<32)|a.nFileSizeLow;f.written=(static_cast<unsigned long long>(a.ftLastWriteTime.dwHighDateTime)<<32)|a.ftLastWriteTime.dwLowDateTime;return true;}
 inline std::wstring stampPath(const std::wstring&root){return root+L"\\.waymark-verified";}
-inline Stamp readStamp(const std::wstring&root){Stamp s;HANDLE h=CreateFileW(stampPath(root).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);if(h==INVALID_HANDLE_VALUE)return s;LARGE_INTEGER size{};
+inline Stamp readStamp(const std::wstring&root){Stamp s;HANDLE h=CreateFileW(stampPath(root).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);if(h==INVALID_HANDLE_VALUE)return s;LARGE_INTEGER size{};
  if(GetFileSizeEx(h,&size)&&size.QuadPart>0&&size.QuadPart<(16<<20)){std::wstring text(size_t(size.QuadPart/2),L'\0');DWORD got=0;if(ReadFile(h,text.data(),DWORD(size.QuadPart),&got,nullptr)){
   for(size_t at=0;at<text.size();){auto end=text.find(L'\n',at);if(end==std::wstring::npos)end=text.size();auto line=text.substr(at,end-at);at=end+1;size_t a=line.find(L'\t'),b=a==std::wstring::npos?a:line.find(L'\t',a+1),c=b==std::wstring::npos?b:line.find(L'\t',b+1);if(c==std::wstring::npos)continue;
    Fact f;f.size=wcstoull(line.substr(a+1,b-a-1).c_str(),nullptr,10);f.written=wcstoull(line.substr(b+1,c-b-1).c_str(),nullptr,10);f.digest=line.substr(c+1);s[line.substr(0,a)]=f;}}}
  CloseHandle(h);return s;}
 // Written to a side file first and swapped in, so a crash never leaves a half stamp that could vouch for a bad file.
 inline bool writeStamp(const std::wstring&root,const Stamp&s){std::wstring text;for(auto&e:s)text+=e.first+L"\t"+std::to_wstring(e.second.size)+L"\t"+std::to_wstring(e.second.written)+L"\t"+e.second.digest+L"\n";
- const auto side=stampPath(root)+L".new";HANDLE h=CreateFileW(side.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_HIDDEN,nullptr);if(h==INVALID_HANDLE_VALUE)return false;DWORD wrote=0;const DWORD bytes=DWORD(text.size()*sizeof(wchar_t));
- const bool ok=WriteFile(h,text.data(),bytes,&wrote,nullptr)&&wrote==bytes;CloseHandle(h);return ok&&MoveFileExW(side.c_str(),stampPath(root).c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);}
+ const auto side=stampPath(root)+L".new-"+std::to_wstring(GetCurrentProcessId())+L"-"+
+     std::to_wstring(GetTickCount64());
+ HANDLE h=CreateFileW(side.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_HIDDEN,nullptr);
+ if(h==INVALID_HANDLE_VALUE)return false;
+ DWORD wrote=0;const DWORD bytes=DWORD(text.size()*sizeof(wchar_t));
+ const bool ready=WriteFile(h,text.data(),bytes,&wrote,nullptr)&&wrote==bytes&&FlushFileBuffers(h);
+ CloseHandle(h);
+ const bool ok=ready&&MoveFileExW(side.c_str(),stampPath(root).c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+ if(!ok)DeleteFileW(side.c_str());
+ return ok;}
 // shortcut: size + last-write time stand in for the full SHA-256 on later starts (the home is as trusted as Waymark.exe
 // itself); "Repair Waymark files" and any mismatch fall back to the full hash.
-// Deletes a folder tree without following junctions or symbolic links; returns how many entries could not be removed.
-// The folder passed in is checked too: a junction there is removed itself, never entered.
-inline size_t removeTree(const std::wstring&dir){const DWORD rootAttributes=GetFileAttributesW(dir.c_str());
- if(rootAttributes!=INVALID_FILE_ATTRIBUTES&&(rootAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return RemoveDirectoryW(dir.c_str())?0:1;
- size_t failed=0;WIN32_FIND_DATAW d{};HANDLE f=FindFirstFileW((dir+L"\\*").c_str(),&d);
- if(f!=INVALID_HANDLE_VALUE){do{const std::wstring n=d.cFileName;if(n==L"."||n==L"..")continue;const auto p=dir+L"\\"+n;const bool folder=(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0,link=(d.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)!=0;
-  if(folder&&!link)failed+=removeTree(p);else{SetFileAttributesW(p.c_str(),FILE_ATTRIBUTE_NORMAL);if(folder?!RemoveDirectoryW(p.c_str()):!DeleteFileW(p.c_str()))++failed;}}while(FindNextFileW(f,&d));FindClose(f);}
- SetFileAttributesW(dir.c_str(),FILE_ATTRIBUTE_NORMAL);if(!RemoveDirectoryW(dir.c_str()))++failed;return failed;}
+// Open each entry without following reparse points. Remove the object by its held handle.
+inline size_t removePinnedTree(const std::wstring& path){
+ secure_launch::Handle entry(CreateFileW(path.c_str(),DELETE|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,nullptr,
+      OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
+ BY_HANDLE_FILE_INFORMATION attributes{};
+ if(!entry||!GetFileInformationByHandle(entry.value,&attributes))return 1;
+ size_t failed=0;
+ if((attributes.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))==FILE_ATTRIBUTE_DIRECTORY){
+  WIN32_FIND_DATAW child{};
+  HANDLE search=FindFirstFileW((path+L"\\*").c_str(),&child);
+  if(search==INVALID_HANDLE_VALUE){if(GetLastError()!=ERROR_FILE_NOT_FOUND)return 1;}
+  else{
+   do{
+    if(wcscmp(child.cFileName,L".")&&wcscmp(child.cFileName,L".."))
+     failed+=removePinnedTree(path+L"\\"+child.cFileName);
+   }while(FindNextFileW(search,&child));
+   if(GetLastError()!=ERROR_NO_MORE_FILES)++failed;
+   FindClose(search);
+  }
+ }
+ FILE_DISPOSITION_INFO disposition{TRUE};
+ return failed?failed:!SetFileInformationByHandle(entry.value,FileDispositionInfo,&disposition,sizeof(disposition));
+}
+inline size_t removeTree(const std::wstring& path){
+ const auto slash=path.find_last_of(L'\\');
+ secure_launch::DirectoryChain parents;
+ if(slash==path.npos||!parents.open(path.substr(0,slash==2?3:slash)))return 1;
+ return removePinnedTree(path);
+}
 // True when a program has a file in this tree open: a running exe cannot be opened for writing with no sharing (a folder
 // holding one can still be renamed, so a rename does not tell). Nothing is changed.
 inline bool inUse(const std::wstring&dir){bool busy=false;WIN32_FIND_DATAW d{};HANDLE f=FindFirstFileW((dir+L"\\*").c_str(),&d);if(f==INVALID_HANDLE_VALUE)return false;

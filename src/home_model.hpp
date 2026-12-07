@@ -7,7 +7,7 @@
 namespace home {
 struct Tool {const wchar_t* name;const wchar_t* about;const wchar_t* x64;const wchar_t* x86;int icon;unsigned command;const wchar_t* args=nullptr;};
 // Start here (WayFile, WayDisk, Windows Recovery); System maintenance (WayStart, WayClean, WayRemove, WayPrivacy); Diagnostics (WDIAG, Drive Health,
-// WaySense, WayMon); Troubleshoot and repair (WayFix, WayLate, WayBSOD, WayNet); Workspace (All tools, Event Log, Preferences).
+// WaySense, WayMon); Troubleshoot and repair (WayFix, WayLate, WayBSOD, WayNet); Workspace (All tools, WayLog, Preferences).
 inline constexpr std::array<int,18> cardOrder={0,10,6,1,2,3,15,4,11,14,17,5,16,13,12,7,8,9};
 inline constexpr std::array<int,4> groupCounts={4,4,4,3};
 // Tools that carry a "New" chip on their Home row for one release: WayRemove, WayNet, WayBSOD, WaySense.
@@ -35,7 +35,7 @@ inline constexpr std::array<Tool,18> tools={{
  {L"WayFix",L"Review and apply Windows repairs with undo.",L"..\\..\\Support\\X64\\WaymarkWayFix.exe",L"..\\..\\Support\\X86\\WaymarkWayFix.exe",122,0},
  {L"Windows Recovery",L"Repair unbootable Windows.",L"..\\..\\Support\\X64\\WaymarkWindowsRecovery.exe",L"..\\..\\Support\\X86\\WaymarkWindowsRecovery.exe",108,0},
  {L"All tools",L"Find every workspace tool and Windows shortcut.",L"",L"",116,Catalog},
- {L"Event Log",L"See what Windows recorded: crashes, disk and driver errors.",L"..\\..\\Workspace\\X64\\WaymarkJob.exe",L"..\\..\\Workspace\\X86\\WaymarkJob.exe",123,0,L"--page log"},
+ {L"WayLog",L"See what Windows recorded: crashes, disk and driver errors.",L"..\\..\\Workspace\\X64\\WaymarkJob.exe",L"..\\..\\Workspace\\X86\\WaymarkJob.exe",123,0,L"--page log"},
  {L"Preferences",L"Review workspace and tool settings.",L"..\\..\\Workspace\\X64\\WaymarkJob.exe",L"..\\..\\Workspace\\X86\\WaymarkJob.exe",112,0,L"--page preferences"},
  {L"WayDisk",L"Image, restore and clone disks.",L"..\\..\\Support\\X64\\WaymarkDiskImageClone.exe",L"..\\..\\Support\\X86\\WaymarkDiskImageClone.exe",107,0},
  {L"Drive Health",L"Check SMART health, temperature and errors on every drive.",L"..\\..\\Support\\X64\\WaymarkDiskImageClone.exe",L"..\\..\\Support\\X86\\WaymarkDiskImageClone.exe",124,0,L"--drive-health"},

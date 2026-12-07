@@ -11,6 +11,7 @@
 #include <cwctype>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -24,6 +25,14 @@
 #pragma comment(lib,"ole32.lib")   // CoTaskMemFree
 #pragma comment(lib,"uuid.lib")    // FOLDERID_ProgramData
 namespace fixes {
+constexpr size_t maxBackup=16u<<20;
+struct FileChange {
+ std::string before,installed;
+ BY_HANDLE_FILE_INFORMATION beforeVersion{},version{};
+ std::weak_ptr<FileChange> earlier;
+ FILE_BASIC_INFO metadata{};
+ bool existed=false;
+};
 enum class StepKind{RegistrySet,RegistryDelete,ServiceStartType,Command,FileAttributes,FileOp,ServiceControl};
 // ServiceControl: target = service name, value = stop | start. Waits up to 30 s (ruling R5) for the wanted state; a service already there is left alone.
 // FileOp copy: target = source file, extra = destination file (an existing destination is backed up first). data bit 1 = a missing source is skipped with a note; bit 2 = the destination takes the first free name (name, name-2, ...).
@@ -141,12 +150,129 @@ inline DWORD attrWrite(HANDLE h,DWORD attrs){FILE_BASIC_INFO info{};if(!GetFileI
 inline void attrClose(HANDLE h){CloseHandle(h);}
 inline bool fileExists(const std::wstring&p){return GetFileAttributesW(p.c_str())!=INVALID_FILE_ATTRIBUTES;}
 inline DWORD fileMove(const std::wstring&from,const std::wstring&to){return MoveFileExW(from.c_str(),to.c_str(),MOVEFILE_WRITE_THROUGH)?0:GetLastError();}
-inline DWORD fileWrite(const std::wstring&p,const std::string&data){HANDLE h=CreateFileW(p.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);if(h==INVALID_HANDLE_VALUE)return GetLastError();DWORD put=0;const bool ok=WriteFile(h,data.data(),DWORD(data.size()),&put,nullptr)&&put==data.size();const DWORD e=ok?0:GetLastError();CloseHandle(h);return e;}
 inline DWORD fileDelete(const std::wstring&p){return DeleteFileW(p.c_str())?0:GetLastError();}
-inline DWORD fileCopy(const std::wstring&from,const std::wstring&to){const auto cut=to.rfind(L'\\');if(cut!=std::wstring::npos)CreateDirectoryW(to.substr(0,cut).c_str(),nullptr);return CopyFileW(from.c_str(),to.c_str(),FALSE)?0:GetLastError();}
-// Reads a whole file into memory for the undo journal (nothing is ever copied to a temp folder). A file over `cap` bytes is refused with ERROR_FILE_TOO_LARGE.
-inline DWORD fileRead(const std::wstring&p,std::string&out,size_t cap){HANDLE h=CreateFileW(p.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);if(h==INVALID_HANDLE_VALUE)return GetLastError();
- LARGE_INTEGER sz{};DWORD e=0;if(!GetFileSizeEx(h,&sz))e=GetLastError();else if(sz.QuadPart<0||ULONGLONG(sz.QuadPart)>cap)e=ERROR_FILE_TOO_LARGE;else{out.assign(size_t(sz.QuadPart),'\0');DWORD got=0;if(sz.QuadPart&&(!ReadFile(h,out.data(),DWORD(sz.QuadPart),&got,nullptr)||got!=out.size()))e=GetLastError()?GetLastError():ERROR_READ_FAULT;}CloseHandle(h);return e;}
+inline DWORD readBytes(HANDLE handle,std::string& out,size_t cap){
+ LARGE_INTEGER size{};
+ if(!GetFileSizeEx(handle,&size))return GetLastError();
+ if(size.QuadPart<0||ULONGLONG(size.QuadPart)>cap)return ERROR_FILE_TOO_LARGE;
+ out.resize(size_t(size.QuadPart));DWORD got=0;
+ if(!out.empty()&&!ReadFile(handle,out.data(),DWORD(out.size()),&got,nullptr))return GetLastError();
+ return got==out.size()?0:ERROR_READ_FAULT;
+}
+inline DWORD fileRead(const std::wstring& path,std::string& out,size_t cap){
+ offline_windows::FileHandle input{CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+  FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+ BY_HANDLE_FILE_INFORMATION info{};
+ if(input.handle==INVALID_HANDLE_VALUE)return GetLastError();
+ if(!offline_windows::fileVersion(input.handle,info))return ERROR_INVALID_DATA;
+ return readBytes(input.handle,out,cap);
+}
+struct FileParent {
+ offline_windows::FileHandle directory{INVALID_HANDLE_VALUE};
+ std::wstring leaf,absolute;
+ explicit FileParent(const std::wstring& path){
+  const auto slash=path.rfind(L'\\');
+  if(slash==path.npos||slash+1==path.size())return;
+  const auto parent=path.substr(0,slash==2?3:slash);
+  leaf=path.substr(slash+1);
+  directory.handle=CreateFileW(parent.c_str(),FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE,
+   nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+  BY_HANDLE_FILE_INFORMATION info{};wchar_t finalPath[32768]{};
+  if(directory.handle==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(directory.handle,&info)||
+     !(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return;
+  const DWORD got=GetFinalPathNameByHandleW(directory.handle,finalPath,_countof(finalPath),FILE_NAME_NORMALIZED|VOLUME_NAME_GUID);
+  if(!got||got>=_countof(finalPath))return;
+  absolute.assign(finalPath,got);
+  if(absolute.back()!=L'\\')absolute+=L'\\';
+ }
+ HANDLE open()const{
+  return CreateFileW((absolute+leaf).c_str(),GENERIC_READ|DELETE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+   FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+ }
+};
+inline bool sameFile(const BY_HANDLE_FILE_INFORMATION& first,const BY_HANDLE_FILE_INFORMATION& second){
+ return first.dwVolumeSerialNumber==second.dwVolumeSerialNumber&&first.nFileIndexHigh==second.nFileIndexHigh&&
+  first.nFileIndexLow==second.nFileIndexLow;
+}
+inline DWORD publishFile(const FileParent& parent,HANDLE original,const std::string& data,const FILE_BASIC_INFO* metadata,
+                         BY_HANDLE_FILE_INFORMATION* installed){
+ DWORD volumeFlags=0,securitySize=0;
+ if(!GetVolumeInformationByHandleW(parent.directory.handle,nullptr,0,nullptr,nullptr,&volumeFlags,nullptr,0))return GetLastError();
+ std::vector<BYTE> security;
+ if(original!=INVALID_HANDLE_VALUE&&(volumeFlags&FILE_PERSISTENT_ACLS)){
+  GetKernelObjectSecurity(original,DACL_SECURITY_INFORMATION,nullptr,0,&securitySize);
+  if(!securitySize)return GetLastError();
+  security.resize(securitySize);
+  if(!GetKernelObjectSecurity(original,DACL_SECURITY_INFORMATION,security.data(),securitySize,&securitySize))return GetLastError();
+ }
+ SECURITY_ATTRIBUTES access{sizeof(access),security.data(),FALSE};
+ const auto path=parent.absolute+parent.leaf;
+ const auto temporary=journal::uniqueSibling(path,L".waymark-stage-");
+ if(temporary.empty())return ERROR_GEN_FAILURE;
+ offline_windows::FileHandle staged{CreateFileW(temporary.c_str(),GENERIC_READ|GENERIC_WRITE|DELETE,0,
+  security.empty()?nullptr:&access,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr)};
+ if(staged.handle==INVALID_HANDLE_VALUE)return GetLastError();
+ DWORD written=0,error=0;
+ if(!WriteFile(staged.handle,data.data(),DWORD(data.size()),&written,nullptr))error=GetLastError();
+ else if(written!=data.size())error=ERROR_WRITE_FAULT;
+ if(!error&&metadata){
+  FILE_BASIC_INFO attributes=*metadata;
+  attributes.FileAttributes&=FILE_ATTRIBUTE_READONLY|FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM|FILE_ATTRIBUTE_ARCHIVE|FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+  if(!SetFileInformationByHandle(staged.handle,FileBasicInfo,&attributes,sizeof(attributes)))error=GetLastError();
+ }
+ if(!error&&!FlushFileBuffers(staged.handle))error=GetLastError();
+ if(!error&&installed&&!offline_windows::fileVersion(staged.handle,*installed))error=ERROR_INVALID_DATA;
+ std::wstring saved;
+ if(!error&&original!=INVALID_HANDLE_VALUE){
+  BY_HANDLE_FILE_INFORMATION expected{},observed{};
+  if(!offline_windows::fileVersion(original,expected)||!offline_windows::fileVersion(path,observed)||
+     !sameFile(expected,observed))error=ERROR_REVISION_MISMATCH;
+  else if(expected.dwFileAttributes&FILE_ATTRIBUTE_READONLY)error=ERROR_ACCESS_DENIED;
+  else{
+   // Move the checked object by handle. A unique sibling retains the original if publication or rollback is interrupted.
+   saved=journal::uniqueSibling(path,L".waymark-saved-");
+   if(saved.empty())error=ERROR_GEN_FAILURE;
+   else if(!journal::renameFile(original,saved))error=GetLastError();
+  }
+ }
+ if(!error){
+  if(journal::renameFile(staged.handle,path)){
+   if(!saved.empty())journal::deleteFile(original);
+   return 0;
+  }
+  error=GetLastError();
+  // Restore the original only if the name is still free. A competing file leaves the original in its saved sibling.
+  if(!saved.empty())journal::renameFile(original,path);
+ }
+ journal::deleteFile(staged.handle);
+ return error?error:ERROR_WRITE_FAULT;
+}
+inline DWORD installFile(const std::wstring& path,const std::string& bytes,FileChange& change,bool createOnly){
+ const FileParent parent(path);
+ if(parent.absolute.empty())return ERROR_PATH_NOT_FOUND;
+ offline_windows::FileHandle current{parent.open()};
+ change.existed=current.handle!=INVALID_HANDLE_VALUE;
+ if(change.existed){
+  if(createOnly)return ERROR_FILE_EXISTS;
+  if(!offline_windows::fileVersion(current.handle,change.beforeVersion)||
+     !GetFileInformationByHandleEx(current.handle,FileBasicInfo,&change.metadata,sizeof(change.metadata)))return ERROR_INVALID_DATA;
+  if(const auto error=readBytes(current.handle,change.before,maxBackup))return error;
+ }else if(!journal::missing(GetLastError()))return GetLastError();
+ change.installed=bytes;
+ FILE_BASIC_INFO metadata=change.metadata;
+ metadata.LastWriteTime={};metadata.ChangeTime={};
+ return publishFile(parent,current.handle,bytes,change.existed?&metadata:nullptr,&change.version);
+}
+inline DWORD undoFile(const std::wstring& path,const FileChange& change,BY_HANDLE_FILE_INFORMATION* restored=nullptr){
+ const FileParent parent(path);
+ if(parent.absolute.empty())return ERROR_REVISION_MISMATCH;
+ offline_windows::FileHandle current{parent.open()};
+ BY_HANDLE_FILE_INFORMATION info{};std::string bytes;
+ if(!offline_windows::fileVersion(current.handle,info)||!sameFile(info,change.version)||
+    readBytes(current.handle,bytes,maxBackup)||bytes!=change.installed)return ERROR_REVISION_MISMATCH;
+ if(change.existed)return publishFile(parent,current.handle,change.before,&change.metadata,restored);
+ return journal::deleteFile(current.handle)?0:GetLastError();
+}
 // The folder an attribute walk starts in must be a plain folder: not a reparse point, and its real path must equal its long path (no junction, symlink, subst or mapped drive on the way).
 // A folder that does not exist is fine (nothing to walk). Same rule as WayClean's partState.
 inline bool rootOk(const std::wstring&dir){HANDLE h=CreateFileW(dir.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);if(h==INVALID_HANDLE_VALUE){const DWORD e=GetLastError();return e==ERROR_FILE_NOT_FOUND||e==ERROR_PATH_NOT_FOUND;}
@@ -197,7 +323,8 @@ inline DWORD&attrError(){static DWORD e=0;return e;}   // what attrList reports 
 inline HANDLE&attrGate(){static HANDLE h=nullptr;return h;}   // when set, attrList blocks on it (a test holds a folder walk open)
 inline HANDLE&regGate(){static HANDLE h=nullptr;return h;}   // when set, regSubkeys blocks on it (a test holds the 9006 scan open)
 inline std::map<std::wstring,std::wstring>&attributeRedirects(){static std::map<std::wstring,std::wstring> m;return m;} // parent swaps observed only when an item is opened after enumeration
-inline void reset(){desktopText().clear();runOutput().clear();assocNotices()=0;attributeRedirects().clear();attrGate()=nullptr;regGate()=nullptr;attrError()=0;keys().clear();services().clear();serviceStates().clear();dependents().clear();redirectedRoots().clear();anchorsTrusted()=true;profileText()=L"C:\\Profiles\\Test";hangingServices().clear();attrs().clear();files().clear();commands().clear();protectedServices().clear();displayModes().clear();displayCurrent().clear();displayApplies()=0;displayPersists()=0;failAt()=0;calls()=0;}
+inline std::map<std::wstring,DWORD>& fileIdentities(){static std::map<std::wstring,DWORD> values;return values;}
+inline void reset(){fileIdentities().clear();desktopText().clear();runOutput().clear();assocNotices()=0;attributeRedirects().clear();attrGate()=nullptr;regGate()=nullptr;attrError()=0;keys().clear();services().clear();serviceStates().clear();dependents().clear();redirectedRoots().clear();anchorsTrusted()=true;profileText()=L"C:\\Profiles\\Test";hangingServices().clear();attrs().clear();files().clear();commands().clear();protectedServices().clear();displayModes().clear();displayCurrent().clear();displayApplies()=0;displayPersists()=0;failAt()=0;calls()=0;}
 inline Val dword(DWORD d){return dwordVal(d);}
 inline bool fail(){++calls();return failAt()&&calls()==failAt();}
 inline bool under(const std::wstring&p,const std::wstring&dir){return p.size()>dir.size()&&p.compare(0,dir.size(),dir)==0&&p[dir.size()]==L'\\';}
@@ -222,9 +349,28 @@ inline DWORD attrWrite(HANDLE h,DWORD a){if(fail())return ERROR_ACCESS_DENIED;au
 inline void attrClose(HANDLE h){delete static_cast<std::wstring*>(h);}
 inline bool fileExists(const std::wstring&p){if(files().count(p))return true;for(auto&f:files())if(under(f.first,p))return true;return false;}
 inline DWORD fileMove(const std::wstring&from,const std::wstring&to){if(fail())return ERROR_ACCESS_DENIED;std::map<std::wstring,std::string> moved;for(auto it=files().begin();it!=files().end();){if(it->first==from||under(it->first,from)){moved[to+it->first.substr(from.size())]=it->second;it=files().erase(it);}else ++it;}files().insert(moved.begin(),moved.end());return moved.empty()?ERROR_FILE_NOT_FOUND:0;}
-inline DWORD fileWrite(const std::wstring&p,const std::string&data){if(fail())return ERROR_ACCESS_DENIED;files()[p]=data;return 0;}
+inline DWORD installFile(const std::wstring& path,const std::string& bytes,FileChange& change,bool createOnly){
+ const auto found=files().find(path);
+ if(found!=files().end()){
+  if(createOnly)return ERROR_FILE_EXISTS;
+  if(found->second.size()>maxBackup)return ERROR_FILE_TOO_LARGE;
+  change.existed=true;change.before=found->second;change.beforeVersion.nFileIndexLow=fileIdentities()[path];
+ }
+ if(fail())return ERROR_ACCESS_DENIED;
+ change.installed=bytes;change.version.nFileIndexLow=++fileIdentities()[path];files()[path]=bytes;
+ return 0;
+}
+inline DWORD undoFile(const std::wstring& path,const FileChange& change,BY_HANDLE_FILE_INFORMATION* restored=nullptr){
+ const auto found=files().find(path);
+ if(found==files().end()||found->second!=change.installed||fileIdentities()[path]!=change.version.nFileIndexLow)return ERROR_REVISION_MISMATCH;
+ if(fail())return ERROR_ACCESS_DENIED;
+ const auto identity=++fileIdentities()[path];
+ if(change.existed)found->second=change.before;
+ else files().erase(found);
+ if(restored)restored->nFileIndexLow=identity;
+ return 0;
+}
 inline DWORD fileDelete(const std::wstring&p){if(fail())return ERROR_ACCESS_DENIED;return files().erase(p)?0:ERROR_FILE_NOT_FOUND;}
-inline DWORD fileCopy(const std::wstring&from,const std::wstring&to){if(fail())return ERROR_ACCESS_DENIED;auto i=files().find(from);if(i==files().end())return ERROR_FILE_NOT_FOUND;files()[to]=i->second;return 0;}
 inline bool displayEnum(const std::wstring&device,DWORD index,DEVMODEW&dm){if(index==ENUM_CURRENT_SETTINGS){auto c=displayCurrent().find(device);if(c==displayCurrent().end())return false;dm=c->second;return true;}
  auto m=displayModes().find(device);if(m==displayModes().end()||index>=m->second.size())return false;dm=m->second[index];return true;}
 inline LONG displayChange(const std::wstring&device,DEVMODEW&dm,DWORD flags){auto m=displayModes().find(device);if(m==displayModes().end())return DISP_CHANGE_BADPARAM;++displayApplies();
@@ -260,10 +406,8 @@ inline DWORD fileClear(const std::wstring&dir){if(!safeDir(dir))return ERROR_INV
 #define FIX_SYS_ATTR_CLOSE FIX_SYS_NS::attrClose
 #define FIX_SYS_FILE_EXISTS FIX_SYS_NS::fileExists
 #define FIX_SYS_FILE_MOVE FIX_SYS_NS::fileMove
-#define FIX_SYS_FILE_WRITE FIX_SYS_NS::fileWrite
 #define FIX_SYS_FILE_DELETE FIX_SYS_NS::fileDelete
 #define FIX_SYS_FILE_CLEAR FIX_SYS_NS::fileClear
-#define FIX_SYS_FILE_COPY FIX_SYS_NS::fileCopy
 #define FIX_SYS_FILE_READ FIX_SYS_NS::fileRead
 #define FIX_SYS_ROOT_OK FIX_SYS_NS::rootOk
 #define FIX_SYS_DISPLAY_ENUM FIX_SYS_NS::displayEnum
@@ -445,13 +589,18 @@ inline Check checkFix(const Fix&f){Check c;
  if(judged)c.health=Health::Healthy;return c;}
 
 // ---- runner ----
-constexpr size_t maxBackup=16u<<20; // a file replaced by a write / copy step is kept in memory for Undo; a bigger one is refused (ERROR_FILE_TOO_LARGE)
 inline bool notFound(DWORD e){return e==ERROR_FILE_NOT_FOUND||e==ERROR_PATH_NOT_FOUND;}
 inline journal::Entry entry(const std::wstring&what,int kind,std::function<size_t()> revert=nullptr){journal::Entry e;e.what=what;e.note=L"WayFix";e.kind=kind;e.revert=std::move(revert);return e;}
 inline size_t putValue(const std::wstring&key,const std::wstring&name,bool had,const Val&old){const DWORD e=had?FIX_SYS_REG_SET(key,name,old):FIX_SYS_REG_DEL_VALUE(key,name);return e&&!notFound(e)?1:0;}
 // Runs one step. Reversible steps journal the previous state only after the change landed; a failed step leaves no entry.
 // A key under Classes is a file association: Explorer is told after it changes and after its Undo.
 inline bool association(const std::wstring&key){return key.find(L"\\Classes\\")!=std::wstring::npos;}
+// Remember the last journaled installation so Undo can hand its restored file identity to the earlier change.
+inline std::mutex& fileHistoryMutex(){static std::mutex mutex;return mutex;}
+inline std::map<std::wstring,std::weak_ptr<FileChange>>& fileHistory(){
+ static std::map<std::wstring,std::weak_ptr<FileChange>> history;
+ return history;
+}
 inline DWORD runStep(const Step&s,std::vector<journal::Entry>&session,std::vector<std::wstring>&notes,std::wstring*detail=nullptr){const std::wstring what=describe(s);const std::wstring t=nativePath(expand(s.target),isWow64());
  switch(s.kind){
  case StepKind::RegistrySet:{const Val nv=stepVal(s);Val old;const DWORD g=FIX_SYS_REG_GET(s.target,s.value,old);if(g&&!notFound(g))return g;const bool had=g==0;
@@ -493,16 +642,41 @@ inline DWORD runStep(const Step&s,std::vector<journal::Entry>&session,std::vecto
    // Windows usually rebuilds the folder (SoftwareDistribution, catroot2) once its service restarts: undo moves the rebuilt one aside, then puts the original back.
    session.push_back(entry(what,journal::Files,[=]{if(!FIX_SYS_FILE_EXISTS(t))return FIX_SYS_FILE_MOVE(to,t)?size_t(1):size_t(0);const auto dir=t.substr(0,t.rfind(L'\\')+1);const auto aside=dir+freeName(dir,t.substr(dir.size())+L".rebuilt");
     if(FIX_SYS_FILE_MOVE(t,aside))return size_t(1);if(FIX_SYS_FILE_MOVE(to,t)){FIX_SYS_FILE_MOVE(aside,t);return size_t(1);}return size_t(0);}));return 0;}
-  if(s.value==L"write"){int n=WideCharToMultiByte(CP_UTF8,0,s.extra.c_str(),int(s.extra.size()),nullptr,0,nullptr,nullptr);std::string data(size_t(n),'\0');WideCharToMultiByte(CP_UTF8,0,s.extra.c_str(),int(s.extra.size()),data.data(),n,nullptr,nullptr);
-   // The previous bytes are kept in memory inside the journal entry (never in a temp folder); undo writes them back, or deletes the file if it did not exist. A file over maxBackup is refused.
-   auto old=std::make_shared<std::string>();const bool had=FIX_SYS_FILE_EXISTS(t);if(had){const DWORD b=FIX_SYS_FILE_READ(t,*old,maxBackup);if(b)return b;}
-   // A write that fails part way has already emptied the file: put the previous bytes back before reporting the error.
-   const DWORD e=FIX_SYS_FILE_WRITE(t,data);if(e){if(had)FIX_SYS_FILE_WRITE(t,*old);return e;}
-   session.push_back(entry(what,journal::Files,[=]{const DWORD r=had?FIX_SYS_FILE_WRITE(t,*old):FIX_SYS_FILE_DELETE(t);return r&&!notFound(r)?size_t(1):size_t(0);}));return 0;}
-  if(s.value==L"copy"){const auto to=nativePath(copyTo(s),isWow64());if(!FIX_SYS_FILE_EXISTS(t)){if(!(s.data&1))return ERROR_FILE_NOT_FOUND;notes.push_back(L"skipped (missing): "+t.substr(t.rfind(L'\\')+1));return 0;}
-   auto old=std::make_shared<std::string>();const bool had=FIX_SYS_FILE_EXISTS(to);if(had){const DWORD b=FIX_SYS_FILE_READ(to,*old,maxBackup);if(b)return b;}
-   const DWORD e=FIX_SYS_FILE_COPY(t,to);if(e)return e;
-   session.push_back(entry(what,journal::Files,[=]{const DWORD r=had?FIX_SYS_FILE_WRITE(to,*old):FIX_SYS_FILE_DELETE(to);return r&&!notFound(r)?size_t(1):size_t(0);}));return 0;}
+  if(s.value==L"write"||s.value==L"copy"){
+   auto destination=t;std::string bytes;
+   if(s.value==L"copy"){
+    destination=nativePath(copyTo(s),isWow64());
+    const auto error=FIX_SYS_FILE_READ(t,bytes,maxBackup);
+    if(error){
+     if(!(s.data&1)||!notFound(error))return error;
+     notes.push_back(L"skipped (missing): "+t.substr(t.rfind(L'\\')+1));return 0;
+    }
+   }else{
+    const int count=WideCharToMultiByte(CP_UTF8,0,s.extra.data(),int(s.extra.size()),nullptr,0,nullptr,nullptr);
+    if(!count&&!s.extra.empty())return GetLastError();
+    bytes.resize(size_t(count));
+    if(count&&!WideCharToMultiByte(CP_UTF8,0,s.extra.data(),int(s.extra.size()),bytes.data(),count,nullptr,nullptr))return GetLastError();
+   }
+   auto change=std::make_shared<FileChange>();
+   std::lock_guard<std::mutex> guard(fileHistoryMutex());
+   auto& latest=fileHistory()[destination];
+   const DWORD error=FIX_SYS_NS::installFile(destination,bytes,*change,s.value==L"copy"&&(s.data&2));
+   if(error)return error;
+   if(auto prior=latest.lock();prior&&change->existed&&sys::sameFile(prior->version,change->beforeVersion)&&
+      prior->installed==change->before)change->earlier=prior;
+   latest=change;
+   session.push_back(entry(what,journal::Files,[destination,change]{
+    std::lock_guard<std::mutex> guard(fileHistoryMutex());
+    BY_HANDLE_FILE_INFORMATION restored{};
+    if(FIX_SYS_NS::undoFile(destination,*change,&restored))return size_t(1);
+    auto earlier=change->earlier.lock();
+    if(earlier)earlier->version=restored;
+    auto& latest=fileHistory()[destination];
+    if(latest.lock()==change)latest=earlier;
+    return size_t(0);
+   }));
+   return 0;
+  }
   if(s.value==L"deleteContents"){if(!safeDir(t))return ERROR_INVALID_PARAMETER;const DWORD e=FIX_SYS_FILE_CLEAR(t);session.push_back(entry(what,journal::Permanent));return e;}
   if(s.value==L"delete"){DWORD result=0;bool any=false;std::vector<std::wstring> dirs;const auto names=split(s.extra);
    for(auto&dir:split(s.target)){dirs.push_back(nativePath(expand(dir),isWow64()));if(!safeDir(dirs.back()))return ERROR_INVALID_PARAMETER;} // every folder and name is checked before anything is deleted

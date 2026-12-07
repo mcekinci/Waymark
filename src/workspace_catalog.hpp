@@ -21,7 +21,7 @@ inline constexpr Feature features[]={
  {3301,L"WayPrivacy",L"Waymark tools",L"Turn off ads and suggestions in Windows for this account, with undo.",15,nullptr,nullptr,false,nullptr,false},
  {3990,L"WayLate",L"Waymark tools",L"Measure system delays read-only (audio dropouts, network drops, micro-freezes) and see which driver causes them, with what to try.",16,nullptr,nullptr,false,nullptr,false},
  {3058,L"WayStart",L"Waymark tools",L"Review programs and services that start with Windows.",1,nullptr,nullptr,false,nullptr,false},
- {2839,L"Event Log",L"Workspace",L"See what Windows recorded in the last 7 days, in System events and App events, and save the list to a text file.",8,nullptr,nullptr,false,nullptr,false},
+ {2839,L"WayLog",L"Workspace",L"See what Windows recorded in the last 7 days, in System events and App events, and save the list to a text file.",8,nullptr,nullptr,false,nullptr,false},
  {3031,L"LCD Dead Pixel Test",L"Diagnostics",L"Choose a display and inspect it using full-screen solid colors.",-1,L"WaymarkHome.exe",L"WaymarkHome.exe",false,nullptr,false,false,L"--pixel-test"},
  {3227,L"Map Network Drive",L"System tools",L"Connect or disconnect network drives for this Windows session.",-1,L"WaymarkHome.exe",L"WaymarkHome.exe",false,nullptr,false,false,L"--network-drives"},
  {3100,L"Product Key Finder",L"Diagnostics",L"Read firmware and installed Windows keys for this PC. Keys are hidden until requested.",-1,L"WaymarkHome.exe",L"WaymarkHome.exe",false,nullptr,false,false,L"--product-keys"},

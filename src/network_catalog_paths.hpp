@@ -1,4 +1,5 @@
 ﻿#pragma once
+#include <cstdint>
 #include "portable_settings.hpp"
 #include <windows.h>
 #include <shlobj.h>
@@ -57,6 +58,13 @@ inline bool pe() {
 }
 inline bool shouldPrompt(bool inPe,bool online,bool hasCatalog,bool decided) {
  return !inPe&&online&&!hasCatalog&&!decided;
+}
+inline bool suppressFirstStart(const std::wstring& choice,std::int64_t now){
+ if(choice==L"never")return true;
+ if(choice.compare(0,6,L"retry:")!=0)return false;
+ wchar_t* end=nullptr;
+ const auto until=_wcstoi64(choice.c_str()+6,&end,10);
+ return end!=choice.c_str()+6&&!*end&&until>now&&until-now<=60*60*1000;
 }
 inline constexpr wchar_t section[]=L"NetworkDrivers", firstStart[]=L"FirstStart";
 inline std::wstring preference(const fs::path& path) {

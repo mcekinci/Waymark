@@ -18,6 +18,8 @@ struct MockFS:FileSystem {
  bool ReadDiskIdentity(const std::wstring&,DiskIdentity& id,std::wstring&)override{
   id={diskNumber,diskBytes,diskSerial};return !diskSerial.empty();
  }
+ BootCodeIdentity bootCode{L"fixture-volume",{2,4096,"fixture-serial"},11,1,512,2048,7,29};
+ bool ReadBootCodeIdentity(const std::wstring&,BootCodeIdentity& out)override{out=bootCode;return true;}
  bool mbrDisk=true;bool DiskOf(const std::wstring&,unsigned long& d,bool& m,std::wstring&)override{d=2;m=mbrDisk;return true;}
  std::set<std::wstring> directories={L"d:\\windows",L"e:\\repair\\windows",L"c:\\windows",L"y:\\"};
  std::set<std::wstring> missing,reparse,remote;std::wstring running=L"c:\\windows";
@@ -70,6 +72,9 @@ int main(){unsigned count=0,failed=0;auto check=[&](bool ok,const char* label){+
   check(!begin()&&files.data.count(store)&&!files.data.count(marker)&&!files.data.count(kept),
    "a failed marker publication leaves the live BCD as it was");
   files.failPublish=false;
+  check(journal::publishBcdMarker(files,store,kept)=="fixture-partition"&&
+   files.data.count(store)&&!files.data.count(kept),"marker publication precedes the first rename");
+  check(recover(BcdDecision::Inspect)==BcdResult::Cleared&&files.data.at(store)=="original","restart after marker alone keeps the live store");
   check(begin()&&files.locked&&!files.data.count(store)&&files.data.count(kept),"rebuild persists its journal before moving the original BCD");
   files.locked=false;
   files.partition="different-partition";
@@ -183,6 +188,17 @@ int main(){unsigned count=0,failed=0;auto check=[&](bool ok,const char* label){+
   check(!BuildMbr2Gpt(fs,LR"(C:\Windows)",LR"(C:\Windows\System32)",true,c,err),"the running Windows is never converted");fs.pe=false;}
  {fs.pe=false;check(!BuildBootCode(fs,LR"(D:\Windows)",LR"(S:\)",LR"(C:\Windows\System32)",c,err),"boot code repair blocked outside WinPE");fs.pe=true;
   check(BuildBootCode(fs,LR"(D:\Windows)",LR"(S:\)",LR"(C:\Windows\System32)",c,err)&&c.tool==LR"(C:\Windows\System32\bootsect.exe)"&&c.arguments==std::vector<std::wstring>({L"/nt60",L"S:",L"/mbr"}),"MBR boot code is rewritten for the active partition only (bootsect /nt60 S: /mbr)");
+  const auto saved=fs.bootCode;
+  unsigned reads=0,starts=0;
+  auto attempt=[&](const BootCodeIdentity& current){
+   if(!RecheckBootCode(c.bootCode,[&](BootCodeIdentity& out){++reads;out=current;return true;},err))return;
+   ++starts;
+  };
+  auto changed=saved;changed.volume=L"other-volume";attempt(changed);
+  changed=saved;changed.disk.serial="reused number";attempt(changed);
+  changed=saved;changed.offset+=512;attempt(changed);
+  check(reads==3&&!starts&&err.find(L"was not started")!=err.npos,"changed mapping, physical disk, and extent block Bootsect");
+  attempt(saved);check(starts==1,"reviewed Bootsect identity permits launch");
   fs.partitionOK=false;check(!BuildBootCode(fs,LR"(D:\Windows)",LR"(S:\)",LR"(C:\Windows\System32)",c,err),"boot code needs the active MBR partition of the same disk");fs.partitionOK=true;
   fs.missing.insert(LR"(c:\windows\system32\bootsect.exe)");check(!BuildBootCode(fs,LR"(D:\Windows)",LR"(S:\)",LR"(C:\Windows\System32)",c,err),"bootsect must exist");fs.missing.clear();
   const std::wstring store=L"Windows Boot Manager\r\n--------------------\r\nidentifier              {9dea862c-5cdd-4e70-acc1-f32b344d4795}\r\ndevice                  partition=S:\r\ndefault                 {aaaa}\r\n\r\n"

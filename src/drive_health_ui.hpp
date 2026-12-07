@@ -15,12 +15,16 @@ namespace drive_health_ui {
 using drive_health::Drive;
 inline std::function<std::vector<Drive>()> collect; // test seam: the host or a fixture supplies the drives
 inline bool(*elevated)()=ui::elevated;
-enum {BannerId=4,SaveId=101,CopyId=102,RefreshId=103,CardId=300,ResultMessage=WM_APP+1,GlideTimer=21,CaptionTimer=22,ExitTimer=23,HotplugTimer=24};
-struct State {HWND heading=nullptr,subtitle=nullptr,banner=nullptr,save=nullptr,copy=nullptr,refresh=nullptr;std::vector<HWND> cards;std::vector<Drive> drives,incoming;std::wstring error,incomingError;std::thread worker;
- bool admin=false,read=false,closing=false,gliding=false;int bannerLevel=0,scroll=0,content=0,view=0,glide=0;std::wstring bannerText=L"Reading drives...";home::Wheel wheel;};
+enum {BannerId=4,SaveId=101,CopyId=102,RefreshId=103,FullSerialId=104,CardId=300,ResultMessage=WM_APP+1,GlideTimer=21,CaptionTimer=22,ExitTimer=23,HotplugTimer=24};
+struct State {HWND heading=nullptr,subtitle=nullptr,banner=nullptr,save=nullptr,copy=nullptr,refresh=nullptr,fullSerial=nullptr;std::vector<HWND> cards;std::vector<Drive> drives,incoming;std::wstring error,incomingError;std::thread worker;
+ unsigned routeVolume=0;bool admin=false,read=false,closing=false,gliding=false;int bannerLevel=0,scroll=0,content=0,view=0,glide=0;std::wstring bannerText=L"Reading drives...";home::Wheel wheel;};
 inline State* state(HWND w){return reinterpret_cast<State*>(GetWindowLongPtrW(w,GWLP_USERDATA));}
-inline std::wstring computer(){wchar_t n[MAX_COMPUTERNAME_LENGTH+1]{};DWORD c=MAX_COMPUTERNAME_LENGTH+1;return GetComputerNameW(n,&c)?n:L"PC";}
-inline std::wstring report(const State&s){SYSTEMTIME t{};GetLocalTime(&t);wchar_t stamp[32]{};swprintf_s(stamp,L"%04u-%02u-%02u %02u:%02u",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute);return drive_health::reportText(s.drives,s.admin,computer(),stamp);}
+inline std::wstring reportFilename(const SYSTEMTIME& time){
+ wchar_t name[64]{};
+ swprintf_s(name,L"Waymark-drive-health-%04u%02u%02u.txt",time.wYear,time.wMonth,time.wDay);
+ return name;
+}
+inline std::wstring report(const State&s){SYSTEMTIME t{};GetLocalTime(&t);wchar_t stamp[32]{};swprintf_s(stamp,L"%04u-%02u-%02u %02u:%02u",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute);return drive_health::reportText(s.drives,s.admin,stamp,SendMessageW(s.fullSerial,BM_GETCHECK,0,0)==BST_CHECKED);}
 inline bool copyText(HWND w,const std::wstring&t){bool open=false;for(int i=0;i<20&&!(open=OpenClipboard(w)!=FALSE);++i)Sleep(25);if(!open)return false;EmptyClipboard();bool ok=false;if(HGLOBAL g=GlobalAlloc(GMEM_MOVEABLE,(t.size()+1)*sizeof(wchar_t))){if(void*p=GlobalLock(g)){memcpy(p,t.c_str(),(t.size()+1)*sizeof(wchar_t));GlobalUnlock(g);ok=SetClipboardData(CF_UNICODETEXT,g)!=nullptr;}if(!ok)GlobalFree(g);}CloseClipboard();return ok;}
 // The banner names every drive to replace; without administrator rights (or a token Windows refuses) no drive can answer, so that comes first.
 inline void judge(State&s){size_t good=0,partial=0,denied=0;std::wstring replace;const Drive*watch=nullptr;for(auto&d:s.drives){partial+=d.health.reason==drive_health::noAtaStatus;denied+=d.health.reason==drive_health::needsAdmin;good+=d.health.level==0;if(d.health.level==2)replace+=(replace.empty()?L"":L", ")+d.name;if(d.health.level==1&&!watch)watch=&d;}
@@ -36,12 +40,29 @@ inline void judge(State&s){size_t good=0,partial=0,denied=0;std::wstring replace
 // Six figures in one row, or two rows of three when narrow; a drive that returned no health data shows only its reason.
 inline int cardHeight(int,const Drive&d){return drive_health::hasFigures(d.health)?262:120;} // two rows of three tiles beside the ring, then the reason
 inline void layout(HWND w,State&s){RECT r{};GetClientRect(w,&r);const int width=MulDiv(r.right,96,int(ui::dpi));
- s.view=MulDiv(r.bottom,96,int(ui::dpi));s.content=164;for(size_t i=0;i<s.cards.size();++i)s.content+=cardHeight(width,s.drives[i])+12;s.scroll=std::clamp(s.scroll,0,std::max(0,s.content-s.view));
+ s.view=MulDiv(r.bottom,96,int(ui::dpi));s.content=194;for(size_t i=0;i<s.cards.size();++i)s.content+=cardHeight(width,s.drives[i])+12;s.scroll=std::clamp(s.scroll,0,std::max(0,s.content-s.view));
  SCROLLINFO si{sizeof(si),SIF_RANGE|SIF_PAGE|SIF_POS,0,s.content-1,UINT(s.view),s.scroll,0};SetScrollInfo(w,SB_VERT,&si,TRUE);const int y=-s.scroll;
  ui::place(ui::brandControl,24,16+y,40,40);int x=width-24;for(HWND b:{s.refresh,s.copy,s.save}){const int bw=ui::fitButton(b);x-=bw;ui::place(b,x,14+y,bw,34);x-=8;}
- ui::place(s.heading,80,14+y,std::max(40,x-80),36);ui::place(s.subtitle,80,52+y,width-104,22);ui::place(s.banner,24,88+y,width-48,44);
- int top=152;for(size_t i=0;i<s.cards.size();++i){const int h=cardHeight(width,s.drives[i]);ui::place(s.cards[i],24,top+y,width-48,h);top+=h+12;}ui::laidOut(w);}
+ ui::place(s.heading,80,14+y,std::max(40,x-80),36);ui::place(s.subtitle,80,52+y,width-104,22);ui::place(s.fullSerial,24,82+y,width-48,26);ui::place(s.banner,24,118+y,width-48,44);
+ int top=182;for(size_t i=0;i<s.cards.size();++i){const int h=cardHeight(width,s.drives[i]);ui::place(s.cards[i],24,top+y,width-48,h);top+=h+12;}ui::laidOut(w);}
 inline void scrollTo(HWND w,State&s,int next){next=std::clamp(next,0,std::max(0,s.content-s.view));if(next==s.scroll)return;const int from=s.scroll;s.scroll=next;ui::scrollPage(w,from,next);SCROLLINFO si{sizeof(si),SIF_POS};si.nPos=next;SetScrollInfo(w,SB_VERT,&si,TRUE);}
+inline void selectVolume(HWND w,State& s){
+ if(!s.routeVolume)return;
+ const wchar_t letter=static_cast<wchar_t>(L'A'+s.routeVolume-1);
+ for(std::size_t i=0;i<s.drives.size();++i){
+  const auto& mounts=s.drives[i].mounts;
+  for(std::size_t at=0;at+1<mounts.size();++at){
+   if((at&&iswalnum(mounts[at-1]))||towupper(mounts[at])!=letter||mounts[at+1]!=L':')continue;
+   int top=182;
+   for(std::size_t j=0;j<i;++j)top+=cardHeight(0,s.drives[j])+12;
+   scrollTo(w,s,top-118);
+   s.bannerText=std::wstring(L"Selected volume ")+letter+L": on "+s.drives[i].name+L". "+s.bannerText;
+   SetWindowTextW(s.banner,s.bannerText.c_str());InvalidateRect(s.banner,nullptr,FALSE);
+   s.routeVolume=0;return;
+  }
+ }
+ s.routeVolume=0;
+}
 inline void show(HWND w,State&s){for(HWND c:s.cards)DestroyWindow(c);s.cards.clear();judge(s);SetWindowTextW(s.banner,s.bannerText.c_str());InvalidateRect(s.banner,nullptr,FALSE);
  for(size_t i=0;i<s.drives.size();++i)s.cards.push_back(CreateWindowExW(0,L"STATIC",drive_health::driveBlock(s.drives[i]).c_str(),WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,w,(HMENU)(INT_PTR)(CardId+i),GetModuleHandleW(nullptr),nullptr));
  EnableWindow(s.save,s.read);EnableWindow(s.copy,s.read);layout(w,s);}
@@ -83,7 +104,7 @@ inline void drawCard(DRAWITEMSTRUCT*p,const Drive&d){ui::buffered(p,[&](DRAWITEM
  RECT why{left,r.top+ui::d(figures.empty()?70:78)+int((figures.size()+columns-1)/columns)*(tileH+ui::d(8)),r.right-pad,r.bottom-ui::d(10)};SelectObject(dc,ui::body);SetTextColor(dc,ui::ink);
  DrawTextW(dc,d.health.reason.c_str(),-1,&why,DT_LEFT|DT_WORDBREAK|DT_END_ELLIPSIS|DT_NOPREFIX|DT_EDITCONTROL);SelectObject(dc,old);});}
 inline void flashCaption(HWND w,HWND b,const wchar_t*text){SetWindowTextW(b,text);InvalidateRect(b,nullptr,FALSE);SetTimer(w,CaptionTimer,2000,nullptr);}
-inline void save(HWND w,State&s){SYSTEMTIME t{};GetLocalTime(&t);wchar_t path[32768]{};swprintf_s(path,L"Waymark-drive-health-%s-%04u%02u%02u.txt",computer().c_str(),t.wYear,t.wMonth,t.wDay);
+inline void save(HWND w,State&s){SYSTEMTIME t{};GetLocalTime(&t);wchar_t path[32768]{};wcscpy_s(path,reportFilename(t).c_str());
  OPENFILENAMEW o{sizeof(o)};o.hwndOwner=w;o.lpstrFile=path;o.nMaxFile=32768;o.lpstrFilter=L"Text report (*.txt)\0*.txt\0\0";o.lpstrDefExt=L"txt";o.Flags=OFN_EXPLORER|OFN_PATHMUSTEXIST|OFN_OVERWRITEPROMPT|OFN_NOCHANGEDIR;if(!GetSaveFileNameW(&o))return;
  if(atomic_text_save::save(path,report(s)))flashCaption(w,s.save,L"Saved");else{const std::wstring why=L"Windows error "+std::to_wstring(GetLastError())+L". Choose another folder or drive.";ui::notify(w,L"Drive Health",L"The report could not be saved.",why.c_str(),TD_ERROR_ICON);}}
 inline LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){auto s=state(w);
@@ -91,7 +112,10 @@ inline LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){auto s=state(w);
  if(LRESULT painted=0;ui::paintSurface(w,m,painted))return painted;
  switch(m){
  case WM_CREATE:ui::init(w);ui::surface(w);ui::brand(w,124); /* its own icon, not WayDisk's */s->admin=elevated();s->heading=ui::canvasText(w,L"Drive Health",1,ui::title);s->subtitle=ui::canvasText(w,L"Health as each drive reports it. Read-only: nothing is written to any disk.",2);ui::secondary(s->subtitle);
-  s->save=ui::button(w,L"Save report...",SaveId);s->copy=ui::button(w,L"Copy report",CopyId);s->refresh=ui::button(w,L"Refresh",RefreshId,true);s->banner=CreateWindowW(L"STATIC",s->bannerText.c_str(),WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,w,(HMENU)BannerId,nullptr,nullptr);
+  s->save=ui::button(w,L"Save report...",SaveId);s->copy=ui::button(w,L"Copy report",CopyId);s->refresh=ui::button(w,L"Refresh",RefreshId,true);s->fullSerial=CreateWindowW(L"BUTTON",L"Include full serial numbers",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,w,(HMENU)FullSerialId,nullptr,nullptr);
+  ui::toggle(s->fullSerial);
+  SendMessageW(s->fullSerial,WM_SETFONT,WPARAM(ui::body),FALSE);
+  s->banner=CreateWindowW(L"STATIC",s->bannerText.c_str(),WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,w,(HMENU)BannerId,nullptr,nullptr);
   show(w,*s);refresh(w,*s);return 0;
  case WM_SIZE:if(s&&s->banner)layout(w,*s);return 0;
  case WM_GETMINMAXINFO:reinterpret_cast<MINMAXINFO*>(b)->ptMinTrackSize={ui::d(680),ui::d(440)};return 0;
@@ -104,10 +128,11 @@ inline LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){auto s=state(w);
  case WM_TIMER:if(a==HotplugTimer){if(s->worker.joinable())return 0; /* a read is running: the timer fires again, so a drive plugged in mid-scan is still picked up */KillTimer(w,HotplugTimer);SendMessageW(w,WM_COMMAND,MAKEWPARAM(RefreshId,BN_CLICKED),0);return 0;}if(a==ExitTimer)ExitProcess(0); // read-only tool: a bridge that never answers must not leave a hidden process behind
   if(a==GlideTimer){const int before=s->scroll;scrollTo(w,*s,ui::glideStep(s->scroll,s->glide));if(s->scroll==s->glide||s->scroll==before){KillTimer(w,GlideTimer);s->gliding=false;}return 0;}
   if(a==CaptionTimer){KillTimer(w,CaptionTimer);SetWindowTextW(s->save,L"Save report...");SetWindowTextW(s->copy,L"Copy report");InvalidateRect(s->save,nullptr,FALSE);InvalidateRect(s->copy,nullptr,FALSE);return 0;}break;
- case ResultMessage:if(s->worker.joinable())s->worker.join();if(s->closing){DestroyWindow(w);return 0;}s->drives=std::move(s->incoming);s->error=std::move(s->incomingError);s->read=true;show(w,*s);EnableWindow(s->refresh,TRUE);if(!GetFocus()||GetFocus()==w)SetFocus(s->refresh);return 0;
+ case ResultMessage:if(s->worker.joinable())s->worker.join();if(s->closing){DestroyWindow(w);return 0;}s->drives=std::move(s->incoming);s->error=std::move(s->incomingError);s->read=true;show(w,*s);selectVolume(w,*s);EnableWindow(s->refresh,TRUE);if(!GetFocus()||GetFocus()==w)SetFocus(s->refresh);return 0;
  case WM_COMMAND:if(HIWORD(a)!=BN_CLICKED)break;if(LOWORD(a)==RefreshId){refresh(w,*s);return 0;}if(!s->read)break;
   if(LOWORD(a)==CopyId){if(copyText(w,report(*s)))flashCaption(w,s->copy,L"Copied");else ui::notify(w,L"Drive Health",L"Could not open the clipboard.",L"Another program is using it. Try again.");return 0;}
   if(LOWORD(a)==SaveId){save(w,*s);return 0;}break;
+ case WM_NOTIFY:{LRESULT result=0;if(ui::customDraw(b,result))return result;break;}
  case WM_CTLCOLORSTATIC:return ui::color(reinterpret_cast<HDC>(a),reinterpret_cast<HWND>(b));
  case WM_DRAWITEM:{auto p=reinterpret_cast<DRAWITEMSTRUCT*>(b);if(p->CtlID==BannerId){ui::buffered(p,[&](DRAWITEMSTRUCT*q){ui::banner(q->hDC,q->rcItem,s->bannerLevel,s->bannerText,ui::highContrast?GetSysColor(COLOR_WINDOW):ui::ground);});return TRUE;}
   if(p->CtlType==ODT_STATIC&&p->CtlID>=CardId&&p->CtlID-CardId<s->drives.size()){drawCard(p,s->drives[p->CtlID-CardId]);return TRUE;}if(ui::drawButton(b))return TRUE;break;}
@@ -119,7 +144,7 @@ inline LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){auto s=state(w);
 inline bool key(HWND w,WPARAM vk){const bool arrows=!GetFocus()||GetFocus()==w;const int code=vk==VK_PRIOR?SB_PAGEUP:vk==VK_NEXT?SB_PAGEDOWN:vk==VK_HOME?SB_TOP:vk==VK_END?SB_BOTTOM:arrows&&vk==VK_UP?SB_LINEUP:arrows&&vk==VK_DOWN?SB_LINEDOWN:-1;if(code<0)return false;SendMessageW(w,WM_VSCROLL,code,0);return true;}
 inline HWND create(HINSTANCE instance,State&s){WNDCLASSW c{};c.hInstance=instance;c.lpfnWndProc=proc;c.lpszClassName=L"Waymark.DriveHealth";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);if(!RegisterClassW(&c)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return nullptr;
  HWND w=CreateWindowExW(WS_EX_COMPOSITED,c.lpszClassName,L"Waymark - Drive Health",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN|WS_VSCROLL,CW_USEDEFAULT,CW_USEDEFAULT,900,720,nullptr,nullptr,instance,&s);if(w)ui::initialSize(w,900,720);return w;}
-inline int run(HINSTANCE instance,int show){if(FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE)))return 1;struct Apartment {~Apartment(){CoUninitialize();}} apartment; // Save dialog
- INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES};InitCommonControlsEx(&controls);State s;HWND w=create(instance,s);if(!w)return 1;ShowWindow(w,show);
+inline int run(HINSTANCE instance,int show,unsigned volume=0){if(FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE)))return 1;struct Apartment {~Apartment(){CoUninitialize();}} apartment; // Save dialog
+ INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES};InitCommonControlsEx(&controls);State s;s.routeVolume=volume;HWND w=create(instance,s);if(!w)return 1;ShowWindow(w,show);
  MSG m{};while(GetMessageW(&m,nullptr,0,0)>0){if(m.message==WM_KEYDOWN&&m.wParam==VK_F5){SendMessageW(w,WM_COMMAND,MAKEWPARAM(RefreshId,BN_CLICKED),0);continue;}if(m.message==WM_KEYDOWN&&key(w,m.wParam))continue;if(!IsDialogMessageW(w,&m)){TranslateMessage(&m);DispatchMessageW(&m);}}return int(m.wParam);}
 }

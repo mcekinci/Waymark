@@ -8,6 +8,7 @@
 #include <vector>
 #include <cstdio>
 #include "native_ui.hpp"
+#include "checked_tool_launch.hpp"
 #include "home_model.hpp"
 #include "pe_keyboard.hpp"
 #include "hive_chooser.hpp"
@@ -118,10 +119,21 @@ static void frontAfterNetworkManager(HWND w){static int checks=0,after=-1;HWND m
  SetWindowPos(w,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);SetWindowPos(w,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE);
  HWND top=GetForegroundWindow();const DWORD theirs=top?GetWindowThreadProcessId(top,nullptr):0,ours=GetCurrentThreadId();const bool attach=theirs&&theirs!=ours&&AttachThreadInput(theirs,ours,TRUE);SetForegroundWindow(w);if(attach)AttachThreadInput(theirs,ours,FALSE);
  if(GetForegroundWindow()!=w)SwitchToThisWindow(w,TRUE);} // WinPE refused the request (seen in the VM): switch the way Alt+Tab does
-static void launch(HWND w,int i,const wchar_t* args=nullptr){if(!pe||i<0||i>=ToolCount||!tools[i].path)return;auto path=root()+tools[i].path;std::wstring line=L"\""+path+L"\"",dir=path.substr(0,path.find_last_of(L'\\'));if(args)line+=std::wstring(L" ")+args;
- if(i==CrashTool&&!args)for(const auto& found:hive_chooser::find(L"SYSTEM")){const auto dumps=found.windows+L"\\Minidump";const DWORD a=GetFileAttributesW(dumps.c_str());if(a!=INVALID_FILE_ATTRIBUTES&&(a&FILE_ATTRIBUTE_DIRECTORY)){line+=L" --windows \""+found.windows+L"\"";break;}}
-STARTUPINFOW s{sizeof(s)};PROCESS_INFORMATION p{};if(CreateProcessW(path.c_str(),line.data(),nullptr,nullptr,FALSE,0,nullptr,dir.c_str(),&s,&p)){toolLaunched=true;CloseHandle(p.hThread);CloseHandle(p.hProcess);return;}DWORD error=GetLastError();const std::wstring instruction=L"Could not open "+std::wstring(tools[i].name)+L".",message=L"Windows error "+std::to_wstring(error)+L". Check that the complete Waymark PE payload is present.";
- ui::notify(w,L"Recovery Hub",instruction.c_str(),message.c_str(),TD_ERROR_ICON);}
+static void launch(HWND w,int i,const wchar_t* args=nullptr){
+ if(!pe||i<0||i>=ToolCount||!tools[i].path)return;
+ const auto path=root()+tools[i].path;
+ std::wstring parameters=args?args:L"";
+ if(i==CrashTool&&!args)for(const auto& found:hive_chooser::find(L"SYSTEM")){
+  const auto dumps=found.windows+L"\\Minidump";const DWORD a=GetFileAttributesW(dumps.c_str());
+  if(a!=INVALID_FILE_ATTRIBUTES&&(a&FILE_ATTRIBUTE_DIRECTORY)){parameters=L"--windows \""+found.windows+L"\"";break;}
+ }
+ const auto error=checked_tools::start(checked_tools::root(),path,parameters.c_str());
+ if(!error){toolLaunched=true;return;}
+ const std::wstring name=tools[i].name,instruction=L"Could not open "+name+L".";
+ const auto message=error==ERROR_INVALID_IMAGE_HASH?checked_tools::blocked(name):
+    L"Windows error "+std::to_wstring(error)+L". Check that the complete Waymark PE payload is present.";
+ ui::notify(w,L"Recovery Hub",instruction.c_str(),message.c_str(),TD_ERROR_ICON);
+}
 static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::paintSurface(w,m,painted))return painted;switch(m){
  case WM_CREATE:{ui::init(w);ui::surface(w);pe=inPE();if(pe)SetTimer(w,22,2000,nullptr);heading=ui::text(w,L"Recovery Hub",1,ui::title);subtitle=ui::text(w,L"Recovery tools for offline Windows.",2);ui::secondary(subtitle);SetPropW(heading,L"WaymarkCanvas",(HANDLE)1);SetPropW(subtitle,L"WaymarkCanvas",(HANDLE)1);groups[0]=ui::text(w,L"Browse and inspect",10,ui::section,SS_OWNERDRAW);groups[1]=ui::text(w,L"Restore access and recover",11,ui::section,SS_OWNERDRAW);int missing=0;for(int i=0;i<ToolCount;++i){buttons[i]=ui::button(w,tools[i].name,100+i);ui::tile(buttons[i],ui::icon(tools[i].icon,40),tools[i].description);const bool supported=tools[i].path!=nullptr;const bool present=supported&&exists(root()+tools[i].path);missing+=supported&&!present;ui::tileState(buttons[i],!supported?L"Unavailable on ARM64":!present?L"Files missing":pe?L"Ready":L"Opens in PE",supported&&!present?2:present&&pe?1:0);EnableWindow(buttons[i],present&&pe);}
  noticeText=!pe?L"Preview outside Windows PE. The tools open only inside Waymark PE.":missing?std::to_wstring(missing)+(missing==1?L" tool is":L" tools are")+L" missing files. Copy the complete Waymark PE payload.":L"";noticeLevel=pe?2:0;notice=CreateWindowW(L"STATIC",noticeText.c_str(),WS_CHILD|(noticeText.empty()?0:WS_VISIBLE)|SS_OWNERDRAW,0,0,1,1,w,(HMENU)4,nullptr,nullptr);footer=ui::text(w,L"Save recovered files and reports to another drive. X: is temporary.",3,ui::captionFont);ui::secondary(footer);strip=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW|SS_NOTIFY,0,0,1,1,w,(HMENU)12,nullptr,nullptr);readFacts();

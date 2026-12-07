@@ -13,12 +13,13 @@ os.environ['WAYMARK_PACKED_STAGE'] = str(packed)
 sys.path.insert(0, str(suite / 'tools'))
 import build_fast_payload as pack
 from sign_files import sign
+from launch_catalog import seal, windows_launchers, windows_targets
 
 def run(command, **options):
     if Path(command[0]).name.lower() == 'cmd.exe':
         generated = Path(command[-1])
         lines = generated.read_text().splitlines()
-        start = next(i for i, line in enumerate(lines) if line.startswith('call "') and line.endswith('" amd64 >nul'))
+        start = next(i for i, line in enumerate(lines) if line == r'call tools\vcvars.cmd amd64 >nul')
         if 'COMPACT_EXTERNAL_PAYLOAD' not in '\n'.join(lines[start:]):
             raise ValueError('Cannot isolate the external payload build')
         generated.write_text('\n'.join(lines[:start] + ['exit /b %errorlevel%', '']))
@@ -33,6 +34,7 @@ previous_network = next(
 )
 shutil.copytree(previous_network, packed / 'group-2', dirs_exist_ok=True)
 sys.argv.append('--incremental')
+seal(stage / 'Runtime', required=windows_targets(), launchers=windows_launchers(), verify=True)
 pack.main()
 expected = json.loads((stage / 'payload-manifest.json').read_text(encoding='utf-8'))
 actual = json.loads((packed / 'payload-manifest.json').read_text(encoding='utf-8'))

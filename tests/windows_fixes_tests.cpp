@@ -3,7 +3,14 @@
 #ifndef WINDOWS_FIXES_INERT
 #define WINDOWS_FIXES_INERT
 #endif
+#include <windows.h>
+static BOOL WINAPI fixtureWrite(HANDLE,const void*,DWORD,LPDWORD,LPOVERLAPPED);
+static BOOL WINAPI fixtureSetFileInfo(HANDLE,FILE_INFO_BY_HANDLE_CLASS,LPVOID,DWORD);
+#define WriteFile fixtureWrite
+#define SetFileInformationByHandle fixtureSetFileInfo
 #include "../src/windows_fixes_core.hpp"
+#undef SetFileInformationByHandle
+#undef WriteFile
 #include <cstdio>
 using namespace fixes;
 static int failures=0,checks=0;
@@ -295,7 +302,18 @@ static void renameTwiceUsesNextFreeName(){fresh();const auto sd=sysPath(L"%Syste
 static void hostsBackupNeverOverwritten(){fresh();const auto hosts=sysPath(L"%SystemRoot%\\System32\\drivers\\etc\\hosts");fake::files()[hosts]="one";const auto*f=findP(9008);std::vector<journal::Entry> s;
  CHECK(run(*f,s).ok&&fake::files()[hosts+L".waymark-backup"]=="one");fake::files()[hosts]="two";
  CHECK(has(review({f}),L"hosts.waymark-backup-2")&&run(*f,s).ok&&fake::files()[hosts+L".waymark-backup"]=="one"&&fake::files()[hosts+L".waymark-backup-2"]=="two");
- for(auto it=s.rbegin();it!=s.rend();++it)CHECK(journal::undo(*it)==0);CHECK(fake::files()[hosts]=="one"&&fake::files().count(hosts+L".waymark-backup-2")==0);}
+ CHECK(journal::undo(s.back())==0&&fake::files()[hosts]=="two");
+ CHECK(journal::undo(s[s.size()-2])==0&&!fake::files().count(hosts+L".waymark-backup-2"));
+ CHECK(journal::undo(s[1])!=0&&fake::files()[hosts]=="two"&&!s[1].undone);}
+
+static void successiveFileUndo(){
+ fresh();const std::wstring path=L"C:\\Fake\\hosts.txt";fake::files()[path]="original";
+ Fix first{9071,L"Write",L"",{{StepKind::FileOp,path,L"write",0,L"first"}}},second{9072,L"Write",L"",{{StepKind::FileOp,path,L"write",0,L"second"}}};
+ std::vector<journal::Entry> earlier,later;
+ CHECK(run(first,earlier).ok&&run(second,later).ok&&fake::files()[path]=="second");
+ CHECK(journal::undo(later.back())==0&&fake::files()[path]=="first");
+ CHECK(journal::undo(earlier.back())==0&&fake::files()[path]=="original");
+}
 
 static void hostsResetWithNoHostsFile(){fresh();const auto hosts=sysPath(L"%SystemRoot%\\System32\\drivers\\etc\\hosts");const auto*f=findP(9008);std::vector<journal::Entry> s;
  const auto o=run(*f,s);CHECK(o.ok&&o.notes.size()==1&&o.notes[0]==L"skipped (missing): hosts"&&fake::files().count(hosts)==1&&fake::files().count(hosts+L".waymark-backup")==0&&s.size()==1);
@@ -368,10 +386,124 @@ static void userFoldersIgnoreEnvironment(){fresh();const wchar_t*names[]={L"USER
  CHECK(run(*f,s,1).ok&&fake::attrs()[L"C:\\Evil\\Desktop\\a.txt"]==FILE_ATTRIBUTE_HIDDEN&&fake::attrs()[L"C:\\Evil\\Microsoft\\Windows\\Start Menu\\b.txt"]==FILE_ATTRIBUTE_HIDDEN&&fake::attrs()[L"C:\\Profiles\\Test\\Desktop\\a.txt"]==FILE_ATTRIBUTE_NORMAL&&fake::attrs()[L"C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\c.txt"]==FILE_ATTRIBUTE_NORMAL); // the real folders are still cleared
  for(int i=0;i<3;++i)SetEnvironmentVariableW(names[i],had[i]&&had[i]<512?old[i]:nullptr);}
 
+// Interpose only at the Win32 calls so the fixture follows native staging, rename and cleanup.
+static bool shortFileWrite=false;
+static unsigned shortFileWrites=0;
+static BOOL WINAPI fixtureWrite(HANDLE file,const void* bytes,DWORD count,LPDWORD written,LPOVERLAPPED io){
+ if(shortFileWrite&&count){
+  ++shortFileWrites;
+  return WriteFile(file,bytes,count-1,written,io);
+ }
+ return WriteFile(file,bytes,count,written,io);
+}
+static std::wstring publishPath;
+static std::function<bool()> beforeFilePublish;
+static BOOL WINAPI fixtureSetFileInfo(HANDLE file,FILE_INFO_BY_HANDLE_CLASS kind,LPVOID data,DWORD size){
+ if(beforeFilePublish&&(kind==FileRenameInfo||kind==FileRenameInfoEx)){
+  const auto info=static_cast<const FILE_RENAME_INFO*>(data);
+  if(publishPath==std::wstring(info->FileName,info->FileNameLength/sizeof(wchar_t))){
+   const auto act=std::exchange(beforeFilePublish,{});
+   if(!act()){SetLastError(ERROR_WRITE_FAULT);return FALSE;}
+  }
+ }
+ return SetFileInformationByHandle(file,kind,data,size);
+}
+static std::vector<std::wstring> fileSiblings(const std::wstring& path,const wchar_t* suffix){
+ std::vector<std::wstring> out;WIN32_FIND_DATAW data{};
+ const auto found=FindFirstFileW((path+suffix+L"*").c_str(),&data);
+ if(found==INVALID_HANDLE_VALUE)return out;
+ const auto directory=path.substr(0,path.rfind(L'\\')+1);
+ do{out.push_back(directory+data.cFileName);}while(FindNextFileW(found,&data));
+ FindClose(found);return out;
+}
 // ---- final fix wave ----
 // The old bytes of a replaced file stay in the journal entry (memory): nothing is written to a temp folder, Undo works from memory, and a file over the cap is refused.
+static void fileUndoOnScratch(){
+ wchar_t folder[MAX_PATH]{},path[MAX_PATH]{};
+ if(!GetTempPathW(_countof(folder),folder)||!GetTempFileNameW(folder,L"wmf",0,path)){CHECK(false);return;}
+ FileChange initial,edit;
+ CHECK(sys::installFile(path,"old",initial,false)==0);
+ CHECK(sys::installFile(path,"new",edit,false)==0);
+ std::string bytes;
+ CHECK(sys::fileRead(path,bytes,maxBackup)==0&&bytes=="new");
+ CHECK(sys::undoFile(path,edit)==0);
+ CHECK(sys::fileRead(path,bytes,maxBackup)==0&&bytes=="old");
+
+ CHECK(sys::installFile(path,"new",edit,false)==0);
+ {
+  // Simulate an editor's last-moment save at the real publication call.
+  const sys::FileParent parent(path);
+  publishPath=parent.absolute+parent.leaf;
+ }
+ const auto rivalPath=std::wstring(path)+L".editor";
+ beforeFilePublish=[&]{
+  FileChange rival;
+  const auto result=sys::installFile(rivalPath,"editor's save",rival,true);
+  CHECK(result==0);
+  offline_windows::FileHandle handle{CreateFileW(rivalPath.c_str(),DELETE,FILE_SHARE_READ|FILE_SHARE_DELETE,
+   nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+  auto rename=registry_restore::renameInfo(publishPath);
+  reinterpret_cast<FILE_RENAME_INFO*>(rename.data())->Flags=FILE_RENAME_FLAG_REPLACE_IF_EXISTS|FILE_RENAME_FLAG_POSIX_SEMANTICS;
+  CHECK(handle.handle!=INVALID_HANDLE_VALUE&&SetFileInformationByHandle(handle.handle,FileRenameInfoEx,rename.data(),DWORD(rename.size())));
+  return true;
+ };
+ CHECK(sys::undoFile(path,edit)!=0&&!beforeFilePublish);
+ beforeFilePublish={};
+ CHECK(sys::fileRead(path,bytes,maxBackup)==0&&bytes=="editor's save");
+ CHECK(fileSiblings(path,L".waymark-stage-").empty());
+ const auto saved=fileSiblings(path,L".waymark-saved-");
+ CHECK(saved.size()==1&&sys::fileRead(saved.front(),bytes,maxBackup)==0&&bytes=="new");
+ for(const auto& sibling:saved)DeleteFileW(sibling.c_str());
+ DeleteFileW(rivalPath.c_str());
+ DeleteFileW(path);
+ FileChange created;
+ CHECK(sys::installFile(path,"created",created,true)==0);
+ CHECK(sys::undoFile(path,created)==0&&GetFileAttributesW(path)==INVALID_FILE_ATTRIBUTES);
+ DeleteFileW(path);
+}
+static void guardedFilePublication(){
+ fresh();
+ const std::wstring path=L"C:\\Fake\\hosts.txt";fake::files()[path]="old";
+ Fix fix{9071,L"Write",L"",{{StepKind::FileOp,path,L"write",0,L"new"}}};
+ std::vector<journal::Entry> session;
+ fake::failAt()=1;
+ CHECK(!run(fix,session).ok&&session.empty()&&fake::files()[path]=="old");
+ fake::failAt()=0;CHECK(run(fix,session).ok);
+ fake::failAt()=fake::calls()+1;
+ CHECK(journal::undo(session.back())!=0&&!session.back().undone&&fake::files()[path]=="new");
+ fake::failAt()=0;CHECK(journal::undo(session.back())==0&&fake::files()[path]=="old");
+
+ wchar_t folder[MAX_PATH]{},scratch[MAX_PATH]{};
+ if(!GetTempPathW(_countof(folder),folder)||!GetTempFileNameW(folder,L"wmf",0,scratch)){CHECK(false);return;}
+ FileChange initial,failed;
+ CHECK(sys::installFile(scratch,"native old",initial,false)==0);
+ shortFileWrites=0;
+ shortFileWrite=true;
+ const auto writeError=sys::installFile(scratch,"native new",failed,false);
+ shortFileWrite=false;
+ std::string bytes;
+ CHECK(shortFileWrites==1&&writeError==ERROR_WRITE_FAULT);
+ CHECK(sys::fileRead(scratch,bytes,maxBackup)==0&&bytes=="native old");
+ CHECK(fileSiblings(scratch,L".waymark-stage-").empty()&&fileSiblings(scratch,L".waymark-saved-").empty());
+
+ {
+  const sys::FileParent parent(scratch);
+  publishPath=parent.absolute+parent.leaf;
+ }
+ beforeFilePublish=[]{return false;};
+ CHECK(sys::installFile(scratch,"native new",failed,false)==ERROR_WRITE_FAULT&&!beforeFilePublish);
+ beforeFilePublish={};
+ CHECK(sys::fileRead(scratch,bytes,maxBackup)==0&&bytes=="native old");
+ CHECK(fileSiblings(scratch,L".waymark-stage-").empty()&&fileSiblings(scratch,L".waymark-saved-").empty());
+ DeleteFileW(scratch);
+}
 static void undoBackupLivesInMemory(){fresh();const std::wstring p=L"C:\\Fake\\hosts.txt";fake::files()[p]="old";Fix f{9070,L"Write",L"",{{StepKind::FileOp,p,L"write",0,L"new"}}};std::vector<journal::Entry> session;
- CHECK(run(f,session).ok&&fake::files().size()==1&&fake::files()[p]=="new");fake::files()[p]="edited by someone";CHECK(journal::undo(session[0])==0&&fake::files()[p]=="old"&&fake::files().size()==1);
+ CHECK(run(f,session).ok&&fake::files().size()==1&&fake::files()[p]=="new");fake::files()[p]="edited by someone";CHECK(journal::undo(session[0])!=0&&!session[0].undone&&fake::files()[p]=="edited by someone");
+ fake::files()[p]="new";++fake::fileIdentities()[p];
+ CHECK(journal::undo(session[0])!=0&&fake::files()[p]=="new");
+ fake::files().erase(p);CHECK(journal::undo(session[0])!=0&&!fake::files().count(p));
+ CHECK(run(f,session).ok);fake::files()[p]="edited after creation";
+ CHECK(journal::undo(session.back())!=0&&fake::files()[p]=="edited after creation");
  fresh();fake::files()[p]=std::string(maxBackup+1,'x');session.clear();const auto o=run(f,session);
  CHECK(!o.ok&&o.error==ERROR_FILE_TOO_LARGE&&fake::files()[p].size()==maxBackup+1&&session.empty()&&fake::files().size()==1); // refused, file untouched, no disk copy
  fake::files()[p]=std::string(maxBackup,'x');CHECK(run(f,session).ok&&fake::files()[p]=="new");
@@ -462,7 +594,7 @@ static void undoRefusesChangedRegistryValue(){fresh();
  fake::keys()[key][name]=dwordVal(7);
  CHECK(journal::undo(session[0])==0&&regDword(key,name)==4);
 }
-int main(){undoRefusesChangedRegistryValue();desktopFollowsKnownFolder();associationsKeepUserChoice();commandFailureKeepsOutput();attributeContainmentUsesNormalizedBoundaries();attributeParentSwapIsRefused();undoBackupLivesInMemory();expandIsStrict();attributeWalkRefusesRedirectedRoot();startThatStaysStoppedFails();commandsUseFullPaths();userFoldersIgnoreEnvironment();nativePathNeedsLeftBoundary();pendingServiceIsPolled();reviewWarnsOfRunningDependents();reviewSaysMissingHostsCopyIsSkipped();windowsFolderIgnoresEnvironment();ffsRowsMatchChecklist();combinationsConcatenate();filterScanFindsInvalid();filterScanIgnoresCaseAndAutocheck();noInvalidFiltersCannotRun();hostsResetBacksUpThenWrites();renameTwiceUsesNextFreeName();hostsBackupNeverOverwritten();hostsResetWithNoHostsFile();spoolerCleanupStopsDeletesStarts();restartNeededFlagged();noLeaveOutItems();
+int main(){successiveFileUndo();fileUndoOnScratch();guardedFilePublication();undoRefusesChangedRegistryValue();desktopFollowsKnownFolder();associationsKeepUserChoice();commandFailureKeepsOutput();attributeContainmentUsesNormalizedBoundaries();attributeParentSwapIsRefused();undoBackupLivesInMemory();expandIsStrict();attributeWalkRefusesRedirectedRoot();startThatStaysStoppedFails();commandsUseFullPaths();userFoldersIgnoreEnvironment();nativePathNeedsLeftBoundary();pendingServiceIsPolled();reviewWarnsOfRunningDependents();reviewSaysMissingHostsCopyIsSkipped();windowsFolderIgnoresEnvironment();ffsRowsMatchChecklist();combinationsConcatenate();filterScanFindsInvalid();filterScanIgnoresCaseAndAutocheck();noInvalidFiltersCannotRun();hostsResetBacksUpThenWrites();renameTwiceUsesNextFreeName();hostsBackupNeverOverwritten();hostsResetWithNoHostsFile();spoolerCleanupStopsDeletesStarts();restartNeededFlagged();noLeaveOutItems();
  catalogMatchesChecklist();reviewNamesEveryChange();runJournalsBeforeChange();failureStopsAndUndoesOnlyRun();commandMarkedPermanent();benchLogLine();optionalStepsSkippedUnlessChosen();affectedCountAndAttributeUndo();hiddenSubfoldersAreUnhidden();undoRestoresEveryKind();protectedServiceIsSkippedNotFailed();fileWriteUndoUsesBackupCopy();nativePathMapsSystem32WhenWow64();quotedSystem32CommandMapped();deleteValidatesAllDirsFirst();deleteRefusesUnsafeTargets();reviewListsFilesThatWouldChange();
  presetsExact();unsupportedRefusedBeforeChange();revertsWithoutInput();keepCancels();keepPersists();
  stopThenStartUndo();stopTimeoutStopsTheFix();renameUndoAfterRebuild();failedStepStillRestartsServices();alreadyStoppedRecordsNothing();missingServiceSkippedWithNote();copyStepUndo();subkeysFromFake();

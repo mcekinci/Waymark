@@ -79,7 +79,7 @@ def main():
 setlocal
 cd /d "%~dp0\..\.."
 call tools\release\build-identity.cmd
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x86 >nul
+call tools\vcvars.cmd x86 >nul
 if errorlevel 1 exit /b 1
 rc /nologo /fo build\FastPacked\payload.res build\FastPacked\payload.rc
 if errorlevel 1 exit /b 1
@@ -100,7 +100,7 @@ if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /wd4191 /DCOMPACT_TEST /DFAST_FILES %WAYMARK_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\files-test.obj" /Fe"build\FastPacked\files-extract-test.exe" src\fast_bootstrap.cpp build\FastPacked\files-payload.res /link /subsystem:console /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'"
 if errorlevel 1 exit /b 1
 :build-pe
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" amd64 >nul
+call tools\vcvars.cmd amd64 >nul
 if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /wd4191 /DCOMPACT_EXTERNAL_PAYLOAD %WAYMARK_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\pe.obj" /Fe"build\FastPacked\Waymark-PE-x64.exe" src\fast_bootstrap.cpp build\FastPacked\pe.res /link /subsystem:windows /manifest:no /dynamicbase /nxcompat
 if errorlevel 1 exit /b 1
@@ -111,6 +111,8 @@ exit /b %errorlevel%
   cmd=cmd.split('\n:build-pe\n', 1)[0]+'\nexit /b 0\n'
  cmd=cmd.replace(r'build\FastPacked', 'build'+chr(92)+OUT.name)
  (OUT/'build.cmd').write_text(cmd);subprocess.run(['cmd.exe','/d','/c',str(OUT/'build.cmd')],cwd=HERE,check=True)
+ from launch_catalog import seal_bootstrap
+ seal_bootstrap(OUT/'Waymark.exe')
  report={'runtime_files':len(records),'bytes':sum(r['bytes'] for r in records),'identity':identity}
  report['groups']=[{'name':n,'files':len(part),'bytes':sum(p.stat().st_size for p in part),'cabinet_bytes':cab.stat().st_size} for n,part,cab in zip(names,sets,cabs)]
  (OUT/'build-report.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))

@@ -25,7 +25,9 @@ Set-Location $suite
 function Step($name, [scriptblock]$body) { "== $name"; & $body; "   ok: $name" }
 function Py($script, [string[]]$more, $log) { Run python (@("`"$here\$script`"") + $more) $log }
 # PowerShell 5.1 breaks quoted paths passed to "cmd /c" directly; Start-Process hands cmd /s the line unchanged.
-function Batch($script, [string[]]$arguments, $log) { $line = '/s /c ""' + $script + '" ' + (($arguments | ForEach-Object { '"' + $_ + '"' }) -join ' ') + '"'; $p = Start-Process cmd.exe -ArgumentList $line -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"; $p.ExitCode }
+# Wait for cmd itself, not its whole process tree: Start-Process -Wait also waits for Visual Studio's lingering vctip.exe.
+# ($p.Handle is read first so ExitCode stays available after the wait.)
+function Batch($script, [string[]]$arguments, $log) { $line = '/s /c ""' + $script + '" ' + (($arguments | ForEach-Object { '"' + $_ + '"' }) -join ' ') + '"'; $p = Start-Process cmd.exe -ArgumentList $line -NoNewWindow -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"; $null = $p.Handle; $p.WaitForExit(); $p.ExitCode }
 function CmdStep($script, [string[]]$arguments, $log) { $code = Batch $script $arguments $log; if ($code -ne 0) { Get-Content $log, "$log.err" -Tail 5; throw "failed ($code): $script $arguments" } }
 
 python "$here\check-7zip.py"; if ($LASTEXITCODE -ne 0) { throw '7-Zip version check failed' }
@@ -51,7 +53,7 @@ Step 'rebuilt programs carry the version' {
 Step 'WayMon build' {
   $ui = (Resolve-Path "$suite\Apps\startup-process\process-ui").Path
   # run.cmd uses %1 inside quoted paths, so its plain arguments go unquoted (Batch would quote them).
-  $runUi = { param($arguments, $log) $p = Start-Process cmd.exe -ArgumentList ('/s /c ""' + "$ui\run.cmd" + '" ' + $arguments + '"') -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"; if ($p.ExitCode -ne 0) { Get-Content $log, "$log.err" -Tail 5; throw "failed ($($p.ExitCode)): run.cmd $arguments" } }
+  $runUi = { param($arguments, $log) $p = Start-Process cmd.exe -ArgumentList ('/s /c ""' + "$ui\run.cmd" + '" ' + $arguments + '"') -NoNewWindow -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"; $null = $p.Handle; $p.WaitForExit(); if ($p.ExitCode -ne 0) { Get-Content $log, "$log.err" -Tail 5; throw "failed ($($p.ExitCode)): run.cmd $arguments" } }
   foreach ($a in 'amd64', 'x86') { & $runUi "$a worker" "$work\waymon-worker-$a.log" }
   foreach ($a in 'amd64', 'x86') { & $runUi $a "$work\waymon-$a.log"; if ((Select-String -Path "$work\waymon-$a.log" -Pattern '^PASS').Count -lt 18) { throw "WayMon suites $a incomplete (see $work\waymon-$a.log)" } }
 }

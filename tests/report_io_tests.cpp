@@ -42,6 +42,12 @@ int main(){namespace fs=std::filesystem;wchar_t tmp[32768]{};GetTempPathW(32768,
  ok=ok&&report_privacy::redact(LR"(C:)" LR"(\Users\; C:\UsersBackup\Fixture; \\?\C:)" LR"(\Users\Test\x)")==
         LR"(C:)" LR"(\Users\; C:\UsersBackup\Fixture; %USERPROFILE%\x)";
  ok=ok&&recovery_report::save(external,privateText)&&report_io::Tail(external)==shareText;
+ const std::vector<std::wstring> known={LR"(D:\Profiles\Ada)",LR"(D:\Profiles\Ada\Nested)"};
+ ok=ok&&report_privacy::redact(LR"("D:/profiles/ada/file"; D:\Profiles\Ada2\x; \\?\D:\Profiles\Ada\Nested\a)",known)==
+        LR"("%USERPROFILE%/file"; D:\Profiles\Ada2\x; %USERPROFILE%\a)";
+ ok=ok&&report_privacy::redact(LR"(C:)" LR"(\Users\Smith, Alice\a; C:)" LR"(\Users\A;B (QA)\b; "C:)" LR"(\Users\Smith, Alice")")==
+        LR"(%USERPROFILE%\a; %USERPROFILE%\b; "%USERPROFILE%")";
+ ok=ok&&report_privacy::forDestination(external,LR"(D:\Profiles\Ada\one, two)",privateRoot,known)==LR"(%USERPROFILE%\one, two)";
  const auto privateLog=recovery_report::detailPrefix(external,privateRoot);
  ok=ok&&privateLog==(root/L"Waymark"/L"Logs"/L"Recovery"/L"export.txt").wstring();
  ok=ok&&recovery_report::prepareDetails(privateLog,privateRoot)&&report_privacy::isLocal(privateLog,privateRoot);

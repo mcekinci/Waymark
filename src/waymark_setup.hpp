@@ -30,23 +30,23 @@ static std::wstring known(REFKNOWNFOLDERID id){PWSTR p=nullptr;std::wstring out;
 static bool UnderProgramFiles(const std::wstring&p){wchar_t w[MAX_PATH]{};std::vector<std::wstring> roots{known(FOLDERID_ProgramFiles),known(FOLDERID_ProgramFilesX86)};
  if(GetEnvironmentVariableW(L"ProgramW6432",w,MAX_PATH))roots.push_back(w);
  for(auto&r:roots)if(!r.empty()&&p.size()>r.size()&&p[r.size()]==L'\\'&&!_wcsnicmp(p.c_str(),r.c_str(),r.size()))return true;return false;}
-// An existing folder is only taken over when it is empty or holds an earlier Waymark install (its file list).
-static bool EmptyOrWaymark(const std::wstring&p,const std::wstring&listName){if(GetFileAttributesW((p+L"\\"+listName).c_str())!=INVALID_FILE_ATTRIBUTES)return true;
- WIN32_FIND_DATAW d{};HANDLE f=FindFirstFileW((p+L"\\*").c_str(),&d);if(f==INVALID_HANDLE_VALUE)return true;bool empty=true;
- do{if(wcscmp(d.cFileName,L".")&&wcscmp(d.cFileName,L"..")){empty=false;break;}}while(FindNextFileW(f,&d));FindClose(f);return empty;}
 // Owner Administrators; SYSTEM and Administrators full control; Users read and run; nothing inherited from the drive.
 static bool Protect(const std::wstring&p){PSECURITY_DESCRIPTOR sd=nullptr;if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",SDDL_REVISION_1,&sd,nullptr))return false;
  PSID owner=nullptr;BOOL ownerDefault=FALSE,present=FALSE,daclDefault=FALSE;PACL dacl=nullptr;DWORD e=ERROR_INVALID_SECURITY_DESCR;
  if(GetSecurityDescriptorOwner(sd,&owner,&ownerDefault)&&GetSecurityDescriptorDacl(sd,&present,&dacl,&daclDefault)&&present)
   e=SetNamedSecurityInfoW(const_cast<wchar_t*>(p.c_str()),SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,owner,nullptr,dacl,nullptr);
  LocalFree(sd);return e==ERROR_SUCCESS;}
+// An existing folder is only taken over when it is empty or holds an earlier Waymark install (its file list).
+static bool EmptyOrWaymark(const std::wstring&p,const std::wstring&listName){if(GetFileAttributesW((p+L"\\"+listName).c_str())!=INVALID_FILE_ATTRIBUTES)return true;
+ WIN32_FIND_DATAW d{};HANDLE f=FindFirstFileW((p+L"\\*").c_str(),&d);if(f==INVALID_HANDLE_VALUE)return true;bool empty=true;
+ do{if(wcscmp(d.cFileName,L".")&&wcscmp(d.cFileName,L"..")){empty=false;break;}}while(FindNextFileW(f,&d));FindClose(f);return empty;}
 // --test-root keeps everything (files, Apps & features entry, shortcuts) inside a test folder and this user's registry.
 static HKEY registryRoot(){return testRoot.empty()?HKEY_LOCAL_MACHINE:HKEY_CURRENT_USER;}
 static std::wstring registryKey(){return testRoot.empty()?L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Waymark":
  L"Software\\Waymark\\SetupTest\\Uninstall\\Waymark-"+std::to_wstring(std::hash<std::wstring>{}(testRoot));}
 static REGSAM view(){return testRoot.empty()&&native==2?KEY_WOW64_64KEY:0;}
 enum class RegistrationOwner { Missing, Here, Elsewhere, Unknown };
-static RegistrationOwner registrationOwner(){
+static RegistrationOwner registeredFolder(std::wstring& recorded){
  HKEY key{};
  const auto opened=RegOpenKeyExW(registryRoot(),registryKey().c_str(),0,KEY_QUERY_VALUE|view(),&key);
  if(install_plan::absent(opened))return RegistrationOwner::Missing;
@@ -56,8 +56,15 @@ static RegistrationOwner registrationOwner(){
  const auto read=RegGetValueW(key,nullptr,L"InstallLocation",RRF_RT_REG_SZ,nullptr,folder,&bytes);
  RegCloseKey(key);
  if(read!=ERROR_SUCCESS)return RegistrationOwner::Unknown;
- const auto recorded=CleanFolder(folder);
- if(recorded.empty())return RegistrationOwner::Unknown;
+ recorded=CleanFolder(folder);
+ if(recorded.size()<4||recorded[1]!=L':'||recorded[2]!=L'\\'||checked_tools::fullPath(recorded)!=recorded)
+  return RegistrationOwner::Unknown;
+ return RegistrationOwner::Here;
+}
+static RegistrationOwner registrationOwner(){
+ std::wstring recorded;
+ const auto state=registeredFolder(recorded);
+ if(state!=RegistrationOwner::Here)return state;
  if(CompareStringOrdinal(recorded.c_str(),-1,root.c_str(),-1,TRUE)==CSTR_EQUAL)return RegistrationOwner::Here;
  const auto id=[](const std::wstring& path,FILE_ID_INFO& info){
   const HANDLE folderHandle=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
@@ -75,8 +82,10 @@ static RegistrationOwner registrationOwner(){
 static bool canRegisterHere(){
  switch(registrationOwner()){
  case RegistrationOwner::Missing:case RegistrationOwner::Here:return true;
- case RegistrationOwner::Elsewhere:
-  note=L"Waymark is registered in another folder. Use its current folder or uninstall it from Apps & features first.";break;
+ case RegistrationOwner::Elsewhere:{
+  std::wstring recorded;
+  registeredFolder(recorded);
+  note=L"Waymark is registered in "+recorded+L". Use that folder or uninstall Waymark from Apps & features first.";break;}
  case RegistrationOwner::Unknown:
   note=L"Setup could not check Waymark's Apps & features entry. Repair or remove the existing entry before trying again.";break;
  }
@@ -84,7 +93,70 @@ static bool canRegisterHere(){
 }
 static std::wstring startMenu(){const auto programs=known(FOLDERID_CommonPrograms);return !testRoot.empty()?testRoot+L"-StartMenu\\Waymark":programs.empty()?L"":programs+L"\\Waymark";}
 static std::wstring desktop(){return testRoot.empty()?known(FOLDERID_PublicDesktop):testRoot+L"-Desktop";}
-static std::wstring defaultRoot(){if(!testRoot.empty())return testRoot;wchar_t p[MAX_PATH]{};if(native==2&&GetEnvironmentVariableW(L"ProgramW6432",p,MAX_PATH))return std::wstring(p)+L"\\Waymark";return known(FOLDERID_ProgramFiles)+L"\\Waymark";}
+static std::wstring defaultRoot(){
+ if(!testRoot.empty())return testRoot;
+ auto programFiles=native==2?known(FOLDERID_ProgramFilesX64):known(FOLDERID_ProgramFiles);
+ if(programFiles.empty()&&native==2){
+  wchar_t path[MAX_PATH]{};
+  DWORD bytes=sizeof(path);
+  if(RegGetValueW(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\Windows\\CurrentVersion",L"ProgramFilesDir",
+      RRF_RT_REG_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,path,&bytes)==ERROR_SUCCESS)programFiles=path;
+ }
+ return programFiles.empty()?std::wstring():programFiles+L"\\Waymark";
+}
+static bool fixtureMayWrite(){
+#ifdef FAST_UI_TEST
+ return !testRoot.empty();
+#else
+ if(testRoot.empty())return false;
+ HANDLE raw=nullptr;
+ if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&raw))return false;
+ secure_launch::Handle token(raw);
+ TOKEN_ELEVATION elevation{};DWORD bytes=0;
+ return GetTokenInformation(raw,TokenElevation,&elevation,sizeof(elevation),&bytes)&&!elevation.TokenIsElevated;
+#endif
+}
+static bool protectedInstall(const std::wstring& path,secure_launch::DirectoryChain& held,bool create=false){
+ if(fixtureMayWrite())return (!create||Directory(path))&&held.open(path);
+ if(path.size()<4||GetDriveTypeW(path.substr(0,3).c_str())!=DRIVE_FIXED)return false;
+ if(held.open(path,READ_CONTROL))return secure_launch::protectedChain(held);
+ if(!create||install_plan::entry(path)!=install_plan::Entry::Missing)return false;
+ const auto edge=path.find_last_of(L'\\');
+ const auto parent=path.substr(0,edge==2?3:edge);
+ secure_launch::DirectoryChain ancestors;
+ if(!ancestors.open(parent,READ_CONTROL))return false;
+ for(const auto& component:ancestors.parents)
+  if(!secure_launch::protectedObject(component.value,false))return false;
+ return secure_launch::createProtectedDirectory(path)&&held.open(path,READ_CONTROL)&&
+        secure_launch::protectedChain(held);
+}
+static bool protectedContents(const std::wstring& path){
+ WIN32_FIND_DATAW entry{};
+ HANDLE search=FindFirstFileW((path+L"\\*").c_str(),&entry);
+ if(search==INVALID_HANDLE_VALUE)return GetLastError()==ERROR_FILE_NOT_FOUND;
+ bool safe=true;
+ do{
+  if(!wcscmp(entry.cFileName,L".")||!wcscmp(entry.cFileName,L".."))continue;
+  if(entry.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT){safe=false;break;}
+  const auto child=path+L"\\"+entry.cFileName;
+  const bool directory=(entry.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
+  auto file=directory?secure_launch::DirectoryChain::openDirectory(child,READ_CONTROL):
+      secure_launch::Handle(CreateFileW(child.c_str(),READ_CONTROL,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                         nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+  safe=file&&secure_launch::protectedObject(file.value,true,directory)&&
+       (!directory||protectedContents(child));
+ }while(safe&&FindNextFileW(search,&entry));
+ safe=safe&&GetLastError()==ERROR_NO_MORE_FILES;
+ FindClose(search);
+ return safe;
+}
+/* Holds the install folder; safe says whether it and every folder above it are protected. An unprotected folder is held as it is. */
+static bool holdInstall(const std::wstring& path,secure_launch::DirectoryChain& held,bool create,bool& safe){
+ safe=protectedInstall(path,held,create)&&(fixtureMayWrite()||protectedContents(path));
+ if(safe)return true;
+ held=secure_launch::DirectoryChain();
+ return (!create||Directory(path))&&held.open(path);
+}
 static const wchar_t*target(const install_plan::Shortcut&s){return native==1?s.x86:s.x64;}
 static bool checked(HWND box){return SendMessageW(box,BM_GETCHECK,0,0)==BST_CHECKED;}
 static bool link(const std::wstring&file,const std::wstring&to,const std::wstring&about){IShellLinkW*l=nullptr;if(FAILED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&l))))return false;
@@ -184,16 +256,29 @@ static bool Install(bool shortcuts,bool onDesktop){
  if(native==3){note=L"Waymark runs on x64 and x86 Windows. This PC has an ARM processor.";return false;}
  wchar_t full[MAX_PATH]{};
  const auto length=GetFullPathNameW(root.c_str(),MAX_PATH,full,nullptr);
- if(root.size()<4||root.size()>120||root[1]!=L':'||root[2]!=L'\\'||!length||length>=MAX_PATH||root!=full){
+ if(root.size()<4||(testRoot.empty()&&root.size()>120)||root[1]!=L':'||root[2]!=L'\\'||!length||length>=MAX_PATH||root!=full){
   note=L"Choose a folder on a local drive, with a path of at most 120 characters.";return false;
  }
  const SetupLock lock;
  if(!lock.acquired()){note=L"Close the other Waymark Setup or uninstaller, then try again.";return false;}
  if(!canRegisterHere())return false;
- if(!Directory(root)){note=L"The install folder could not be opened or created. Choose another folder or check its permissions.";return false;}
- if(testRoot.empty()&&!UnderProgramFiles(root)){
-  if(!EmptyOrWaymark(root,install_plan::fileList)&&install_plan::entry(install_plan::workPath(root))!=install_plan::Entry::Directory){note=L"The install folder already holds other files. Choose a new or empty folder, or Program Files.";return false;}
-  if(!Protect(root)){note=L"Setup could not limit who can change the install folder. Choose another folder, or Program Files.";return false;}}
+ secure_launch::DirectoryChain held;
+ bool safe=false;
+ if(!holdInstall(root,held,true,safe)){note=L"Setup could not open or create this folder. Choose another folder, or Program Files.";return false;}
+ // An uninstall leaves its staged copy (.waymark-uninstall-{GUID}.exe) for the next restart; once it has exited the copy can go now.
+ WIN32_FIND_DATAW stale{};
+ if(HANDLE found=FindFirstFileW((root+L"\\.waymark-uninstall-*.exe").c_str(),&stale);found!=INVALID_HANDLE_VALUE){
+  do if(wcslen(stale.cFileName)==61&&!_wcsnicmp(stale.cFileName,L".waymark-uninstall-",19)&&!(stale.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
+   DeleteFileW((root+L"\\"+stale.cFileName).c_str());
+  while(FindNextFileW(found,&stale));
+  FindClose(found);
+ }
+ if(!EmptyOrWaymark(root,install_plan::fileList)&&install_plan::entry(install_plan::workPath(root))!=install_plan::Entry::Directory){
+  note=L"The install folder already holds other files. Choose a new or empty folder, or Program Files.";return false;
+ }
+ if(!safe&&testRoot.empty()&&!UnderProgramFiles(root)&&!Protect(root)){
+  note=L"Setup could not limit who can change the install folder. Choose another folder, or Program Files.";return false;
+ }
  if(install_plan::entry(install_plan::workPath(root)+L"\\moves")==install_plan::Entry::File)beginFinishing();
  switch(install_plan::recover(root)){
  case install_plan::Recovery::Restored:
@@ -246,11 +331,22 @@ static bool Install(bool shortcuts,bool onDesktop){
   if(!remaining.empty())cleanupWarning=L"Waymark installed. Some old files remain listed for removal. Close Waymark tools and rerun Setup.";
   else if(!saved)cleanupWarning=L"Waymark installed. Setup could not refresh the file list. Rerun Setup to retry.";
  }
+ if(!fixtureMayWrite()){
+  for(const auto& entry:payloadFiles){
+   if(!Selected(entry))continue;
+   secure_launch::Pin file;
+   if(!file.open(root+L"\\"+entry.name)||!MatchesManifest(file.file.value,entry)){
+    note=L"Setup could not verify the installed files. Run Setup again before opening Waymark.";return false;
+   }
+  }
+ }
  return integrate(shortcuts,onDesktop);
 }
 static bool Uninstall(bool settings){
  const SetupLock lock;
  if(!lock.acquired()){note=L"Close the other Waymark Setup or uninstaller, then try again.";return false;}
+ secure_launch::DirectoryChain held;bool safe=false;
+ if(!holdInstall(root,held,false,safe)){note=L"Setup could not open the Waymark folder. Close Waymark tools and try again.";return false;}
  if(install_plan::recover(root)==install_plan::Recovery::Blocked){note=L"Setup's recovery is blocked. Close Waymark tools and run Setup again before uninstalling.";return false;}
  std::vector<std::wstring> files;
  if(!install_plan::readUninstallList(root,files)){
@@ -452,8 +548,12 @@ static int CollectUninstallWorker(HANDLE worker,const std::wstring& staged,
  result&=~uninstallCleanupReady;
  if(!removeFile(staged.c_str())){
   const DWORD error=GetLastError();
-  if(error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PATH_NOT_FOUND)
-   return testRoot.empty()&&moveFile(staged.c_str(),nullptr,MOVEFILE_DELAY_UNTIL_REBOOT)?int(result):3;
+  // The staged file is this process's own image, so Windows removes it, then the emptied folder, at the next restart.
+  if(error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PATH_NOT_FOUND){
+   if(!testRoot.empty()||!moveFile(staged.c_str(),nullptr,MOVEFILE_DELAY_UNTIL_REBOOT))return 3;
+   if(!root.empty())moveFile(root.c_str(),nullptr,MOVEFILE_DELAY_UNTIL_REBOOT);
+   return int(result);
+  }
  }
  if(!root.empty())RemoveDirectoryW(root.c_str());
  return int(result);
@@ -486,12 +586,8 @@ static int Main(){const auto architecture=DetectArchitecture(GetProcAddress,GetM
  {
   secure_launch::Pin pinned;
   if(!pinned.open(original))return 2;
-  HANDLE rawToken=nullptr;
-  if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&rawToken))return 2;
-  secure_launch::Handle token(rawToken);
-  TOKEN_ELEVATION elevation{};DWORD bytes=0;
-  if(!GetTokenInformation(token.value,TokenElevation,&elevation,sizeof(elevation),&bytes))return 2;
-  if((testRoot.empty()||elevation.TokenIsElevated)&&secure_launch::folderMayBeUserWritable(root))return 2;
+  secure_launch::DirectoryChain held;bool safe=false;
+  if(!holdInstall(root,held,false,safe))return 2;
   std::wstring line=L"\""+pinned.path+L"\" --stage2 "+identifier+(quiet?L" --quiet":L"")+
                     (testRoot.empty()?L"":L" --test-root \""+testRoot+L"\"");
   STARTUPINFOW startup{sizeof(startup)};PROCESS_INFORMATION info{};
@@ -505,7 +601,12 @@ static int Main(){const auto architecture=DetectArchitecture(GetProcAddress,GetM
  thread.reset();
  return CollectUninstallWorker(worker.value,stagePath(identifier));
 #else
- if(root.empty())root=defaultRoot(); /* --root picks another install folder (quiet installs and tests) */if(quiet){
+ if(root.empty()){
+  std::wstring registered;
+  if(!quiet&&testRoot.empty()&&registeredFolder(registered)==RegistrationOwner::Here)root=registered;
+  else root=defaultRoot();
+ }
+ if(quiet){
   headless=true;succeeded=Install(true,false);
   if(const HANDLE err=GetStdHandle(STD_ERROR_HANDLE);err&&err!=INVALID_HANDLE_VALUE&&(!succeeded||!cleanupWarning.empty())){
    const std::wstring line=note+L"\r\n"+(retryIntegration&&!cleanupWarning.empty()?cleanupWarning+L"\r\n":L"");

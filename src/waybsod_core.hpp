@@ -1,4 +1,6 @@
 #pragma once
+#include "knowledge_base.hpp"
+#include "report_privacy.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <array>
@@ -102,66 +104,17 @@ inline Cause causedBy(const Dump& d,const std::function<bool(const std::wstring&
 }
 
 // The stop codes a technician meets, in plain words. area decides which Waymark tool is offered.
-enum class Area {Driver,Memory,Hardware,Storage,Graphics,Power,Usb,Windows,Manual};
-struct Code {std::uint32_t code;const wchar_t* name;Area area;const wchar_t* plain;std::array<const wchar_t*,3> steps;};
-inline const std::vector<Code>& codes(){
- static const std::vector<Code> table={
-  {0x0A,L"IRQL_NOT_LESS_OR_EQUAL",Area::Driver,L"A driver touched memory it may not use at that moment.",{L"Update or roll back the driver named as the cause.",L"If no third-party driver is named, test the memory: faulty RAM causes this too.",nullptr}},
-  {0xD1,L"DRIVER_IRQL_NOT_LESS_OR_EQUAL",Area::Driver,L"A driver used a memory address it may not use at that moment; the driver named is usually right.",{L"Update, roll back or remove the driver named as the cause.",L"Network, VPN and antivirus drivers are the usual ones.",nullptr}},
-  {0x1E,L"KMODE_EXCEPTION_NOT_HANDLED",Area::Driver,L"A driver hit an error it did not handle.",{L"Update or roll back the driver named as the cause.",L"If it repeats with different drivers, test the memory.",nullptr}},
-  {0x3B,L"SYSTEM_SERVICE_EXCEPTION",Area::Driver,L"A driver failed while doing work for a program.",{L"Update or roll back the driver named as the cause.",L"Graphics and antivirus drivers are common here.",nullptr}},
-  {0x7E,L"SYSTEM_THREAD_EXCEPTION_NOT_HANDLED",Area::Driver,L"A driver's own work thread failed.",{L"Update or roll back the driver named as the cause.",L"If it appeared after a Windows update, check the PC maker for newer chipset and storage drivers.",nullptr}},
-  {0x8E,L"KERNEL_MODE_EXCEPTION_NOT_HANDLED",Area::Driver,L"A driver hit an error it did not handle.",{L"Update or roll back the driver named as the cause.",L"If it repeats with different drivers, test the memory.",nullptr}},
-  {0x50,L"PAGE_FAULT_IN_NONPAGED_AREA",Area::Driver,L"Something read memory that was not there: a faulty driver, damaged RAM or a failing drive.",{L"Update or roll back the driver named as the cause.",L"Test the memory, then check the system drive.",nullptr}},
-  {0xBE,L"ATTEMPTED_WRITE_TO_READONLY_MEMORY",Area::Driver,L"A driver tried to write to protected memory.",{L"Update or remove the driver named as the cause.",nullptr,nullptr}},
-  {0xFC,L"ATTEMPTED_EXECUTE_OF_NOEXECUTE_MEMORY",Area::Driver,L"A driver tried to run code from data memory.",{L"Update or remove the driver named as the cause.",L"Scan for malware if no driver is named.",nullptr}},
-  {0xC4,L"DRIVER_VERIFIER_DETECTED_VIOLATION",Area::Driver,L"Driver Verifier caught a driver breaking the rules (it is only on when someone turned it on).",{L"The driver named as the cause is at fault: update or remove it.",L"Turn Driver Verifier off when done: verifier /reset, then restart.",nullptr}},
-  {0xC9,L"DRIVER_VERIFIER_IOMANAGER_VIOLATION",Area::Driver,L"Driver Verifier caught a driver mishandling a request.",{L"The driver named as the cause is at fault: update or remove it.",L"Turn Driver Verifier off when done: verifier /reset, then restart.",nullptr}},
-  {0xCE,L"DRIVER_UNLOADED_WITHOUT_CANCELLING_PENDING_OPERATIONS",Area::Driver,L"A driver unloaded while it still had work queued.",{L"Update or remove the driver named as the cause.",nullptr,nullptr}},
-  {0xD5,L"DRIVER_PAGE_FAULT_IN_FREED_SPECIAL_POOL",Area::Driver,L"A driver used memory after giving it back.",{L"Update or remove the driver named as the cause.",nullptr,nullptr}},
-  {0xF7,L"DRIVER_OVERRAN_STACK_BUFFER",Area::Driver,L"A driver wrote past the end of its buffer.",{L"Update or remove the driver named as the cause; scan for malware.",nullptr,nullptr}},
-  {0xC2,L"BAD_POOL_CALLER",Area::Driver,L"A driver misused shared kernel memory.",{L"Update or remove the driver named as the cause.",L"Antivirus and old VPN drivers are common here.",nullptr}},
-  {0xC5,L"DRIVER_CORRUPTED_EXPOOL",Area::Driver,L"A driver damaged shared kernel memory.",{L"Update or remove the driver named as the cause.",L"Test the memory if it keeps happening.",nullptr}},
-  {0x19,L"BAD_POOL_HEADER",Area::Memory,L"Shared kernel memory was found damaged: a driver wrote where it should not, or RAM is faulty.",{L"Test the memory.",L"Update or remove recently installed drivers, antivirus first.",nullptr}},
-  {0x1A,L"MEMORY_MANAGEMENT",Area::Memory,L"Windows found its memory bookkeeping damaged: usually RAM, sometimes a driver.",{L"Test the memory; reset any memory overclock (XMP/EXPO) to default.",L"Update the driver named as the cause, if any.",nullptr}},
-  {0x4E,L"PFN_LIST_CORRUPT",Area::Memory,L"Windows' list of physical memory pages was damaged: usually RAM or a storage driver.",{L"Test the memory.",L"Update storage and chipset drivers.",nullptr}},
-  {0x139,L"KERNEL_SECURITY_CHECK_FAILURE",Area::Driver,L"Windows found its own data damaged and stopped to stay safe: a driver, RAM or damaged system files.",{L"Update or remove the driver named as the cause.",L"Test the memory.",L"Repair Windows files: sfc /scannow, then DISM /Online /Cleanup-Image /RestoreHealth (administrator Command Prompt)."}},
-  {0x13A,L"KERNEL_MODE_HEAP_CORRUPTION",Area::Driver,L"Kernel heap memory was damaged, almost always by a driver (graphics and audio drivers lead).",{L"Update the graphics and audio drivers with clean installs.",L"Test the memory if no driver is named.",nullptr}},
-  {0x109,L"CRITICAL_STRUCTURE_CORRUPTION",Area::Memory,L"Windows' protected core was changed: faulty RAM, a driver patching the kernel, or malware.",{L"Test the memory.",L"Remove old anti-cheat, overclocking or system tweak tools; scan for malware.",nullptr}},
-  {0x124,L"WHEA_UNCORRECTABLE_ERROR",Area::Hardware,L"The hardware itself reported a fatal error: CPU, memory, PCIe device, overheating or unstable overclock or undervolt.",{L"Reset BIOS overclock, XMP/EXPO and undervolt settings to default.",L"Check CPU temperatures under load.",L"Update the BIOS and chipset drivers."}},
-  {0x9C,L"MACHINE_CHECK_EXCEPTION",Area::Hardware,L"The CPU reported a fatal hardware error.",{L"Reset overclock settings to default and check temperatures.",L"Update the BIOS.",nullptr}},
-  {0x101,L"CLOCK_WATCHDOG_TIMEOUT",Area::Hardware,L"A CPU core stopped answering: unstable CPU, overclock, BIOS or a stuck driver.",{L"Reset overclock and undervolt settings; update the BIOS and chipset drivers.",L"Check CPU temperatures under load.",nullptr}},
-  {0x12B,L"FAULTY_HARDWARE_CORRUPTED_PAGE",Area::Memory,L"Memory content changed by itself: faulty RAM.",{L"Test the memory; reseat or replace the RAM modules.",nullptr,nullptr}},
-  {0x133,L"DPC_WATCHDOG_VIOLATION",Area::Driver,L"A driver kept the CPU busy far too long (storage, network and graphics drivers, or old SSD firmware).",{L"Update the driver named as the cause, plus storage controller and SSD firmware.",L"Run WayLate to see which driver holds the CPU.",nullptr}},
-  {0x9F,L"DRIVER_POWER_STATE_FAILURE",Area::Power,L"A device did not finish going to sleep or waking up.",{L"Update the driver named as the cause (often network, USB or graphics).",L"Update the BIOS and chipset drivers; try with fast startup off.",nullptr}},
-  {0xA0,L"INTERNAL_POWER_ERROR",Area::Power,L"Windows' power management hit a fatal error, often while hibernating.",{L"Update the BIOS and chipset drivers.",L"Check the system drive: hibernation writes a large file.",nullptr}},
-  {0x7A,L"KERNEL_DATA_INPAGE_ERROR",Area::Storage,L"Windows could not read back memory it had saved to the drive: a failing drive, cable or controller, or RAM.",{L"Check the system drive's health and SMART data.",L"Reseat the drive cable; update SSD firmware.",L"Test the memory."}},
-  {0x77,L"KERNEL_STACK_INPAGE_ERROR",Area::Storage,L"Windows could not read back saved memory from the drive.",{L"Check the system drive's health and SMART data.",L"Test the memory.",nullptr}},
-  {0x7B,L"INACCESSIBLE_BOOT_DEVICE",Area::Storage,L"Windows could not reach its own drive while starting: a storage mode change in the BIOS, a missing storage driver or a failing drive.",{L"Undo any BIOS storage mode change (AHCI/RAID/VMD).",L"Check the system drive's health.",nullptr}},
-  {0xF4,L"CRITICAL_OBJECT_TERMINATION",Area::Storage,L"A process Windows cannot live without stopped, often because the drive stopped answering.",{L"Check the system drive's health; update SSD firmware.",L"Repair Windows files: sfc /scannow, then DISM /Online /Cleanup-Image /RestoreHealth.",nullptr}},
-  {0x154,L"UNEXPECTED_STORE_EXCEPTION",Area::Storage,L"Windows' memory compression store failed, usually because of the drive.",{L"Check the system drive's health; update SSD firmware.",L"Test the memory.",nullptr}},
-  {0x24,L"NTFS_FILE_SYSTEM",Area::Storage,L"The NTFS file system driver failed: damaged file system or failing drive.",{L"Check the system drive's health.",L"Run chkdsk C: /f and restart.",nullptr}},
-  {0xEF,L"CRITICAL_PROCESS_DIED",Area::Windows,L"A process Windows cannot live without stopped: damaged system files, a failed update or a failing drive.",{L"Repair Windows files: sfc /scannow, then DISM /Online /Cleanup-Image /RestoreHealth.",L"Check the system drive's health.",L"Undo the most recent update if it started then."}},
-  {0x116,L"VIDEO_TDR_FAILURE",Area::Graphics,L"The graphics card stopped responding and could not be reset.",{L"Clean-install the GPU driver from the GPU maker.",L"Reset GPU overclocks; check GPU temperature and power cables.",nullptr}},
-  {0x117,L"VIDEO_TDR_TIMEOUT_DETECTED",Area::Graphics,L"The graphics card stopped responding; Windows reset it and carried on (no blue screen).",{L"Clean-install the GPU driver from the GPU maker.",L"Reset GPU overclocks; check GPU temperature.",nullptr}},
-  {0x141,L"VIDEO_ENGINE_TIMEOUT_DETECTED",Area::Graphics,L"A graphics engine stopped responding; Windows recovered.",{L"Clean-install the GPU driver from the GPU maker.",nullptr,nullptr}},
-  {0x10E,L"VIDEO_MEMORY_MANAGEMENT_INTERNAL",Area::Graphics,L"The graphics driver damaged its own memory bookkeeping.",{L"Clean-install the GPU driver from the GPU maker.",nullptr,nullptr}},
-  {0x119,L"VIDEO_SCHEDULER_INTERNAL_ERROR",Area::Graphics,L"The graphics scheduler hit a fatal error.",{L"Clean-install the GPU driver from the GPU maker.",L"Reset GPU overclocks.",nullptr}},
-  {0xFE,L"BUGCODE_USB_DRIVER",Area::Usb,L"A USB driver failed.",{L"Unplug USB devices and hubs; update the chipset and USB drivers.",nullptr,nullptr}},
-  {0x144,L"BUGCODE_USB3_DRIVER",Area::Usb,L"The USB 3 driver failed, usually because of a device or dock.",{L"Unplug docks and hubs first, then other USB devices; update the chipset and dock firmware.",nullptr,nullptr}},
-  {0xE2,L"MANUALLY_INITIATED_CRASH",Area::Manual,L"Someone forced this crash on purpose (keyboard shortcut or a tool).",{L"Nothing to fix unless nobody meant to do it.",nullptr,nullptr}},
-  {0x1C8,L"MANUALLY_INITIATED_POWER_BUTTON_HOLD",Area::Manual,L"The power button was held down and Windows saved a dump: the PC was stuck.",{L"Look at what the PC was doing when it hung; check the drive and drivers.",nullptr,nullptr}},
- };
- return table;
-}
-// Codes with the 0x10000000 flag (0x1000007E and so on) are the same errors.
-inline const Code* lookup(std::uint32_t code){const auto base=code&~0x10000000u;for(const auto& c:codes())if(c.code==base)return &c;return nullptr;}
+using knowledge::Area;
+using Code=knowledge::StopCode;
+inline const auto& codes(){return knowledge::stops;}
+inline const Code* lookup(std::uint32_t code){return knowledge::stopCode(code);}
 inline std::wstring hex(std::uint64_t v,int width=0){wchar_t b[24];swprintf_s(b,L"0x%0*llX",width,static_cast<unsigned long long>(v));return b;}
 inline std::wstring codeText(std::uint32_t code){const auto* c=lookup(code);return (c?std::wstring(c->name)+L" ":std::wstring())+L"("+hex(code,code>0xFF?0:2)+L")";}
 // What to try, with the Waymark tool that does it.
 inline std::wstring toolFor(Area area,const std::wstring& driver){
- const auto n=lower(driver);
- if(n==L"ndis.sys"||n==L"tcpip.sys"||n==L"netio.sys"||n.find(L"netw")==0||n.find(L"rt6")==0||n.find(L"rt64")==0||n.find(L"e1")==0||n.find(L"bcm")==0||n.find(L"athw")==0||n.find(L"rtwlan")==0||n.find(L"mtkwl")==0)
+ if(const auto* entry=knowledge::driver(driver);entry&&entry->route==knowledge::Kind::Volume)
+  return L"Drive Health: check the system drive.";
+ if(knowledge::networkDriver(driver))
   return L"WayNet: update or reinstall the network driver from Waymark's driver packs.";
  switch(area){
   case Area::Memory:return L"WDIAG: run the memory test.";
@@ -263,23 +216,24 @@ inline Dump readDump(const std::wstring& path,std::wstring* error=nullptr){
 }
 
 // The plain-text report: overview, patterns, then each crash with its explanation and what to try.
-inline std::wstring report(const std::vector<Crash>& crashes,const std::vector<std::wstring>& found,const std::wstring& windows,const std::wstring& stamp,const std::wstring& computer,std::size_t restarts){
- std::wstring o=L"Waymark WayBSOD report\r\n"+stamp+L" · "+computer+L"\r\nWindows folder: "+windows+L"\r\n\r\nSummary\r\n";
+inline std::wstring report(const std::vector<Crash>& crashes,const std::vector<std::wstring>& found,const std::wstring& stamp,std::size_t restarts){
+ std::wstring o=L"Waymark WayBSOD report\r\n"+stamp+L"\r\n\r\nSummary\r\n";
  for(const auto& f:found)o+=f+L"\r\n";
  if(restarts)o+=std::to_wstring(restarts)+(restarts==1?L" restart":L" restarts")+L" without a clean shutdown and no stop code (power loss, holding the power button, or a hard hang).\r\n";
  o+=L"\r\nCrashes, newest first\r\n";
  if(crashes.empty())o+=L"None found.\r\n";
  for(std::size_t i=0;i<crashes.size();++i){const auto& c=crashes[i];const auto* k=lookup(c.code);
-  o+=L"\r\n"+std::to_wstring(i+1)+L". "+when(c.time)+L"  "+codeText(c.code)+L"\r\n   Source: "+sourceName(c.source)+(c.path.empty()?L"":L" · "+c.path)+L"\r\n";
+  o+=L"\r\n"+std::to_wstring(i+1)+L". "+when(c.time)+L"  "+codeText(c.code)+L"\r\n   Source: "+sourceName(c.source)+(c.path.empty()?L"":L" · "+c.path.substr(c.path.find_last_of(L"\\/")+1))+L"\r\n";
   o+=L"   Parameters: ";for(std::size_t p=0;p<4;++p)o+=(p?L", ":L"")+hex(c.params[p]);o+=L"\r\n";
   if(c.build)o+=L"   Windows build "+std::to_wstring(c.build)+L" · "+dumpTypeName(c.type)+L"\r\n";
   if(!c.problem.empty())o+=L"   Note: "+c.problem+L"\r\n";
-  o+=L"   Caused by: "+(c.cause.driver.empty()?std::wstring(L"not named"):c.cause.driver)+L" (confidence: "+confidenceName(c.cause.confidence)+L"). "+c.cause.why+L"\r\n";
+  o+=L"   Likely driver: "+(c.cause.driver.empty()?std::wstring(L"not named"):c.cause.driver)+L" (confidence: "+confidenceName(c.cause.confidence)+L"). "+c.cause.why+L"\r\n";
+  if(const auto* driver=knowledge::driver(c.cause.driver))o+=L"   Driver: "+std::wstring(driver->meaning)+L"\r\n";
   if(!c.stack.empty()){o+=L"   On the stack: ";std::size_t n=0;for(const auto s:c.stack){if(n==8)break;o+=(n++?L" > ":L"")+c.modules[s].name;}o+=L"\r\n";}
   o+=L"   What it means: "+std::wstring(k?k->plain:L"No plain explanation for this code yet; search the code name on Microsoft Learn.")+L"\r\n";
   if(k)for(const auto* s:k->steps)if(s)o+=L"   - "+std::wstring(s)+L"\r\n";
   const auto tool=toolFor(k?k->area:Area::Driver,c.cause.confidence>=Confidence::Medium?c.cause.driver:L"");if(!tool.empty())o+=L"   Waymark: "+tool+L"\r\n";
  }
- return o;
+ return report_privacy::redact(o);
 }
 }

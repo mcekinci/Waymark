@@ -13,9 +13,19 @@ from release_env import (
 from public_drivers import public_release
 from plain_portable import members as plain_members
 from privacy_scan import scan
+sys.path.insert(0, str(suite / "tools"))
+from launch_catalog import seal, windows_launchers, windows_targets
 
 def digest(stream):
     return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def check_pe_catalog(payload, sources, *, verify=False):
+    tools = {name for name in sources if name.startswith('Apps/')}
+    launchers = tools & windows_launchers()
+    seal(payload, [payload / 'WaymarkPE.exe', payload / 'Waymark-PE-x64.exe'],
+         required={name for name in tools if name.endswith(('.exe', '.dll'))},
+         launchers=launchers, verify=verify)
 
 
 def stage_public_pe(root):
@@ -38,7 +48,10 @@ def stage_public_pe(root):
         path = root / 'payload' / name
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, path)
-        with path.open('rb') as stream:
+    payload = root / 'payload'
+    check_pe_catalog(payload, sources)
+    for name in sources:
+        with (payload / name).open('rb') as stream:
             hashes[name] = digest(stream)
     for name in ('build-waymark-pe.cmd', 'build_waymark_pe.py', 'README.md'):
         shutil.copyfile(builder / name, root / name)
@@ -77,8 +90,13 @@ def assemble(pe_members):
     if public_release():
         for sources in zips.values():
             sources.update(notices)
+        payload = pe_members['payload/WaymarkPE.exe'].parent
+        check_pe_catalog(payload, (name.removeprefix('payload/') for name in pe_members
+                                   if name.startswith('payload/')), verify=True)
         zips[pe_zip] = pe_members
     zips[plain_zip] = plain_members()
+    seal(stage / 'Runtime', [zips[plain_zip]['Waymark.exe']], required=windows_targets(),
+         launchers=windows_launchers(), verify=True)
     for archive, sources in zips.items():
         with ZipFile(out / archive, 'x', ZIP_DEFLATED, compresslevel=5) as z:
             for name, source in sources.items():

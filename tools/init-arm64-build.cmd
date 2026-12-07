@@ -1,10 +1,10 @@
 @echo off
 rem Configure the installed cross tools or a private, matching MSVC ARM64 toolset.
 if not defined WAYMARK_ARM64_TOOLSET (
- call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" amd64_arm64 >nul
+ call "%~dp0vcvars.cmd" amd64_arm64 >nul
  exit /b
 )
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" amd64 >nul
+call "%~dp0vcvars.cmd" amd64 >nul
 if errorlevel 1 exit /b 1
 for %%P in ("%WAYMARK_ARM64_TOOLSET%") do set "WAYMARK_ARM64_TOOLSET=%%~fP"
 if not exist "%WAYMARK_ARM64_TOOLSET%\bin\Hostx64\arm64\cl.exe" exit /b 2

@@ -5,7 +5,7 @@ set "ARCH=%~1"
 set "REVIEWOUT=%~f2"
 if not defined REVIEWOUT exit /b 2
 if /i "%ARCH%"=="X64" (set "VCARCH=amd64") else if /i "%ARCH%"=="X86" (set "VCARCH=x86") else (exit /b 2)
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" %VCARCH% >nul
+call "%~dp0tools\vcvars.cmd" %VCARCH% >nul
 if errorlevel 1 exit /b 1
 call "%~dp0tools\release\build-identity.cmd" || exit /b 1
 set "OUT=%REVIEWOUT%\Native\%ARCH%"
@@ -18,7 +18,7 @@ call :res image "WayDisk" "102 107 109 124 133 134" || exit /b 1
 call :res network "Waymark WayNet" "" || exit /b 1
 call :res hardware "Waymark Hardware Diagnostics" "" || exit /b 1
 call :res waymark "Waymark" "GALLERY" || exit /b 1
-call :res events "Waymark Event Log" "101 112 123" || exit /b 1
+call :res events "WayLog" "101 112 123" || exit /b 1
 call :res cleaner "Waymark WayClean" "" || exit /b 1
 call :res privacy "Waymark WayPrivacy" "" || exit /b 1
 call :res latency "Waymark WayLate" "" || exit /b 1
@@ -28,9 +28,9 @@ call :res shadow "Waymark WayRemove" "" || exit /b 1
 call :res winpe "Waymark PE Hub" "GALLERY" || exit /b 1
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /c src\desktop_info_core.cpp /Fo"%OUT%\desktop-provider.obj"
 if errorlevel 1 exit /b 1
-cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /wd4191 /Fo"%OUT%\home.obj" src\waymark_home.cpp "%OUT%\desktop-provider.obj" "%OUT%\waymark.res" /link /subsystem:windows /delayload:winhttp.dll /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='requireAdministrator' uiAccess='false'" /out:"%OUT%\WaymarkHome.exe"
+cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /wd4191 /Fo"%OUT%\home.obj" src\waymark_home.cpp "%OUT%\desktop-provider.obj" "%OUT%\waymark.res" /link /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='requireAdministrator' uiAccess='false'" /out:"%OUT%\WaymarkHome.exe"
 if errorlevel 1 exit /b 1
-link /nologo "%OUT%\home.obj" "%OUT%\desktop-provider.obj" "%OUT%\waymark.res" /subsystem:windows /delayload:winhttp.dll /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%OUT%\WaymarkHome-preview.exe"
+link /nologo "%OUT%\home.obj" "%OUT%\desktop-provider.obj" "%OUT%\waymark.res" /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%OUT%\WaymarkHome-preview.exe"
 if errorlevel 1 exit /b 1
 rc /nologo %WAYMARK_IDENTITY_RC% /I resources /fo "%OUT%\home-root.res" resources\root.rc
 if errorlevel 1 exit /b 1
@@ -97,6 +97,8 @@ if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\waylate_core-tests.obj" tests\waylate_core_tests.cpp /link /subsystem:console /out:"%OUT%\waylate_core-tests.exe"
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\waylate_analysis-tests.obj" tests\waylate_analysis_tests.cpp /link /subsystem:console /out:"%OUT%\waylate_analysis-tests.exe"
+if errorlevel 1 exit /b 1
+cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\knowledge_base-tests.obj" tests\knowledge_base_tests.cpp /link /subsystem:console /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%OUT%\knowledge_base-tests.exe"
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\windows_events-tests.obj" tests\windows_events_tests.cpp /link /subsystem:console /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%OUT%\windows_events-tests.exe"
 if errorlevel 1 exit /b 1

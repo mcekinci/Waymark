@@ -126,6 +126,9 @@ def public_binary_words(raw, path, digest):
         # A RIP-relative byte compare in WayDisk whose displacement bytes spell the label.
         'Apps/Support/X64/WaymarkDiskImageClone.exe':
             (COMPILER_SWITCH[1:-1], '80 3d 47 53 09 00 00 75 10 bf be c8 d2 00', 2),
+        # A RIP-relative load in WDIAG (0.9.7.8) whose displacement bytes spell the label.
+        'Apps/Legacy/X64/WaymarkWdiag.exe':
+            (COMPILER_SWITCH[1:-1], '4c 8b 0d 47 73 09 00 41 b8 05 00 00 00 48', 3),
         'Apps/Support/X86/WaymarkWayClean.exe':
             ('M' + 'RI', '04 6c 7b cd 06 6d 52 69 63 68 7a cd 06 6d', 5),
     }

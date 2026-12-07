@@ -20,6 +20,17 @@ struct DiskIdentity {
   return bytes&&other.bytes==bytes&&!serial.empty()&&other.serial==serial&&other.number==number;
  }
 };
+struct BootCodeIdentity {
+ std::wstring volume;
+ DiskIdentity disk;
+ unsigned long signature=0,partition=0;
+ unsigned long long offset=0,length=0;
+ unsigned type=0,volumeSerial=0;
+ bool matches(const BootCodeIdentity& other)const{
+  return !volume.empty()&&volume==other.volume&&disk.matches(other.disk)&&signature==other.signature&&
+   partition==other.partition&&offset==other.offset&&length==other.length&&type==other.type&&volumeSerial==other.volumeSerial;
+ }
+};
 struct FileSystem {
  virtual ~FileSystem()=default;
  virtual bool Canonical(const std::wstring&,std::wstring&)=0;
@@ -33,6 +44,7 @@ struct FileSystem {
  virtual bool Compatible(const std::wstring&,const std::wstring&,const std::wstring&,std::wstring&,std::wstring& error){error=L"Servicing compatibility is unknown.";return false;}
  virtual bool WinPE(){return false;}
  virtual bool BootPartition(const std::wstring&,const std::wstring&,bool,std::wstring& error){error=L"Boot partition inspection is unavailable.";return false;}
+ virtual bool ReadBootCodeIdentity(const std::wstring&,BootCodeIdentity&){return false;}
  virtual bool DiskOf(const std::wstring&,unsigned long&,bool&,std::wstring& error){error=L"Disk inspection is unavailable.";return false;} // disk number and whether it is MBR
  virtual bool ReadDiskIdentity(const std::wstring&,DiskIdentity&,std::wstring& error){error=L"Physical disk identity is unavailable.";return false;}
 };
@@ -56,7 +68,7 @@ inline std::wstring Quote(const std::wstring& value){
  for(auto c:value){if(c==L'\\'){++back;continue;}if(c==L'"'){r.append(back*2+1,L'\\');r+=c;}else{r.append(back,L'\\');r+=c;}back=0;}
  r.append(back*2,L'\\');r+=L'"';return r;
 }
-struct Command { std::wstring tool;std::vector<std::wstring> arguments;std::wstring facts,targetIdentity,sourceIdentity;DiskIdentity disk;std::wstring Line()const{std::wstring s=Quote(tool);for(auto& a:arguments)s+=L" "+Quote(a);return s;} };
+struct Command { std::wstring tool;std::vector<std::wstring> arguments;std::wstring facts,targetIdentity,sourceIdentity;DiskIdentity disk;BootCodeIdentity bootCode;std::wstring Line()const{std::wstring s=Quote(tool);for(auto& a:arguments)s+=L" "+Quote(a);return s;} };
 inline bool Build(FileSystem& fs,Operation op,const std::wstring& rawTarget,const std::wstring& rawSource,const std::wstring& system32,const std::wstring& operationLog,Command& out,std::wstring& error){
  if(op!=Operation::VerifyFiles&&op!=Operation::CheckStore&&op!=Operation::ScanStore&&op!=Operation::RepairFiles&&op!=Operation::RepairStore&&op!=Operation::RevertPending&&op!=Operation::CheckDisk&&op!=Operation::CheckSurface){error=L"Unknown operation.";return false;}
  Target t;if(!ValidateWindows(fs,rawTarget,t,error))return false;
@@ -115,7 +127,20 @@ inline bool BuildBootCode(FileSystem& fs,const std::wstring& rawTarget,const std
  if(!fs.WinPE()){error=L"Boot code repair is available only in WinPE. The running Windows disk is never changed.";return false;}
  Target t;if(!ValidateWindows(fs,rawTarget,t,error))return false;out.targetIdentity=t.identity;
  if(!ValidBootRoot(fs,bootRoot,out.sourceIdentity,error)||!fs.BootPartition(bootRoot,t.windows,false,error)||!NativeTool(fs,system32,L"bootsect.exe",out.tool,error))return false;
- out.arguments={L"/nt60",bootRoot.substr(0,2),L"/mbr"};out.facts=L"Boot code: the MBR code of the disk holding "+bootRoot.substr(0,2)+L" and that partition's boot sector are rewritten for the Windows boot manager. Partitions are not changed.";return true;}
+ if(!fs.ReadBootCodeIdentity(bootRoot,out.bootCode)||!out.bootCode.matches(out.bootCode)){
+  error=L"The system volume and physical disk could not be identified. Bootsect was not started.";return false;
+ }
+ out.arguments={L"/nt60",bootRoot.substr(0,2),L"/mbr"};out.facts=L"Boot code: the MBR code of the disk holding "+bootRoot.substr(0,2)+L" and that partition's boot sector are rewritten for the Windows boot manager. Partitions are not changed.";
+ out.facts+=L"\r\nReviewed volume: "+out.bootCode.volume+L", disk "+std::to_wstring(out.bootCode.disk.number)+
+  L", MBR signature "+std::to_wstring(out.bootCode.signature)+L", partition "+std::to_wstring(out.bootCode.partition)+
+  L", offset "+std::to_wstring(out.bootCode.offset)+L", length "+std::to_wstring(out.bootCode.length)+L".";
+ return true;}
+template<class Read> inline bool RecheckBootCode(const BootCodeIdentity& reviewed,Read read,std::wstring& error){
+ BootCodeIdentity observed;
+ if(read(observed)&&reviewed.matches(observed))return true;
+ error=L"The reviewed system volume or physical disk changed. Bootsect was not started. Review the partition again.";
+ return false;
+}
 // MBR to GPT: Microsoft's MBR2GPT on the disk that holds this Windows, from WinPE. /validate only checks; /convert
 // changes the partition table in place (data stays) after its own validation. The PC must then start in UEFI mode.
 inline bool BuildMbr2Gpt(FileSystem& fs,const std::wstring& rawTarget,const std::wstring& system32,bool convert,Command& out,std::wstring& error){

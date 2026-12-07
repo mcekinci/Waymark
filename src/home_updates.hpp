@@ -3,6 +3,8 @@
 
 #define WAYMARK_RELEASE_URL "https://github.com/" WAYMARK_PUBLIC_REPOSITORY "/releases/"
 #include <array>
+#include <algorithm>
+#include <vector>
 #include <charconv>
 #include <cstdint>
 #include <optional>
@@ -30,6 +32,7 @@ struct Result {
  State state=State::Error;
  std::string version, url, notes;
  std::int64_t checkedMs=0;
+ std::string published;
 };
 
 inline auto versionParts(std::string_view text) -> std::optional<std::array<unsigned,4>> {
@@ -109,6 +112,7 @@ class Json {
 public:
  explicit Json(std::string_view text):input(text){}
  bool take(char c){space();if(input.empty()||input.front()!=c)return false;input.remove_prefix(1);return true;}
+ bool null(){return literal("null");}
  bool end(){space();return input.empty();}
  bool unsignedInteger(std::uint64_t& value){
   space();
@@ -181,29 +185,46 @@ public:
 };
 }
 
-inline Result parse(std::string_view payload,std::string_view build) {
- if(payload.size()>maxResponse)return {};
- detail::Json json(payload);
+inline bool releaseDate(std::string_view date){
+ if(date.size()!=10||date[4]!='-'||date[7]!='-')return false;
+ for(size_t i=0;i<date.size();++i)
+  if(i!=4&&i!=7&&(date[i]<'0'||date[i]>'9'))return false;
+ constexpr std::array<int,12> days{31,29,31,30,31,30,31,31,30,31,30,31};
+ const int month=(date[5]-'0')*10+date[6]-'0',dayOfMonth=(date[8]-'0')*10+date[9]-'0';
+ return month>=1&&month<=12&&dayOfMonth>=1&&dayOfMonth<=days[size_t(month-1)];
+}
+
+namespace detail {
+struct Release {Result data;bool draft=false,prerelease=false;};
+
+inline std::optional<Release> readRelease(Json& json){
  if(!json.take('{'))return {};
- Result release;
- bool draft=false,prerelease=false;
+ Release release;
  unsigned fields=0;
  do{
   std::string key;
   if(!json.string(key)||!json.take(':'))return {};
   unsigned field=0;
   bool valid=false;
-  if(key=="tag_name"){field=1;valid=json.string(release.version);}
-  else if(key=="html_url"){field=2;valid=json.string(release.url);}
-  else if(key=="body"){field=4;valid=json.string(release.notes);}
-  else if(key=="draft"){field=8;valid=json.boolean(draft);}
-  else if(key=="prerelease"){field=16;valid=json.boolean(prerelease);}
-  else valid=json.skip();
+  if(key=="tag_name"){field=1;valid=json.string(release.data.version);}
+  else if(key=="html_url"){field=2;valid=json.string(release.data.url);}
+  else if(key=="body"){field=4;valid=json.null()||json.string(release.data.notes);}
+  else if(key=="draft"){field=8;valid=json.boolean(release.draft);}
+  else if(key=="prerelease"){field=16;valid=json.boolean(release.prerelease);}
+  else if(key=="published_at"){
+   field=32;
+   std::string published;
+   valid=json.null()||json.string(published);
+   if(releaseDate(std::string_view(published).substr(0,10)))release.data.published=published.substr(0,10);
+  }else valid=json.skip();
   if(!valid||(fields&field))return {};
   fields|=field;
  }while(json.take(','));
- if(!json.take('}')||!json.end()||fields!=31)return {};
- if(draft||prerelease)return {State::Current};
+ if(!json.take('}')||(fields&31)!=31)return {};
+ return release;
+}
+
+inline Result compared(Result release,std::string_view build){
  if(release.version.size()>48||!safeUrl(release.url))return {};
  const auto order=compare(release.version,build);
  if(!order)return {};
@@ -211,6 +232,113 @@ inline Result parse(std::string_view payload,std::string_view build) {
  if(release.version.front()=='v')release.version.erase(0,1);
  release.state=State::Newer;
  return release;
+}
+}
+
+inline Result parse(std::string_view payload,std::string_view build){
+ if(payload.size()>maxResponse)return {};
+ detail::Json json(payload);
+ auto release=detail::readRelease(json);
+ if(!release||!json.end())return {};
+ if(release->draft||release->prerelease)return {State::Current};
+ return detail::compared(std::move(release->data),build);
+}
+
+inline Result parseReleaseList(std::string_view payload,std::string_view build){
+ if(payload.size()>maxResponse)return {};
+ detail::Json json(payload);
+ if(!json.take('['))return {};
+ std::optional<Result> newest;
+ if(!json.take(']')){
+  do{
+   auto release=detail::readRelease(json);
+   if(!release)return {};
+   if(!release->draft&&!newest)newest=std::move(release->data);
+  }while(json.take(','));
+  if(!json.take(']'))return {};
+ }
+ if(!json.end())return {};
+ return newest?detail::compared(std::move(*newest),build):Result{State::NoReleases};
+}
+
+struct Highlights {
+ std::array<std::string,4> items;
+ size_t more=0;
+};
+inline std::string_view trim(std::string_view text){
+ const auto first=text.find_first_not_of(" \t\r");
+ if(first==text.npos)return {};
+ return text.substr(first,text.find_last_not_of(" \t\r")-first+1);
+}
+inline std::string plainNotes(std::string_view text){
+ std::string plain;
+ for(size_t i=0;i<text.size();++i){
+  const char ch=text[i];
+  if(ch=='['){
+   const auto label=text.find("](",i+1);
+   if(label!=text.npos){
+    const auto end=text.find(')',label+2);
+    if(end!=text.npos){plain.append(text.substr(i+1,label-i-1));i=end;continue;}
+   }
+  }
+  if(ch=='<'){
+   const auto end=text.find('>',i+1);
+   if(end!=text.npos){i=end;continue;}
+  }
+  if(ch!='*'&&ch!='\x60'&&static_cast<unsigned char>(ch)>=32)plain+=ch;
+ }
+ return std::string(trim(plain));
+}
+inline Highlights highlights(std::string_view notes){
+ std::vector<std::string> featured,leading;
+ std::string paragraph;
+ bool inFeatures=false,leadingDone=false,paragraphDone=false;
+ while(!notes.empty()){
+  const auto newline=notes.find('\n');
+  const auto line=trim(notes.substr(0,newline));
+  notes=newline==notes.npos?std::string_view{}:notes.substr(newline+1);
+  if(line.empty()){
+   if(!leading.empty())leadingDone=true;
+   if(!paragraph.empty())paragraphDone=true;
+   continue;
+  }
+  if(line.front()=='#'){
+   std::string heading(trim(line.substr(line.find_first_not_of('#')==line.npos?line.size():line.find_first_not_of('#'))));
+   for(auto& ch:heading)if(ch>='A'&&ch<='Z')ch=char(ch-'A'+'a');
+   inFeatures=heading.compare(0,10,"what's new")==0||heading.compare(0,12,"what\xE2\x80\x99s new")==0;
+   if(!leading.empty())leadingDone=true;
+   if(!paragraph.empty())paragraphDone=true;
+   continue;
+  }
+  if(line.front()=='|'||line.front()=='<'||line.find_first_not_of("-:| \t")==line.npos){
+   if(!leading.empty())leadingDone=true;
+   if(!paragraph.empty())paragraphDone=true;
+   continue;
+  }
+  const bool bullet=line.size()>2&&(line[0]=='-'||line[0]=='*'||line[0]=='+')&&line[1]==' ';
+  auto plain=plainNotes(bullet?line.substr(2):line);
+  if(plain.empty())continue;
+  if(bullet){
+   if(inFeatures)featured.push_back(plain);
+   if(!leadingDone)leading.push_back(std::move(plain));
+   if(!paragraph.empty())paragraphDone=true;
+  }else{
+   leadingDone=true;
+   if(!paragraphDone){
+    if(!paragraph.empty())paragraph+=' ';
+    paragraph+=plain;
+   }
+  }
+ }
+ auto& items=featured.empty()?leading:featured;
+ Highlights result;
+ if(items.empty())result.items.front()=std::move(paragraph);
+ else{
+  const auto count=(std::min)(items.size(),result.items.size());
+  for(size_t i=0;i<count;++i)result.items[i]=std::move(items[i]);
+  result.more=items.size()-count;
+ }
+ return result;
 }
 
 template<class Clock,class Fetch>

@@ -85,9 +85,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 ## Build from source
 
-Use Visual Studio 2022 Build Tools with the Desktop development with C++ workload and
-a Windows SDK, plus Python 3.11 or later for the test and release scripts. From this
-directory in Command Prompt:
+Use Visual Studio 2022 (Build Tools or any edition) with the Desktop development with
+C++ workload and a Windows SDK, plus Python 3.11 or later for the test and release
+scripts. The build scripts find Visual Studio through `vswhere`, so any install folder
+works. From this directory in Command Prompt:
 
 ```cmd
 .\build-review-native.cmd X64 "%CD%\build\Review"
@@ -99,8 +100,17 @@ tools\release\build-startup.cmd X64 "%CD%\build\Review\WayStart\X64"
 ```
 
 The review build does not need vendor binaries. WayMon source lives in
-`Apps/startup-process/process-ui`. Build both worker architectures with
-`run.cmd amd64 worker` and `run.cmd x86 worker` there before building either UI.
+`Apps/startup-process/process-ui`. Build both workers first, because each UI checks
+both workers, then build and test each UI:
+
+```cmd
+cd Apps\startup-process\process-ui
+run.cmd amd64 worker
+run.cmd x86 worker
+run.cmd amd64
+run.cmd x86
+```
+
 See [release staging](tools/release/README.md) for optional inputs.
 
 ### Public driver policy (maintainers)

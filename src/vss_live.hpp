@@ -230,6 +230,8 @@ inline std::shared_ptr<Snapshot> take(std::vector<Volume>&list,std::vector<diskc
  native64();HRESULT h=CoInitializeEx(nullptr,COINIT_MULTITHREADED);ok(h,"COM initialisation");s->com=true;
  CoInitializeSecurity(nullptr,-1,nullptr,nullptr,RPC_C_AUTHN_LEVEL_PKT_PRIVACY,RPC_C_IMP_LEVEL_IDENTIFY,nullptr,EOAC_DYNAMIC_CLOAKING,nullptr); // RPC_E_TOO_LATE is fine
  auto addFrozen=[&](const std::wstring&device,Volume&v){auto handle=std::make_shared<image::Handle>(CreateFileW(device.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr));diskclone::need(handle->valid(),"Cannot open a VSS snapshot device.");s->devices.push_back(handle);
+  /* The snapshot volume ends at the NTFS size, a few sectors before the partition end (the backup boot sector); extended DASD I/O reads up to the partition end. */
+  DWORD dasd=0;DeviceIoControl(handle->h,FSCTL_ALLOW_EXTENDED_DASD_IO,nullptr,0,nullptr,0,&dasd,nullptr);
   DWORD got=0;GET_LENGTH_INFORMATION length{};diskclone::need(DeviceIoControl(handle->h,IOCTL_DISK_GET_LENGTH_INFO,nullptr,0,&length,sizeof(length),&got,nullptr)&&got>=sizeof(length)&&length.Length.QuadPart>0,"Cannot read a VSS snapshot length.");
   diskclone::need(uint64_t(length.Length.QuadPart)>=v.length,"The VSS snapshot does not cover the complete source volume.");
   diskclone::Frozen f;f.start=v.start;f.length=v.length;const auto clusters=usedClusters(handle->h,f);

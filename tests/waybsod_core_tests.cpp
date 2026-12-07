@@ -100,8 +100,11 @@ int main(){
  }
  {// Report.
   const auto b=dump(true,0xD1,{0,2,0,Ndis},T0,mods,{Nt+1,Ndis+1,Wifi+4},Nt);std::vector<Crash> list{fromDump(parse(b,b.size()),L"C:\\Windows\\Minidump\\a.dmp",false,microsoft)};
-  const auto r=report(list,patterns(list,nullptr),L"C:\\Windows",L"2026-12-02 10:00",L"PC",2);
-  check(has(r,L"Caused by: Netwtw10.sys (confidence: High)")&&has(r,L"On the stack: ntoskrnl.exe > ndis.sys > Netwtw10.sys")&&has(r,L"Waymark: WayNet")&&has(r,L"2 restarts without a clean shutdown")&&has(r,L"What it means: A driver used"),"report");
+  list.front().path=LR"(C:)" LR"(\Users\Smith, Alice\Minidump\a.dmp)";
+  list.front().problem=LR"(Source C:)" LR"(\Users\Smith, Alice\Minidump)";
+  const auto r=report(list,patterns(list,nullptr),L"2026-12-02 10:00",2);
+  check(has(r,L"Likely driver: Netwtw10.sys (confidence: High)")&&has(r,L"On the stack: ntoskrnl.exe > ndis.sys > Netwtw10.sys")&&has(r,L"Waymark: WayNet")&&has(r,L"2 restarts without a clean shutdown")&&has(r,L"What it means: A driver used")&&has(r,L"a.dmp")&&
+   has(r,L"%USERPROFILE%")&&!has(r,L"Smith, Alice")&&!has(r,L"Windows folder:"),"shareable report");
  }
  if(failures)return 1;
  std::cout<<"PASS WayBSOD core: 64/32-bit dumps, damaged and header-only dumps, caused-by with confidence, stop code table, event log merge, patterns, offline folder, report\n";

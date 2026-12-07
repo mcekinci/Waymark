@@ -9,7 +9,7 @@ if not defined OUT exit /b 2
 if /i "%ARCH%"=="X64" (set "VCARCH=amd64") else if /i "%ARCH%"=="X86" (set "VCARCH=x86") else (exit /b 2)
 if exist "%OUT%" exit /b 2
 mkdir "%OUT%"
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" %VCARCH% >nul
+call "%~dp0tools\vcvars.cmd" %VCARCH% >nul
 if errorlevel 1 exit /b 1
 cl /nologo %HOME_FEATURES% /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /c src\desktop_info_core.cpp /Fo"%OUT%\desktop-provider.obj"
 if errorlevel 1 exit /b 1
@@ -48,9 +48,9 @@ if not "%errorlevel%"=="0" exit /b 1
 call "%~dp0tools\release\build-identity.cmd" || exit /b 1
 rc /nologo %WAYMARK_IDENTITY_RC% /I resources /D WAYMARK_ICON_GALLERY /fo "%OUT%\home.res" resources\app-icons.rc
 if errorlevel 1 exit /b 1
-cl /nologo %HOME_FEATURES% /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /wd4191 /Fo"%OUT%\home.obj" src\waymark_home.cpp "%OUT%\desktop-provider.obj" "%OUT%\home.res" /link /subsystem:windows /delayload:winhttp.dll /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='requireAdministrator' uiAccess='false'" /out:"%OUT%\WaymarkHome.exe"
+cl /nologo %HOME_FEATURES% /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /wd4191 /Fo"%OUT%\home.obj" src\waymark_home.cpp "%OUT%\desktop-provider.obj" "%OUT%\home.res" /link /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='requireAdministrator' uiAccess='false'" /out:"%OUT%\WaymarkHome.exe"
 if errorlevel 1 exit /b 1
-link /nologo "%OUT%\home.obj" "%OUT%\desktop-provider.obj" "%OUT%\home.res" /subsystem:windows /delayload:winhttp.dll /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%OUT%\WaymarkHome-preview.exe"
+link /nologo "%OUT%\home.obj" "%OUT%\desktop-provider.obj" "%OUT%\home.res" /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%OUT%\WaymarkHome-preview.exe"
 if errorlevel 1 exit /b 1
 rc /nologo %WAYMARK_IDENTITY_RC% /I resources /fo "%OUT%\home-root.res" resources\root.rc
 if errorlevel 1 exit /b 1
