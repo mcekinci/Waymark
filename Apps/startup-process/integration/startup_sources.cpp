@@ -3,6 +3,8 @@
 #include "startup_sources.hpp"
 #include <algorithm>
 #include "../ui/publisher.hpp"
+#include "service_eligibility.hpp"
+#include <taskschd.h>
 namespace startup_sources {
 bool sharedView(startup_core::Hive hive){if(hive==startup_core::Hive::User)return true;SYSTEM_INFO info{};GetNativeSystemInfo(&info);return info.wProcessorArchitecture==PROCESSOR_ARCHITECTURE_INTEL;}
 namespace {
@@ -51,17 +53,24 @@ void taskRows(startup_ui::Inventory& data,const startup_tasks::Result& result){
   startup_ui::Entry row;row.source=11;row.snapshot=observed.snapshot;row.name=startup_ui::wide(id.path.substr(id.path.find_last_of(u'\\')+1));
   row.detail=L"Task: "+startup_ui::wide(id.path)+L"\r\nPrincipal: "+startup_ui::wide(observed.principal.user)+L" / group "+startup_ui::wide(observed.principal.group)+L"\r\nLogon type: "+std::to_wstring(observed.principal.logonType)+L" / run level: "+std::to_wstring(observed.principal.runLevel)+L"\r\nTriggers: "+std::to_wstring(observed.triggers.size())+errorText(observed.error.code);
   for(const auto& action:observed.actions){if(!row.command.empty())row.command+=L"\r\n";row.command+=L"Action type "+std::to_wstring(action.type)+L": "+startup_ui::wide(action.path)+L" "+startup_ui::wide(action.arguments)+L"\r\nWorking directory: "+startup_ui::wide(action.workingDirectory);if(!action.classId.empty())row.command+=L"\r\nCOM class: "+startup_ui::wide(action.classId)+L"\r\nData: "+startup_ui::wide(action.data);}
+  for(const auto& action:observed.actions)
+   row.publisherImages.push_back(action.type==TASK_ACTION_EXEC?startup_ui::expandImagePath(startup_ui::wide(action.path)):std::wstring{});
   row.detail+=L"\r\nEnable and Disable require protected machine recovery. Task deletion is unavailable.";
   data.entries.push_back(std::move(row));
  }
 }
 void serviceRows(startup_ui::Inventory& data,const startup_services::Result& result){
  auto& source=data.sources[11];source.state=result.state;source.error=result.error?result.error:result.cleanupError;source.detail=L"Local service configuration. Startup changes require publisher and protection verification."+errorText(source.error);
+ wchar_t root[MAX_PATH]{};
+ const auto length=GetSystemWindowsDirectoryW(root,MAX_PATH);
+ const std::wstring windows=length&&length<MAX_PATH?std::wstring(root,length):std::wstring{};
  for(const auto& observed:result.entries){
   if(!std::holds_alternative<startup_core::ServiceId>(observed.snapshot.id)||!std::holds_alternative<startup_core::ServiceState>(observed.snapshot.raw))throw std::invalid_argument("Service identity/state mismatch");
   const auto& id=std::get<startup_core::ServiceId>(observed.snapshot.id);if(!id.machine.empty())throw std::invalid_argument("Service is not local");
   startup_ui::Entry row;row.source=12;row.snapshot=observed.snapshot;row.safety=observed.safety;row.name=startup_ui::wide(observed.displayName.state==startup_core::State::Known?observed.displayName.value:id.key);
   if(observed.binaryPath.state==startup_core::State::Known)row.command=startup_ui::wide(observed.binaryPath.value);
+  auto images=startup_owner::serviceImages(observed,windows,false);
+  if(!images.executable.empty())row.publisherImages.push_back(std::move(images.payload.empty()?images.executable:images.payload));
   row.detail=L"Service: "+startup_ui::wide(id.key)+L"\r\nBinary command is unexpanded."+errorText(observed.error?observed.error:observed.cleanupError);
   if(observed.description.state==startup_core::State::Known)row.detail+=L"\r\n"+startup_ui::wide(observed.description.value);
   if(observed.dependencies.state==startup_core::State::Known)for(const auto& dependency:observed.dependencies.value)row.detail+=L"\r\nDependency: "+startup_ui::wide(dependency);
@@ -71,16 +80,42 @@ void serviceRows(startup_ui::Inventory& data,const startup_services::Result& res
 }
 }
 void fillPublishers(startup_ui::Inventory& data,const startup_registry::Cancel& stop,
-                    const std::function<std::wstring(const std::wstring&)>& lookup){
- std::map<std::wstring,std::wstring> known;
+                    const std::function<image_metadata::Facts(const std::wstring&)>& lookup){
+ struct Publisher {std::wstring name;bool microsoft=false;};
+ std::map<std::wstring,Publisher> known;
+ const auto get=[&](const std::wstring& path)->Publisher{
+  if(path.empty()||(stop&&stop()))return {};
+  auto key=startup_ui::fold(path);
+  const auto found=known.find(key);
+  if(found!=known.end())return found->second;
+  auto facts=lookup?lookup(path):image_metadata::readPublisher(path,stop);
+  Publisher result;
+  result.microsoft=startup_owner::microsoftPublisher(facts);
+  if(facts.state==startup_core::State::Known){
+   if(facts.signature.state==startup_core::State::Known){
+    if(facts.signerOrganization.state==startup_core::State::Known)result.name=facts.signerOrganization.value;
+    else if(facts.signer.state==startup_core::State::Known)result.name=facts.signer.value;
+   }
+  }
+  return known.emplace(std::move(key),std::move(result)).first->second;
+ };
  for(auto& entry:data.entries){
   if(stop&&stop())return;
-  if(!entry.company.empty()||entry.snapshot.state!=startup_core::State::Known)continue;
-  const auto path=startup_ui::programOf(entry.command);if(path.empty())continue;
-  auto key=startup_ui::fold(path);
-  auto found=known.find(key);
-  if(found==known.end())found=known.emplace(std::move(key),lookup(path)).first;
-  entry.company=found->second;
+  if(std::holds_alternative<startup_core::RegistryId>(entry.snapshot.id)){
+   if(entry.company.empty()&&entry.snapshot.state==startup_core::State::Known)entry.company=get(startup_ui::programOf(entry.command)).name;
+   continue;
+  }
+  bool microsoft=!entry.publisherImages.empty();
+  std::optional<std::wstring> name;
+  for(const auto& path:entry.publisherImages){
+   if(stop&&stop())return;
+   const auto publisher=get(path);
+   microsoft=microsoft&&publisher.microsoft;
+   if(!name)name=publisher.name;
+   else if(*name!=publisher.name)name->clear();
+  }
+  entry.microsoftSigned=microsoft;
+  if(name&&!name->empty())entry.company=std::move(*name);
  }
 }
 startup_ui::Inventory read(const Readers& readers,const std::shared_ptr<startup_ui::Operation>& operation,bool keepRegistryAliases){

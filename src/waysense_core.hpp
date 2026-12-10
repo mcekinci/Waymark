@@ -5,6 +5,7 @@
 #include <cwchar>
 #include <deque>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 // WaySense's model without Windows calls: readings come in once a second, grouped by device; it keeps the value,
@@ -111,6 +112,52 @@ public:
  const Series* hottest(const std::wstring& prefix)const{const Series* best=nullptr;for(const auto& s:rows_)if(s.fresh&&s.kind==Kind::Temperature&&s.group.rfind(prefix,0)==0&&(!best||s.last>best->last))best=&s;return best;}
  int worst()const{int w=0;for(const auto& s:rows_)w=std::max(w,s.level());return w;}
 };
+
+// The list under the device tabs: a header per device, its sensors, then each core's load, clock and temperature combined
+// into one row, folded under "Cores (n)" unless that device's cores are open.
+enum class RowType {Header,Sensor,Cores,Core};
+inline constexpr std::size_t NoSeries=static_cast<std::size_t>(-1);
+struct ViewRow {RowType type=RowType::Sensor;std::size_t index=0;int core=0;std::size_t load=NoSeries,clock=NoSeries,temperature=NoSeries,cores=0;};
+// "Core 3 load" gives core 3, part 0 (load), 1 (clock) or 2 (temperature).
+inline bool corePart(const std::wstring& name,int& core,int& part){
+ if(name.rfind(L"Core ",0)!=0)return false;
+ std::size_t at=5;core=0;
+ while(at<name.size()&&at<9&&name[at]>=L'0'&&name[at]<=L'9'){core=core*10+(name[at]-L'0');++at;}
+ if(at==5)return false;
+ const auto rest=name.substr(at);
+ part=rest==L" load"?0:rest==L" clock"?1:rest==L" temperature"?2:-1;
+ return part>=0;
+}
+template<class Pick> std::vector<ViewRow> viewRows(const Board& b,Pick pickGroup,bool temperaturesOnly,const std::set<std::wstring>& openCores){
+ std::vector<ViewRow> v;const auto& rows=b.rows();const auto& groups=b.groups();
+ for(std::size_t g=0;g<groups.size();++g){
+  if(!pickGroup(groups[g]))continue;
+  const auto header=v.size();v.push_back({RowType::Header,g});
+  std::map<int,ViewRow> cores;
+  for(std::size_t i=0;i<rows.size();++i){
+   if(rows[i].group!=groups[g]||(temperaturesOnly&&rows[i].kind!=Kind::Temperature))continue;
+   int core=0,part=0;
+   if(!temperaturesOnly&&corePart(rows[i].name,core,part)){
+    auto& c=cores[core];c.type=RowType::Core;c.index=g;c.core=core;(part==0?c.load:part==1?c.clock:c.temperature)=i;continue;
+   }
+   v.push_back({RowType::Sensor,i});
+  }
+  if(!cores.empty()){
+   ViewRow fold{RowType::Cores,g};fold.cores=cores.size();v.push_back(fold);
+   if(openCores.count(groups[g]))for(const auto& c:cores)v.push_back(c.second);
+  }
+  if(v.size()==header+1)v.pop_back();
+ }
+ return v;
+}
+// The series a combined row shows in its number and trend columns: the load, else the clock, else the temperature.
+inline const Series* primary(const Board& b,const ViewRow& r){
+ const auto& rows=b.rows();
+ if(r.type==RowType::Sensor)return r.index<rows.size()?&rows[r.index]:nullptr;
+ if(r.type!=RowType::Core)return nullptr;
+ for(auto i:{r.load,r.clock,r.temperature})if(i<rows.size())return &rows[i];
+ return nullptr;
+}
 
 // A row per current reading keeps columns stable as sensors appear and disappear.
 inline std::wstring csvField(const std::wstring& v){if(v.find_first_of(L",\"\r\n")==std::wstring::npos)return v;std::wstring o=L"\"";for(auto c:v){if(c==L'"')o+=L'"';o+=c;}return o+L"\"";}

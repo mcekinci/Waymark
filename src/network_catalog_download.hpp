@@ -24,7 +24,9 @@ struct Download {
  Row current;
  std::uint64_t bytes=0,total=0,transferred=0,started=0;
  size_t index=0,count=0,verified=0,reused=0,failed=0;
- bool portable=false,checking=true,expanding=false,done=false,cancelled=false;
+ bool portable=false,checking=true,expanding=false,done=false,cancelled=false,stopped=false;
+ struct Failure {std::string id,name,reason;};
+ std::vector<Failure> failures;
 };
 using Progress=std::function<void(const Download&)>;
 using ByteProgress=std::function<void(std::uint64_t)>;
@@ -517,12 +519,51 @@ inline void publish(const Row& row,const fs::path& base,const fs::path& target,
  active(cancel);
  publishStaged(work,contents.root,target,row,cancel);
 }
+// Downloads each pending package. A package that fails is recorded with its reason and the rest continue,
+// so one bad package never stops the pack; the next update retries only the missing ones. Cancelling stops at once.
+template<class Publish> void downloadAll(const std::vector<std::pair<const Row*,fs::path>>& pending,Download& state,
+                                         const Cancel& cancel,const Progress& progress,Publish publishOne){
+ for(size_t i=0;i<pending.size();++i){
+  const auto& [row,target]=pending[i];
+  state.current=*row;
+  state.current.models.clear();
+  state.index=state.reused+i+1;
+  state.expanding=false;
+  progress(state);
+  const auto before=state.bytes,transferred=state.transferred;
+  auto reported=GetTickCount64();
+  try{
+   publishOne(*row,target,[&](std::uint64_t bytes){
+    state.bytes=before+bytes;
+    state.transferred=transferred+bytes;
+    const auto now=GetTickCount64();
+    if(now-reported>=125){progress(state);reported=now;}
+   },[&]{state.expanding=true;progress(state);});
+  }catch(const std::exception& error){
+   state.expanding=false;
+   if(cancel.load()){
+    state.cancelled=true;
+    progress(state);
+    throw std::runtime_error(row->name+": "+error.what());
+   }
+   state.bytes=before+row->bytes;
+   ++state.failed;
+   state.failures.push_back({row->id,row->name,error.what()});
+   progress(state);
+   continue;
+  }
+  state.bytes=before+row->bytes;
+  ++state.verified;
+ }
+ state.done=true;
+ progress(state);
+}
 template<class Writable> fs::path writeRoot(const fs::path& portable,const fs::path& local,Writable write){
  if(!portable.empty()&&write(portable))return portable;
  if(!local.empty()&&write(local))return local;
  return {};
 }
-inline bool build(const std::vector<Row>& rows,const std::string& only,const Cancel& cancel,const Progress& progress){
+inline bool build(const std::vector<Row>& rows,const std::set<std::string>& only,const Cancel& cancel,const Progress& progress){
  const auto portable=packRoot(portableData()),local=packRoot(localData());
  const auto base=writeRoot(portable,local,writable);
  check(!base.empty(),"No writable network driver pack folder is available.");
@@ -545,7 +586,7 @@ inline bool build(const std::vector<Row>& rows,const std::string& only,const Can
  bool selected=false;
  for(const auto& row:rows){
   active(cancel);
-  if(!only.empty()&&only!=row.id)continue;
+  if(!only.empty()&&!only.count(row.id))continue;
   selected=true;
   const auto relative=packagePath(row);
   const auto target=base/relative;
@@ -563,33 +604,9 @@ inline bool build(const std::vector<Row>& rows,const std::string& only,const Can
  check(fs::space(base).available>=required,"Insufficient free space for the driver pack.");
  state.checking=false;
  state.started=GetTickCount64();
- for(size_t i=0;i<pending.size();++i){
-  const auto& [row,target]=pending[i];
-  state.current=*row;
-  state.current.models.clear();
-  state.index=state.reused+i+1;
-  state.expanding=false;
-  progress(state);
-  const auto before=state.bytes,transferred=state.transferred;
-  auto reported=GetTickCount64();
-  try{
-   publish(*row,base,target,cancel,[&](std::uint64_t bytes){
-    state.bytes=before+bytes;
-    state.transferred=transferred+bytes;
-    const auto now=GetTickCount64();
-    if(now-reported>=125){progress(state);reported=now;}
-   },[&]{state.expanding=true;progress(state);});
-  }catch(const std::exception& error){
-   state.cancelled=cancel.load();
-   if(!state.cancelled)++state.failed;
-   progress(state);
-   throw std::runtime_error(row->name+": "+error.what());
-  }
-  state.bytes=before+row->bytes;
-  ++state.verified;
- }
- state.done=true;
- progress(state);
+ downloadAll(pending,state,cancel,progress,[&](const Row& row,const fs::path& target,const ByteProgress& bytes,const std::function<void()>& expanding){
+  publish(row,base,target,cancel,bytes,expanding);
+ });
  return fallback;
 }
 }

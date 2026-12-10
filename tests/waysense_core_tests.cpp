@@ -72,6 +72,28 @@ int main(){
  check(format(Kind::Throughput,25000000)==L"25.0 MB/s"&&format(Kind::Duration,3600)==L"1 h 0 min","new metric units");
  Log added;const auto addedCsv=added.line(session,L"12:41:02");
  check(addedCsv.find(L"Throttling for heat,0,")!=std::wstring::npos&&report(session,{},L"",L"",62).find(L"Memory committed")!=std::wstring::npos&&report(session,{},L"",L"",62).find(L"Battery health")!=std::wstring::npos,"new readings reach both exports");
+ {
+  // Grouped list: one header per device, the per-core load, clock and temperature combined into one row per core,
+  // folded under "Cores (n)" until that device is opened; other sensors keep their own rows.
+  int core=0,part=0;
+  check(corePart(L"Core 12 clock",core,part)&&core==12&&part==1&&corePart(L"Core 3 temperature",core,part)&&part==2&&
+        !corePart(L"Core clock",core,part)&&!corePart(L"Core 1 load (busiest)",core,part)&&!corePart(L"Clock (average)",core,part),"core sensor names");
+  Board cpu;
+  cpu.update({r(L"CPU",L"Load (total)",Kind::Load,20),r(L"CPU",L"Core 1 load",Kind::Load,10),r(L"CPU",L"Core 1 clock",Kind::Clock,1400),
+              r(L"CPU",L"Core 2 load",Kind::Load,30),r(L"CPU",L"Core 2 clock",Kind::Clock,2400),r(L"CPU",L"Core 2 temperature",Kind::Temperature,61),
+              r(L"Drive 0",L"Temperature",Kind::Temperature,35)},0,L"10:00");
+  const auto all=[](const std::wstring&){return true;};
+  auto folded=viewRows(cpu,all,false,{});
+  check(folded.size()==5&&folded[0].type==RowType::Header&&folded[1].type==RowType::Sensor&&folded[2].type==RowType::Cores&&folded[2].cores==2&&
+        folded[3].type==RowType::Header&&folded[4].type==RowType::Sensor,"cores fold by default, one header per device");
+  auto open=viewRows(cpu,all,false,{L"CPU"});
+  check(open.size()==7&&open[3].type==RowType::Core&&open[3].core==1&&open[4].core==2&&open[4].temperature!=NoSeries&&open[3].temperature==NoSeries,
+        "an open device shows one row per core with its load, clock and temperature");
+  check(primary(cpu,open[4])==cpu.find(L"CPU",L"Core 2 load")&&primary(cpu,folded[2])==nullptr,"a core row shows its load");
+  const auto temps=viewRows(cpu,all,true,{L"CPU"});
+  check(temps.size()==4&&temps[1].type==RowType::Sensor&&cpu.rows()[temps[1].index].name==L"Core 2 temperature","the temperatures-only view keeps plain rows");
+  check(viewRows(cpu,[](const std::wstring& g){return g==L"Drive 0";},false,{}).size()==2,"a device filter keeps only its sections");
+ }
  if(failures){std::printf("%d failure(s)\n",failures);return 1;}
  std::printf("waysense core: all passed\n");return 0;
 }

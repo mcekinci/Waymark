@@ -466,6 +466,9 @@ resources/kernel32-x86.def
 resources/licenses/DejaVu.txt
 resources/pawnio/COPYING-driver.txt
 resources/pawnio/COPYING-modules.txt
+resources/runtime/DISK-IMAGE-CLONE.md
+resources/runtime/WINDOWS-RECOVERY.md
+resources/runtime/Waymark-Help.html
 resources/publisher_identity.hpp
 resources/root.manifest
 resources/root.rc
@@ -530,6 +533,11 @@ src/packed_runtime.hpp
 src/plain_portable.cpp
 src/path_rules.hpp
 src/payload.ld
+src/pe_builder.cpp
+src/pe_builder_core.hpp
+src/pe_builder_iso.hpp
+src/pe_builder_service.hpp
+src/pe_builder_usb.hpp
 src/pe_hub.cpp
 src/pe_keyboard.hpp
 src/pixel_test.hpp
@@ -655,6 +663,7 @@ tests/native_workspace_preview.cpp
 tests/network_filter_tests.cpp
 tests/network_import_ui_tests.cpp
 tests/offline_windows_tests.cpp
+tests/pe_builder_tests.cpp
 tests/pe_hub_dpi_tests.cpp
 tests/physical_clone_tests.cpp
 tests/physical_clone_ui_tests.cpp
@@ -671,6 +680,7 @@ tests/stage_home_workspace_test.py
 tests/support_compact_layout_tests.cpp
 tests/temp_cleaner_tests.cpp
 tests/test_public_drivers.py
+tests/test_public_seed.py
 tests/test_portable_paths.py
 tests/test_pe_builder.py
 tests/test_stage_archive_engine.py
@@ -702,6 +712,7 @@ tools/face_status_route.py
 tools/init-arm64-build.cmd
 tools/pe/boot-test.py
 tools/pe/build-hub.cmd
+tools/pe/build-pe-builder.cmd
 tools/pe/build-waymark-pe.cmd
 tools/pe/build_waymark_pe.py
 tools/pe/README.md
@@ -727,7 +738,9 @@ tools/release/pack-windows.py
 tools/release/plain_portable.py
 tools/release/privacy_scan.py
 tools/release/public-allowlist.txt
+tools/release/public-seed-manifest.json
 tools/release/public_drivers.py
+tools/release/public_seed.py
 tools/release/raid-probe.cmd
 tools/release/release.ps1
 tools/release/release_env.py

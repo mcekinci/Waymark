@@ -77,9 +77,13 @@ inline constexpr EventEntry events[]={
  {L"windows error reporting",1001,{L"Windows Error Reporting recorded a program problem report.",L"Look for the matching Application Error event and compare the application, faulting module and report ID."},"https://learn.microsoft.com/en-us/troubleshoot/windows-server/performance/troubleshoot-application-service-crashing-behavior"},
  {L".net runtime",1026,{L"A .NET application ended after an unhandled exception.",L"Read the exception and stack in the event. Compare them with the matching Application Error entry."},"https://learn.microsoft.com/en-us/troubleshoot/developer/webapps/iis/site-behavior-performance/process-termination-crash"},
  {L"group policy",1058,{L"Windows could not read a Group Policy file from a domain controller.",L"Check the named domain controller, its DNS resolution and access to the policy path."},"https://learn.microsoft.com/en-us/troubleshoot/windows-server/group-policy/applying-group-policy-troubleshooting-guidance",true},
- {L"group policy",1053,{L"Group Policy could not resolve the user name.",L"Read the event error code and check DNS and connectivity to the domain controller."},"https://learn.microsoft.com/en-us/troubleshoot/windows-server/group-policy/applying-group-policy-troubleshooting-guidance",true},
+ {L"group policy",1053,{L"Group Policy could not resolve the user name.",L"Expected when the PC is away from the company network. On that network, read the error code and check DNS and the connection to the domain controller."},"https://learn.microsoft.com/en-us/troubleshoot/windows-server/group-policy/applying-group-policy-troubleshooting-guidance",true},
  {L"grouppolicy",1058,{L"Windows could not read a Group Policy file from a domain controller.",L"Check the named domain controller, its DNS resolution and access to the policy path."},"https://learn.microsoft.com/en-us/troubleshoot/windows-server/group-policy/applying-group-policy-troubleshooting-guidance",true},
- {L"grouppolicy",1053,{L"Group Policy could not resolve the user name.",L"Read the event error code and check DNS and connectivity to the domain controller."},"https://learn.microsoft.com/en-us/troubleshoot/windows-server/group-policy/applying-group-policy-troubleshooting-guidance",true},
+ {L"grouppolicy",1053,{L"Group Policy could not resolve the user name.",L"Expected when the PC is away from the company network. On that network, read the error code and check DNS and the connection to the domain controller."},"https://learn.microsoft.com/en-us/troubleshoot/windows-server/group-policy/applying-group-policy-troubleshooting-guidance",true},
+ {L"grouppolicy",1129,{L"Group Policy could not reach a domain controller because no network connection was available.",L"Expected when the PC starts away from the company network. On that network, check the network connection and DNS."},"https://learn.microsoft.com/en-us/troubleshoot/windows-server/group-policy/applying-group-policy-troubleshooting-guidance",true},
+ {L"wlan-autoconfig",4001,{L"The WLAN AutoConfig service stopped. This is normal at shutdown, at sleep or when Wi-Fi is turned off.",L"If Wi-Fi drops while the PC is in use, check whether the service stopped at the same time and review the Wi-Fi driver in WayNet.",EventAction::Network},"https://learn.microsoft.com/en-us/windows-hardware/drivers/network/",true},
+ {L"wlan-autoconfig",11004,{L"Wireless security stopped for a Wi-Fi connection, usually because the PC disconnected or moved to another access point.",L"Occasional entries are normal. If they repeat with dropped connections, check the signal and router, then the Wi-Fi driver in WayNet.",EventAction::Network},"https://learn.microsoft.com/en-us/windows-hardware/drivers/network/",true},
+ {L"wlan-autoconfig",10002,{L"The Wi-Fi vendor's extension module stopped, usually together with the adapter or at sleep.",L"Normal on its own. If Wi-Fi fails at the same times, update or reinstall the Wi-Fi driver in WayNet.",EventAction::Network},"https://learn.microsoft.com/en-us/windows-hardware/drivers/network/",true},
  {L"winlogon",4006,{L"Windows logon could not start the user application named in the event.",L"If the desktop is blank, check the listed command and whether local Users group membership changed."},"https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/windows-logon-process-failed-spawn-user-app",true},
  {L"user profiles service",1530,{L"Windows found user registry handles still open during sign-out.",L"If sign-out is slow, check the processes named in the event."},"https://learn.microsoft.com/en-us/troubleshoot/windows-server/user-profiles-and-logon/windows-log-off-errors-events",true},
  {L"user profile service",1530,{L"Windows found user registry handles still open during sign-out.",L"If sign-out is slow, check the processes named in the event."},"https://learn.microsoft.com/en-us/troubleshoot/windows-server/user-profiles-and-logon/windows-log-off-errors-events",true},
@@ -255,6 +259,27 @@ inline constexpr RepairError repairErrors[]={
 };
 inline const RepairError* wayFixError(unsigned code){
  for(const auto& entry:repairErrors)if(entry.code==code)return &entry;
+ return nullptr;
+}
+
+// Common Windows Update failure codes (HRESULTs) in plain words, for WayLog's update rows.
+struct UpdateError {std::uint32_t code;const wchar_t* meaning;};
+inline constexpr UpdateError updateErrors[]={
+ {0x80070002,L"a file the update needed was missing, often a damaged download cache"},
+ {0x80070003,L"a folder the update needed was missing, often a damaged download cache"},
+ {0x80070005,L"Windows denied access to a file or setting the update needed"},
+ {0x8007000E,L"Windows ran out of memory during the update"},
+ {0x80070020,L"another program, often security software, was using a file the update needed"},
+ {0x80070070,L"there was not enough free disk space"},
+ {0x8007045B,L"Windows was shutting down during the update"},
+ {0x800705B4,L"the update timed out"},
+ {0x80070643,L"the installer of the update failed"},
+ {0x80073712,L"the Windows component store is damaged"},
+ {0x80073D02,L"the app was in use while Windows tried to update it"},
+ {0x800F081F,L"Windows could not find the source files the update needed"},
+};
+inline const wchar_t* updateError(std::uint32_t code){
+ for(const auto& entry:updateErrors)if(entry.code==code)return entry.meaning;
  return nullptr;
 }
 

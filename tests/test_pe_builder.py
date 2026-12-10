@@ -1,3 +1,4 @@
+import ctypes
 import hashlib
 import io
 import json
@@ -117,6 +118,22 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertIn('Missing x64 WinPE boot image', output)
 
+    def test_unavailable_output_drive_fails_preflight(self):
+        drives = ctypes.windll.kernel32.GetLogicalDrives()
+        self.assertNotEqual(drives, 0)
+        drive = next((f'{letter}:/' for index, letter in enumerate('ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+                      if not drives & (1 << index)), None)
+        if drive is None:
+            self.skipTest('All drive letters are in use')
+        output = Path(drive) / 'missing' / 'ISO output'
+        result = subprocess.run(
+            [sys.executable, '-B', str(Path(pe.__file__)), str(self.release), str(output),
+             '--adk-root', str(self.kit), '--check'],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f'Output drive is unavailable: {output.anchor}', result.stderr)
+
     def preview(self, *options):
         with patch.object(pe, 'is_admin', return_value=False), patch.object(
             pe, 'output_volume', return_value=('NTFS', 20 << 30)
@@ -148,6 +165,31 @@ class BuilderTests(unittest.TestCase):
         self.assertIn('arm.inf (no x64', output)
         self.assertIn('unsigned.inf (unsigned', output)
         self.assertIn('network.inf', output)
+
+    def test_explicit_driver_folder_requires_an_eligible_inf(self):
+        folder = self.root / 'x86 drivers'
+        folder.mkdir()
+        (folder / 'network.inf').write_text('[DefaultInstall.NTx86]\n')
+        with patch.object(pe, 'verify_driver_signature') as verify:
+            code, output = self.preview('--dry-run', '--drivers', str(folder))
+        self.assertEqual(code, 1)
+        self.assertIn('network.inf (no x64 target)', output)
+        self.assertIn(f'Driver folder has no eligible x64 drivers: {folder}', output)
+        verify.assert_not_called()
+
+    def test_automatic_catalog_folders_can_have_no_eligible_infs(self):
+        cache = self.release / 'Waymark-Data/Drivers/Network/X64'
+        for name in ('Catalog-empty', 'Catalog-x86'):
+            folder = cache / name
+            folder.mkdir(parents=True)
+            (folder / 'PROVENANCE.json').write_text('{"origin": "catalog"}')
+        (cache / 'Catalog-x86/network.inf').write_text('[DefaultInstall.NTx86]\n')
+        with patch.dict(pe.os.environ, {'LOCALAPPDATA': str(self.root), 'WAYMARK_OWNER_EXE': ''}):
+            code, output = self.preview('--dry-run')
+        self.assertEqual(code, 0, output)
+        self.assertIn('Catalog-empty (0 of 0 INFs eligible for x64)', output)
+        self.assertIn('Catalog-x86 (0 of 1 INFs eligible for x64)', output)
+        self.assertNotIn('/Add-Driver', output)
 
     def test_invalid_option_sources_fail_before_servicing(self):
         invalid_wim = self.root / 'bad.wim'
@@ -346,6 +388,23 @@ class BuilderTests(unittest.TestCase):
     def test_mount_failure_without_registration(self):
         self.assertEqual(
             self.exercise_build(fail='mount', discard_fails=True, registered=False)[-1], 'mounted')
+
+
+class NativeBuilderListTests(unittest.TestCase):
+    # The native WaymarkPEBuilder.exe refuses a kit whose payload.json names a file it does not know.
+    def test_native_lists_match(self):
+        import re
+        source = (ROOT / 'src/pe_builder_core.hpp').read_text(encoding='utf-8')
+
+        def native(function):
+            body = re.search(function + r'\(\)\{static const std::vector<[^>]+>+ v\{(.*?)\};return v;\}', source, re.S)
+            self.assertIsNotNone(body, function)
+            return body.group(1)
+
+        self.assertEqual(re.findall(r'L"([^"]+)"', native('requiredFiles')), list(pe.REQUIRED))
+        self.assertEqual(re.findall(r'L"([^"]+)"', native('optionalFiles')), [pe.WAYSENSE, *pe.OPTIONAL])
+        self.assertEqual(dict(re.findall(r'\{L"([^"]+)","([0-9a-f]{64})"\}', native('pawnioPins'))),
+                         {pe.PAWNIO_FOLDER + name: sha for name, sha in pe.PAWNIO_PINS.items()})
 
 
 if __name__ == '__main__':

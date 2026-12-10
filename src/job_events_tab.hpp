@@ -13,11 +13,15 @@
 #include <thread>
 
 namespace job_events {
-enum : int {SystemTab=489,AppTab=490,List=700,Detail,Refresh,Copy,Save,Banner,SaveTab,FindingsList,FindingAction,DetailAction,DetailTitle,DetailChips,MeaningTitle,Meaning,AdviceTitle,Advice,MessageTitle,FindingsTitle};
-inline constexpr int days=7;
+enum : int {SystemTab=489,AppTab=490,List=700,Detail,Refresh,Copy,Save,Banner,SaveTab,FindingsList,FindingAction,DetailAction,DetailTitle,DetailChips,MeaningTitle,Meaning,AdviceTitle,Advice,MessageTitle,FindingsTitle,SearchOnline};
+inline constexpr int days=7,cardWidth=270,cardHeight=62; // finding cards, in DIPs
 inline HWND tabs[2],list,detail,banner,buttons[4],findingsTitle,findingsList,findingAction;
-inline HWND detailTitle,detailChips,meaningTitle,detailMeaning,adviceTitle,detailAdvice,messageTitle,detailAction;
+inline HWND detailTitle,detailChips,meaningTitle,detailMeaning,adviceTitle,detailAdvice,messageTitle,detailAction,searchButton;
 inline bool app=false,page=false;
+// The detail pane's shape: "What it means" and "What to try" only when the knowledge base explains the selection, and one action row.
+// The Job window lays the pane out from these and is asked again (relayout) when they change.
+inline bool explained=false,actionRow=false;
+inline std::function<void()> relayout;
 inline int bannerTone=0;inline std::wstring bannerText,summaryText;
 inline std::vector<win_events::Event> events;
 inline std::vector<win_events::Finding> findings;
@@ -72,22 +76,57 @@ inline void syncFindings(){
  SendMessageW(findingsList,LB_SETCURSEL,position,0);
  SendMessageW(findingsList,LB_SETTOPINDEX,position,0);
 }
+// Card colour: a timeline finding takes its worst event; the others their tool (crashes, drives and hardware are problems).
+inline int findingTone(const win_events::Finding& f){
+ if(!f.members.empty()){int worst=4;for(auto i:f.members)if(i<events.size())worst=std::min(worst,events[i].level);return win_events::tone(worst);}
+ using A=win_events::Action;
+ return f.action==A::BlueScreens||f.action==A::DriveHealth||f.action==A::Recovery||f.action==A::Diagnostics?3:2;
+}
+// "12 entries · 2026-12-04 to 2026-12-06"
+inline std::wstring findingFacts(const win_events::Finding& f){
+ auto first=f.first,last=f.last;
+ if(!f.members.empty()){first=last=0;for(auto i:f.members)if(i<events.size()){const auto t=events[i].time;if(!first||t<first)first=t;last=std::max(last,t);}}
+ const auto start=first?win_events::timeText(first).substr(0,10):std::wstring(),end=last?win_events::timeText(last).substr(0,10):std::wstring();
+ return win_events::entryCount(f.times)+(start.empty()?L"":L" \x00B7 "+start+(end==start||end.empty()?L"":L" to "+end));
+}
+// Microsoft Learn search for an event the knowledge base does not explain: only the source and event ID leave the PC.
+inline std::wstring searchUrl(const win_events::Event& e){
+ const auto terms=e.provider+L" event "+std::to_wstring(e.id);
+ std::wstring url=L"https://learn.microsoft.com/en-us/search/?terms=";
+ for(const wchar_t c:terms){
+  if((c<128&&iswalnum(c))||c==L'-'||c==L'.'||c==L'_')url+=c;
+  else if(c<128){wchar_t hex[4];swprintf_s(hex,L"%%%02X",unsigned(c));url+=hex;}
+ }
+ return url;
+}
 inline std::vector<std::pair<std::wstring,int>> chips;
 inline bool draw(LPARAM lp){
  auto p=reinterpret_cast<DRAWITEMSTRUCT*>(lp);if(!p)return false;
  if(p->hwndItem==banner){ui::buffered(p,[](DRAWITEMSTRUCT* d){ui::banner(d->hDC,d->rcItem,bannerTone,bannerText,ui::ground);});return true;}
  if(p->hwndItem==findingsList){
+  // One card per finding in a horizontal row: a severity bar, the title, then the count and date range.
   ui::buffered(p,[](DRAWITEMSTRUCT* d){
    const bool selected=(d->itemState&ODS_SELECTED)!=0;
-   const auto back=ui::highContrast?GetSysColor(selected?COLOR_HIGHLIGHT:COLOR_WINDOW):selected?ui::tintAccent():ui::white;
-   auto brush=CreateSolidBrush(back);FillRect(d->hDC,&d->rcItem,brush);DeleteObject(brush);
+   const auto window=ui::highContrast?GetSysColor(COLOR_WINDOW):ui::white;
+   auto brush=CreateSolidBrush(window);FillRect(d->hDC,&d->rcItem,brush);DeleteObject(brush);
    if(d->itemID>=findings.size())return;
-   const auto old=SelectObject(d->hDC,ui::body);SetBkMode(d->hDC,TRANSPARENT);
-   SetTextColor(d->hDC,ui::highContrast?GetSysColor(selected?COLOR_HIGHLIGHTTEXT:COLOR_WINDOWTEXT):selected?ui::accent:ui::ink);
-   RECT r=d->rcItem;r.left+=ui::d(6);r.right-=ui::d(4);
-   const auto label=win_events::findingText(findings[d->itemID]);
-   DrawTextW(d->hDC,label.c_str(),-1,&r,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
-   if(d->itemState&ODS_FOCUS)DrawFocusRect(d->hDC,&d->rcItem);
+   const auto& f=findings[d->itemID];
+   RECT box=d->rcItem;InflateRect(&box,-ui::d(4),-ui::d(3));
+   const auto fill=ui::highContrast?GetSysColor(selected?COLOR_HIGHLIGHT:COLOR_WINDOW):selected?ui::tintAccent():ui::white;
+   ui::roundRect(d->hDC,box,ui::d(6),fill,ui::highContrast?GetSysColor(COLOR_WINDOWTEXT):selected?ui::accent:ui::hairline());
+   COLORREF tint{},strong{};ui::tone(findingTone(f),tint,strong);
+   RECT bar{box.left+ui::d(5),box.top+ui::d(8),box.left+ui::d(9),box.bottom-ui::d(8)};
+   auto barBrush=CreateSolidBrush(strong);FillRect(d->hDC,&bar,barBrush);DeleteObject(barBrush);
+   SetBkMode(d->hDC,TRANSPARENT);
+   const auto text=ui::highContrast?GetSysColor(selected?COLOR_HIGHLIGHTTEXT:COLOR_WINDOWTEXT):ui::ink;
+   RECT r{bar.right+ui::d(9),box.top+ui::d(8),box.right-ui::d(10),box.top+ui::d(30)};
+   const auto old=SelectObject(d->hDC,ui::strong);SetTextColor(d->hDC,selected&&!ui::highContrast?ui::accent:text);
+   DrawTextW(d->hDC,f.label.c_str(),-1,&r,DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+   r.top=r.bottom+ui::d(2);r.bottom=box.bottom-ui::d(6);
+   SelectObject(d->hDC,ui::captionFont);SetTextColor(d->hDC,ui::highContrast?text:ui::muted);
+   const auto facts=findingFacts(f);
+   DrawTextW(d->hDC,facts.c_str(),-1,&r,DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+   if((d->itemState&ODS_FOCUS)&&!(d->itemState&ODS_NOFOCUSRECT)){RECT focus=box;InflateRect(&focus,-ui::d(2),-ui::d(2));DrawFocusRect(d->hDC,&focus);}
    SelectObject(d->hDC,old);
   });
   return true;
@@ -140,19 +179,20 @@ inline LRESULT CALLBACK messageProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWO
 }
 
 // One glyph per win_events::Group, in order; call again after a DPI change.
+// The images are row-tall, so every row has one fixed height with room for the level pill (no clipped or overlapping rows).
 inline void rowArrows(){
- const int size=ui::d(16);
- HIMAGELIST images=ImageList_Create(size,size,ILC_COLOR24|ILC_MASK,3,0);if(!images)return;
+ const int size=ui::d(16),tall=ui::d(28);
+ HIMAGELIST images=ImageList_Create(size,tall,ILC_COLOR24|ILC_MASK,3,0);if(!images)return;
  HDC screen=GetDC(nullptr),mem=CreateCompatibleDC(screen);
- HBITMAP bitmap=CreateCompatibleBitmap(screen,size,size);
+ HBITMAP bitmap=CreateCompatibleBitmap(screen,size,tall);
  const COLORREF transparent=RGB(255,0,255);
- const RECT box{0,0,size,size};
+ const RECT box{0,0,size,tall};
  auto ground=CreateSolidBrush(transparent);
  auto pen=CreatePen(PS_SOLID,1,ui::highContrast?GetSysColor(COLOR_WINDOWTEXT):ui::muted);
  const auto oldPen=SelectObject(mem,pen);
- const int mid=size/2,half=ui::d(3);
- const POINT right[]={{mid-half,mid-half},{mid,mid},{mid-half,mid+half}};
- const POINT down[]={{mid-half,mid-half},{mid,mid},{mid+half,mid-half}};
+ const int mid=size/2,midY=tall/2,half=ui::d(3);
+ const POINT right[]={{mid-half,midY-half},{mid,midY},{mid-half,midY+half}};
+ const POINT down[]={{mid-half,midY-half},{mid,midY},{mid+half,midY-half}};
  for(int state=0;state<3;++state){
   const auto old=SelectObject(mem,bitmap);
   FillRect(mem,&box,ground);
@@ -170,8 +210,8 @@ inline void create(HWND w){tabs[0]=ui::button(w,L"System events",SystemTab);tabs
  ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);grouped::enable(list);groupIcons();
  const wchar_t* columns[]={L"Event",L"Level",L"Count",L"Last seen",L"Source"};for(int c=0;c<5;++c){LVCOLUMNW col{};col.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT;col.fmt=c==2?LVCFMT_RIGHT:LVCFMT_LEFT;col.pszText=const_cast<wchar_t*>(columns[c]);col.cx=100;ListView_InsertColumn(list,c,&col);}ui::modern(list);ui::polishList(list);
  banner=CreateWindowW(L"STATIC",L"",WS_CHILD|SS_OWNERDRAW,0,0,1,1,w,(HMENU)(INT_PTR)Banner,nullptr,nullptr);
- findingsTitle=ui::text(w,L"Findings across both logs — Select a finding to see its action",FindingsTitle,ui::strong);
- findingsList=CreateWindowW(L"LISTBOX",L"Findings across both logs",WS_CHILD|WS_TABSTOP|WS_VSCROLL|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS|WS_HSCROLL,0,0,1,1,w,(HMENU)(INT_PTR)FindingsList,nullptr,nullptr);
+ findingsTitle=ui::text(w,L"Findings across both logs",FindingsTitle,ui::strong);
+ findingsList=CreateWindowW(L"LISTBOX",L"Findings across both logs",WS_CHILD|WS_TABSTOP|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS|LBS_MULTICOLUMN|WS_HSCROLL,0,0,1,1,w,(HMENU)(INT_PTR)FindingsList,nullptr,nullptr);
  findingAction=ui::glyphButton(w,L"",FindingAction,0xE72A);
  buttons[0]=ui::glyphButton(w,L"Refresh",Refresh,0xE72C);
  buttons[1]=ui::glyphButton(w,L"Copy",Copy,0xE8C8);
@@ -184,6 +224,7 @@ inline void create(HWND w){tabs[0]=ui::button(w,L"System events",SystemTab);tabs
  adviceTitle=ui::text(w,L"What to try",AdviceTitle,ui::strong);
  detailAdvice=ui::text(w,L"",Advice,ui::captionFont);
  detailAction=ui::glyphButton(w,L"",DetailAction,0xE72A);
+ searchButton=ui::glyphButton(w,L"Search this event online",SearchOnline,0xE721);
  messageTitle=ui::text(w,L"Windows message",MessageTitle,ui::strong);
  detail=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_TABSTOP|WS_VSCROLL|ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL,0,0,1,1,w,(HMENU)(INT_PTR)Detail,nullptr,nullptr);
  ui::autoScroll(detail);SetWindowSubclass(detail,messageProc,17,0);
@@ -193,10 +234,8 @@ inline void fonts(){
  for(HWND c:{findingsTitle,meaningTitle,adviceTitle,messageTitle})SendMessageW(c,WM_SETFONT,WPARAM(ui::strong),TRUE);
  for(HWND c:{detailMeaning,detailAdvice})SendMessageW(c,WM_SETFONT,WPARAM(ui::captionFont),TRUE);
  SendMessageW(detailTitle,WM_SETFONT,WPARAM(ui::section),TRUE);
- int width=0;
- for(const auto& f:findings)width=std::max(width,ui::textPx(findingsList,ui::body,win_events::findingText(f).c_str()));
- SendMessageW(findingsList,LB_SETITEMHEIGHT,0,ui::d(21));
- SendMessageW(findingsList,LB_SETHORIZONTALEXTENT,WPARAM(width+ui::d(10)),0);
+ SendMessageW(findingsList,LB_SETITEMHEIGHT,0,ui::d(cardHeight));
+ SendMessageW(findingsList,LB_SETCOLUMNWIDTH,WPARAM(ui::d(cardWidth)),0);
 }
 inline const VisibleRow* currentRow(){
  const auto at=ListView_GetNextItem(list,-1,LVNI_SELECTED);
@@ -217,12 +256,34 @@ inline win_events::Action actionForSelection(){
  if(timelineSelection())return win_events::Action::None;
  const auto* e=selected();return e?win_events::help(*e).action:win_events::Action::None;
 }
+// The plain meaning of a Windows Update failure code ("0x80070070" or "2147942512"), or nullptr.
+inline const wchar_t* updateCodeMeaning(const win_events::Event& e){
+ auto code=e.updateCode.empty()?win_events::updateFailure(e.message).code:e.updateCode;
+ if(code.empty())return nullptr;
+ wchar_t* end=nullptr;
+ const auto value=code.rfind(L"0x",0)==0||code.rfind(L"0X",0)==0?std::wcstoul(code.c_str()+2,&end,16):std::wcstoul(code.c_str(),&end,10);
+ return end&&*end==0?knowledge::updateError(std::uint32_t(value)):nullptr;
+}
+// One event the knowledge base does not explain: offer the online search instead of generic advice.
+inline bool searchable(){return !timelineSelection()&&selected()&&!explained;}
+inline void detailVisibility(){
+ for(HWND c:{meaningTitle,detailMeaning,adviceTitle,detailAdvice})ShowWindow(c,page&&explained?SW_SHOWNA:SW_HIDE);
+ ShowWindow(searchButton,page&&searchable()?SW_SHOWNA:SW_HIDE);
+ actionButton(detailAction,actionForSelection());
+}
 inline void show(bool on){
  page=on;
  for(HWND c:{tabs[0],tabs[1],list,detail,banner,buttons[0],buttons[1],buttons[2],buttons[3],detailTitle,detailChips,
-             meaningTitle,detailMeaning,adviceTitle,detailAdvice,messageTitle})ShowWindow(c,on?SW_SHOWNA:SW_HIDE);
+             messageTitle})ShowWindow(c,on?SW_SHOWNA:SW_HIDE);
  for(HWND c:{findingsTitle,findingsList})ShowWindow(c,on&&!findings.empty()?SW_SHOWNA:SW_HIDE);
- actionButton(findingAction,actionForFinding());actionButton(detailAction,actionForSelection());
+ actionButton(findingAction,actionForFinding());detailVisibility();
+}
+// Opens the search in the technician's browser: through Explorer when elevated, so the browser never runs as administrator.
+inline void openSearch(HWND w){
+ const auto* e=selected();if(!e)return;
+ const auto url=searchUrl(*e),quoted=L"\""+url+L"\"";
+ const bool admin=ui::elevated();
+ ShellExecuteW(w,L"open",admin?L"explorer.exe":url.c_str(),admin?quoted.c_str():nullptr,nullptr,SW_SHOWNORMAL);
 }
 // Plain text of one event, for Copy and Save events.
 using win_events::entryCount;
@@ -240,6 +301,8 @@ inline void showSelection(){
  const auto* row=currentRow();
  const auto* e=row?&eventFor(*row):nullptr;
  const auto* finding=timelineSelection();
+ const bool wasExplained=explained,hadActionRow=actionRow;
+ explained=finding||(e&&*win_events::help(*e).meaning);
  chips.clear();
  if(finding){
   chips={{entryCount(finding->times),0}};
@@ -266,8 +329,9 @@ inline void showSelection(){
   const auto summary=whole?win_events::summarizeRow(group,events):win_events::RowSummary{win_events::title(*e),{},false};
   if(whole&&group.repeatEvery)chips.insert(chips.begin(),{win_events::repeatCadence(group,events,currentTime()),0});
   SetWindowTextW(detailTitle,summary.title.c_str());
-  SetWindowTextW(detailMeaning,*help.meaning?help.meaning:summary.mixed?L"These entries share a source and event ID.":L"Windows recorded the event below.");
-  SetWindowTextW(detailAdvice,*help.advice?help.advice:L"Use the source, event ID and time to check related entries.");
+  std::wstring meaning=help.meaning;
+  if(*help.meaning)if(const auto* code=updateCodeMeaning(*e))meaning+=std::wstring(L" This time ")+code+L".";
+  SetWindowTextW(detailMeaning,meaning.c_str());SetWindowTextW(detailAdvice,help.advice);
   SetWindowTextW(messageTitle,summary.mixed?L"Group details":L"Windows message");
   auto message=summary.mixed?(summary.items.empty()?L"Expand the group to read the individual Windows messages.":summary.items):e->message;
   if(whole&&group.repeatEvery&&summary.mixed)message=summary.items.empty()?e->message:summary.items+L"\r\n\r\n"+e->message;
@@ -280,7 +344,10 @@ inline void showSelection(){
  std::wstring facts;for(const auto& chip:chips){if(!facts.empty())facts+=L", ";facts+=chip.first;}
  SetWindowTextW(detailChips,facts.c_str());InvalidateRect(detailChips,nullptr,FALSE);
  EnableWindow(buttons[1],(e||finding)&&!busy);EnableWindow(buttons[2],(e||finding)&&!busy);
- EnableWindow(buttons[3],!shown.empty()&&!busy);actionButton(detailAction,actionForSelection());
+ EnableWindow(buttons[3],!shown.empty()&&!busy);
+ actionRow=actionForSelection()!=win_events::Action::None||searchable();
+ detailVisibility();
+ if((explained!=wasExplained||actionRow!=hadActionRow)&&relayout)relayout();
 }
 inline void selectFirst(){
  if(selected()||timelineSelection())return;

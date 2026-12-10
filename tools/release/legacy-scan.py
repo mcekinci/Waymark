@@ -129,6 +129,9 @@ def public_binary_words(raw, path, digest):
         # A RIP-relative load in WDIAG (0.9.7.8) whose displacement bytes spell the label.
         'Apps/Legacy/X64/WaymarkWdiag.exe':
             (COMPILER_SWITCH[1:-1], '4c 8b 0d 47 73 09 00 41 b8 05 00 00 00 48', 3),
+        # An x64 exception-table RVA in WayStart (0.9.8) whose bytes spell the label.
+        'Apps/Legacy/X64/WaymarkWayStart.exe':
+            (COMPILER_SWITCH[1:-1], 'a0 71 09 00 67 73 09 00 f8 3a 15 00 70 73', 4),
         'Apps/Support/X86/WaymarkWayClean.exe':
             ('M' + 'RI', '04 6c 7b cd 06 6d 52 69 63 68 7a cd 06 6d', 5),
     }
@@ -273,7 +276,12 @@ if __name__ == '__main__':
     parser.add_argument('--public', action='store_true', help='block private component names in source')
     parser.add_argument('--index', action='store_true', help='read staged Git paths and blobs')
     parser.add_argument('--match-files', action='store_true', help='verify index blobs equal the generated files')
+    parser.add_argument('--optional', action='store_true',
+                        help='skip with a notice when the private term list is absent (clean public builds)')
     options = parser.parse_args()
+    if options.optional and not (Path(__file__).resolve().parents[1] / 'private/legacy_terms.json').is_file():
+        print('Legacy scan skipped: the maintainer term list (tools/private/legacy_terms.json) is not present.')
+        raise SystemExit(0)
     if not options.root.is_dir():
         parser.error(f'not a directory: {options.root}')
     if options.index and not options.public or options.match_files and not options.index:

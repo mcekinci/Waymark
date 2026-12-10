@@ -425,9 +425,12 @@ def catalog_sources(release):
                 yield str(path)
 
 
-def inspect_drivers(values):
+def inspect_drivers(values, *, automatic=()):
+    folders = dict.fromkeys(driver_sources(values), True)
+    for folder in automatic:
+        folders.setdefault(Path(folder), False)
     inputs = []
-    for folder in driver_sources(values):
+    for folder, required in folders.items():
         infs, recurse = driver_infs(folder)
         accepted = []
         for inf in infs:
@@ -444,8 +447,12 @@ def inspect_drivers(values):
                 print(f'  Add {inf.relative_to(folder)}')
                 accepted.append(inf)
         print(f'Driver folder: {folder} ({len(accepted)} of {len(infs)} INFs eligible for x64)')
-        if not infs:
-            raise ValueError(f'Driver folder has no INF packages: {folder}')
+        if not accepted:
+            if required:
+                if not infs:
+                    raise ValueError(f'Driver folder has no INF packages: {folder}')
+                raise ValueError(f'Driver folder has no eligible x64 drivers: {folder}')
+            continue
         # Point DISM at individual INFs for a mixed folder so /Recurse cannot add skipped packages.
         inputs.extend([folder] if recurse and len(accepted) == len(infs) else accepted)
     return inputs
@@ -478,7 +485,10 @@ def is_admin():
 
 def output_volume(path):
     while not path.exists():
-        path = path.parent
+        parent = path.parent
+        if parent == path:
+            raise ValueError(f'Output drive is unavailable: {path}. Reconnect it or choose another output folder.')
+        path = parent
     if not path.is_dir():
         raise ValueError('The output folder is inside a file.')
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -760,7 +770,7 @@ def main(argv=None):
         if filesystem != 'NTFS' or free < MIN_FREE:
             print('Choose a local NTFS output folder with at least 8 GiB free.')
             missing.append('output space or filesystem')
-        driver_inputs = inspect_drivers([*args.drivers, *catalog_sources(args.release)])
+        driver_inputs = inspect_drivers(args.drivers, automatic=catalog_sources(args.release))
         winre = None
         if use_winre:
             winre = args.winre.absolute() if args.winre else find_winre()

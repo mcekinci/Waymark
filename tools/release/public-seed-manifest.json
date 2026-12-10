@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "seed": 1,
+  "files": [
+    {
+      "path": "ArchiveEngine/X64/7z.dll",
+      "sha256": "500db9eb17f3c21b729ba41dd02ecfe1823da05028c7e4ba129084cc74cc364e",
+      "bytes": 1897984,
+      "origin": "https://www.7-zip.org/download.html",
+      "notice": "WaymarkFiles/third_party/7zip-26.06/License.txt"
+    },
+    {
+      "path": "ArchiveEngine/X86/7z.dll",
+      "sha256": "af55cda37bb7c02b9dbc91786e33d2a86095ce83878fe79a820ea9e22ab1e5b1",
+      "bytes": 1312256,
+      "origin": "https://www.7-zip.org/download.html",
+      "notice": "WaymarkFiles/third_party/7zip-26.06/License.txt"
+    },
+    {
+      "path": "PawnIO/AMDFamily17.bin",
+      "sha256": "dae74615761b78bdf064dfb3e136252ddcc6fc727d88f14738d0e5800d427a91",
+      "bytes": 10652,
+      "origin": "https://github.com/namazso/",
+      "notice": "resources/pawnio/COPYING-modules.txt"
+    },
+    {
+      "path": "PawnIO/IntelMSR.bin",
+      "sha256": "30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12",
+      "bytes": 5452,
+      "origin": "https://github.com/namazso/",
+      "notice": "resources/pawnio/COPYING-modules.txt"
+    },
+    {
+      "path": "PawnIO/PawnIO_setup.exe",
+      "sha256": "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032",
+      "bytes": 3410960,
+      "origin": "https://github.com/namazso/",
+      "notice": "resources/pawnio/COPYING-driver.txt"
+    }
+  ],
+  "asset_sha256": "6f2426eb1acc88e65e7d9544dc1a10fd454a0988274310149245bef0717a772e"
+}

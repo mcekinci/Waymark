@@ -68,21 +68,28 @@ bool ordinaryRuntime(const startup_services::Entry& entry,const image_metadata::
 }
 }
 
-ServiceImages serviceImages(const startup_services::Entry& entry,const std::wstring& windows){
- if(!path(windows)||entry.snapshot.state!=State::Known||!entry.configComplete||
-    !entry.safety.ordinaryService||entry.safety.protectedTarget||
+ServiceImages serviceImages(const startup_services::Entry& entry,const std::wstring& windows,bool forChange){
+ if(!path(windows)||!entry.configComplete||entry.binaryPath.state!=State::Known||entry.serviceType.state!=State::Known)return {};
+ const auto type=entry.serviceType.value;
+ if(forChange&&(entry.snapshot.state!=State::Known||!entry.safety.ordinaryService||entry.safety.protectedTarget||
     entry.launchProtection.state!=State::Known||entry.launchProtection.value!=SERVICE_LAUNCH_PROTECTED_NONE||
     entry.errorControl.state!=State::Known||entry.errorControl.value>=SERVICE_ERROR_SEVERE||
-    entry.binaryPath.state!=State::Known||entry.serviceType.state!=State::Known)return {};
- const auto kind=entry.serviceType.value;
+    (type!=SERVICE_WIN32_OWN_PROCESS&&type!=SERVICE_WIN32_SHARE_PROCESS)))return {};
+ const auto kind=type&SERVICE_WIN32;
  if(kind!=SERVICE_WIN32_OWN_PROCESS&&kind!=SERVICE_WIN32_SHARE_PROCESS)return {};
  const std::wstring command(entry.binaryPath.value.begin(),entry.binaryPath.value.end());
  if(command.size()>32767||command.find(L'\0')!=command.npos)return {};
- const auto parsed=image_metadata::literalCommandImage(expandRoot(command,windows,true));
+ auto expanded=expandRoot(command,windows,true);
+ const std::size_t offset=!expanded.empty()&&expanded.front()==L'"'?1:0;
+ constexpr std::wstring_view alias=L"\\SystemRoot";
+ if(!forChange&&prefix(std::wstring_view(expanded).substr(offset),L"\\SystemRoot\\"))
+  expanded.replace(offset,alias.size(),windows);
+ const auto parsed=image_metadata::literalCommandImage(expanded);
  if(parsed.state!=State::Known||parsed.path.find(L'%')!=parsed.path.npos||
     parsed.path.front()==L'\\'||!suffix(parsed.path,L".exe"))return {};
- if(kind==SERVICE_WIN32_OWN_PROCESS)return {parsed.path,{}};
- if(!equal(parsed.path,windows+L"\\System32\\svchost.exe")||entry.serviceDll.state!=State::Known||
+ const bool nativeHost=equal(parsed.path,windows+L"\\System32\\svchost.exe");
+ if(kind==SERVICE_WIN32_OWN_PROCESS&&(forChange||!nativeHost))return {parsed.path,{}};
+ if(!nativeHost||entry.serviceDll.state!=State::Known||
     entry.serviceDllText.state!=State::Known||(entry.serviceDll.value.type!=REG_SZ&&entry.serviceDll.value.type!=REG_EXPAND_SZ))
   return {};
  const auto dll=expandRoot(std::wstring(entry.serviceDllText.value.begin(),entry.serviceDllText.value.end()),
@@ -91,12 +98,18 @@ ServiceImages serviceImages(const startup_services::Entry& entry,const std::wstr
  return {parsed.path,dll};
 }
 
+bool microsoftPublisher(const image_metadata::Facts& facts){
+ return facts.state==State::Known&&facts.signature.state==State::Known&&facts.signer.state==State::Known&&
+    facts.issuer.state==State::Known&&facts.signerOrganization.state==State::Known&&
+    equal(facts.signerOrganization.value,L"Microsoft Corporation")&&
+    containsMicrosoft(facts.signer.value)&&containsMicrosoft(facts.issuer.value);
+}
+
 bool servicePublisher(const image_metadata::Facts& facts,bool windowsHost){
  if(facts.state!=State::Known||facts.machine.state!=State::Known||facts.signature.state!=State::Known||
     facts.signer.state!=State::Known||facts.issuer.state!=State::Known||facts.signerOrganization.state!=State::Known||
     facts.signerOrganization.value.empty()||facts.sha256.state!=State::Known)return false;
- if(windowsHost)return equal(facts.signerOrganization.value,L"Microsoft Corporation")&&
-    containsMicrosoft(facts.signer.value)&&containsMicrosoft(facts.issuer.value);
+ if(windowsHost)return microsoftPublisher(facts);
  return !containsMicrosoft(facts.signerOrganization.value)&&!containsMicrosoft(facts.signer.value)&&
     !containsMicrosoft(facts.issuer.value)&&
     !(facts.company.state==State::Known&&containsMicrosoft(facts.company.value));

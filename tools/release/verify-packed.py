@@ -51,7 +51,7 @@ def verify_downloads():
             if payload_version != version:
                 raise ValueError(payload_version)
             expected = notices | {'README.txt', 'README.md', 'build-waymark-pe.cmd',
-                                  'build_waymark_pe.py', 'payload.json'}
+                                  'build_waymark_pe.py', 'payload.json', 'WaymarkPEBuilder.exe'}
             expected.update('payload/' + name for name in files)
             validate_members(archive, expected)
     elif (out / pe_zip).exists():

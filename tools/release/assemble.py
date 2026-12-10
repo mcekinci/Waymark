@@ -8,7 +8,7 @@ import sys
 import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile
 from release_env import (
-    suite, out, work, version, packed, stage, setup_name, suite_zip, files_zip, pe_zip, plain_zip, shipped_files,
+    suite, out, work, version, previous, packed, stage, setup_name, suite_zip, files_zip, pe_zip, plain_zip, shipped_files,
 )
 from public_drivers import public_release
 from plain_portable import members as plain_members
@@ -55,13 +55,18 @@ def stage_public_pe(root):
             hashes[name] = digest(stream)
     for name in ('build-waymark-pe.cmd', 'build_waymark_pe.py', 'README.md'):
         shutil.copyfile(builder / name, root / name)
+    shutil.copyfile(work / 'WaymarkPEBuilder.exe', root / 'WaymarkPEBuilder.exe')
     for name in ('LICENSE', 'THIRD-PARTY-NOTICES.txt'):
         shutil.copyfile(sources[name], root / name)
     (root / 'README.txt').write_text(
         f'Waymark PE Builder {version}\n\n'
         'Verify and extract the PE Builder ZIP. Keep its files together.\n'
-        f'Run build-waymark-pe.cmd and select Waymark-Suite-{version}.zip\n'
-        'or its release folder. See README.md for prerequisites and examples.\n',
+        'Run WaymarkPEBuilder.exe to build an ISO or USB stick from your own\n'
+        'Windows. It needs no Python and no ADK. The image is for your own use;\n'
+        'do not share or redistribute it.\n\n'
+        'The ADK builder stays for this version: run build-waymark-pe.cmd and\n'
+        f'select Waymark-Suite-{version}.zip or its release folder.\n'
+        'See README.md for prerequisites and examples.\n',
         encoding='utf-8')
     (root / 'payload.json').write_text(
         json.dumps({'version': version, 'files': hashes}, indent=2) + '\n', encoding='utf-8')
@@ -69,7 +74,7 @@ def stage_public_pe(root):
                for path in sorted(root.rglob('*')) if path.is_file()}
     scan('PE builder', members, 'payload/' + PAWNIO_FOLDER + 'PawnIO_setup.exe')
     subprocess.run([sys.executable, str(Path(__file__).with_name('legacy-scan.py')),
-                    str(root), '--public'], check=True)
+                    str(root), '--public', *([] if previous else ['--optional'])], check=True)
     return members
 
 

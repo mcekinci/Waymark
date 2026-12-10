@@ -18,7 +18,7 @@ enum class View { Locations, Addons, Undo, System }; // System shows the same en
 constexpr std::size_t slot(View v){return static_cast<std::size_t>(v);}
 constexpr bool startupView(View v){return v==View::Locations||v==View::System;}
 struct Source {std::uint64_t id=0;std::wstring name,detail;State state=State::Pending;unsigned views=1;std::uint32_t error=0;std::uint8_t group=0xff;};
-struct Entry {std::uint64_t source=0;startup_core::Snapshot snapshot;startup_core::Safety safety;std::wstring name,command,image,company,architecture,signer,issuer,hash,sizeDates,detail;std::optional<startup_core::RawState> restore;std::uint64_t review=0;std::wstring inspection,inspectionValues;};
+struct Entry {std::uint64_t source=0;startup_core::Snapshot snapshot;startup_core::Safety safety;std::wstring name,command,image,company,architecture,signer,issuer,hash,sizeDates,detail;std::optional<startup_core::RawState> restore;std::uint64_t review=0;std::wstring inspection,inspectionValues;std::vector<std::wstring> publisherImages;bool microsoftSigned=false;};
 struct Addon {std::uint64_t id=0,source=0;std::wstring name,kind,path,publisher,detail;State state=State::Pending;};
 enum class RecoveryState { Available, Applied, Incomplete, Conflicting, NotApplied, Restored };
 struct Recovery {std::uint64_t id=0,revision=0,source=0;std::wstring name,before,after,when,detail;RecoveryState state=RecoveryState::Incomplete;std::array<std::uint8_t,16> token{};std::uint64_t review=0;bool restoreReady=true;std::wstring inspection,inspectionValues;std::size_t targetKind=0;bool resolveCopy=false;};
@@ -54,14 +54,23 @@ inline std::wstring safeText(const std::wstring& text){
 }
 inline std::wstring fold(std::wstring text){if(!text.empty())CharLowerBuffW(text.data(),static_cast<DWORD>(text.size()));return text;} // filter matching ignores case
 inline std::wstring wide(const std::u16string& s){return {s.begin(),s.end()};}
-// Windows' own items: Microsoft (or unattributed) items started from the Windows folder, and Microsoft services.
-// Microsoft apps such as OneDrive and Teams, and vendor items even under the Windows folder (Realtek), stay in Startup items.
-// Company is version-info text, not a verified signature.
 inline bool systemItem(const Entry& e){
- const bool ms=fold(e.company+L"\n"+e.signer).find(L"microsoft")!=std::wstring::npos,unknown=e.company.empty()&&e.signer.empty();
- static const std::wstring dir=[]{wchar_t b[MAX_PATH]{};const auto n=GetSystemWindowsDirectoryW(b,MAX_PATH);return n&&n<MAX_PATH?fold(std::wstring(b,n)+L"\\"):std::wstring{};}();
- const auto c=fold(e.command);const bool win=(!dir.empty()&&c.find(dir)!=std::wstring::npos)||c.find(L"%windir%")!=std::wstring::npos||c.find(L"%systemroot%")!=std::wstring::npos;
- return win?(ms||unknown):(ms&&e.source==12);}
+ return e.microsoftSigned&&(std::holds_alternative<startup_core::ServiceId>(e.snapshot.id)||std::holds_alternative<startup_core::TaskId>(e.snapshot.id));
+}
+inline bool startupItem(const Entry& e){
+ if(systemItem(e))return false;
+ const auto service=std::get_if<startup_core::ServiceState>(&e.snapshot.raw);
+ return !service||service->start==startup_core::Start::Automatic||e.restore.has_value();
+}
+inline bool actionEligible(const Entry& e){
+ if(systemItem(e)||e.snapshot.state!=State::Known||e.safety.assessment!=State::Known||e.safety.self||e.safety.critical||e.safety.protectedTarget)return false;
+ const auto service=std::get_if<startup_core::ServiceState>(&e.snapshot.raw);
+ if(service)return e.safety.ordinaryService&&e.safety.verifiedNonMicrosoft&&
+  (service->start==startup_core::Start::Automatic||service->start==startup_core::Start::Manual||
+   (service->start==startup_core::Start::Disabled&&e.restore.has_value()));
+ const auto task=std::get_if<startup_core::TaskState>(&e.snapshot.raw);
+ return !task||task->present;
+}
 inline void keyNumber(std::string& key,std::uint64_t n){for(unsigned k=0;k<8;++k){key.push_back(static_cast<char>(n&255));n>>=8;}}
 inline void keyText(std::string& key,const std::u16string& text){keyNumber(key,text.size());for(auto c:text){key.push_back(static_cast<char>(c&255));key.push_back(static_cast<char>(c>>8));}}
 inline std::string identityKey(const startup_core::Identity& identity){std::string key(1,static_cast<char>(identity.index()));
@@ -84,13 +93,13 @@ inline std::wstring rawText(const startup_core::RawState& raw,std::size_t limit=
  else return L"Start type: "+std::to_wstring(static_cast<unsigned>(value.start))+L" / delayed: "+std::to_wstring(value.delayed)+L"\r\nImage: "+wide(value.image)+L"\r\nAccount: "+wide(value.account)+L"\r\nConfiguration: "+hexBytes(value.configuration);
  },raw);}
 struct InvalidInventory {};
-struct Prepared {Inventory data;std::array<std::vector<std::string>,4> keys;std::array<std::vector<std::wstring>,4> search;std::array<std::map<std::string,std::size_t>,4> index;std::map<std::uint64_t,std::size_t> sourceIndex;std::vector<bool> system;std::array<std::size_t,4> total{};}; // Locations and System both index every entry; system[i] and total say which tab shows it
+struct Prepared {Inventory data;std::array<std::vector<std::string>,4> keys;std::array<std::vector<std::wstring>,4> search;std::array<std::map<std::string,std::size_t>,4> index;std::map<std::uint64_t,std::size_t> sourceIndex;std::array<std::size_t,4> total{};}; // Both startup tabs index every entry so selection keys remain stable.
 inline std::shared_ptr<const Prepared> prepare(Inventory data){
  if(data.sources.size()>512||data.entries.size()>100000||data.addons.size()>100000||data.recovery.size()>100000)throw InvalidInventory{};
  auto out=std::make_shared<Prepared>();out->data=std::move(data);
  for(std::size_t i=0;i<out->data.sources.size();++i){const auto& s=out->data.sources[i];if(!s.id||s.views>7||!out->sourceIndex.emplace(s.id,i).second)throw InvalidInventory{};}
  const auto add=[&](View view,std::uint64_t source,std::string key,std::wstring search){const auto v=slot(view);const auto found=out->sourceIndex.find(source);if(found==out->sourceIndex.end()||!(out->data.sources[found->second].views&(1u<<(view==View::System?0:v)))||!out->index[v].emplace(key,out->keys[v].size()).second)throw InvalidInventory{};out->keys[v].push_back(std::move(key));out->search[v].push_back(fold(std::move(search)));};
- for(const auto& row:out->data.entries){if(row.snapshot.id.index()!=row.snapshot.raw.index())throw InvalidInventory{};const auto key=identityKey(row.snapshot.id);const auto search=row.name+L"\n"+row.command+L"\n"+row.image+L"\n"+row.company+L"\n"+row.signer;out->system.push_back(systemItem(row));add(View::Locations,row.source,key,search);add(View::System,row.source,key,search);++out->total[out->system.back()?3:0];}
+ for(const auto& row:out->data.entries){if(row.snapshot.id.index()!=row.snapshot.raw.index())throw InvalidInventory{};const auto key=identityKey(row.snapshot.id);const auto search=row.name+L"\n"+row.command+L"\n"+row.image+L"\n"+row.company+L"\n"+row.signer;add(View::Locations,row.source,key,search);add(View::System,row.source,key,search);if(systemItem(row))++out->total[slot(View::System)];else if(startupItem(row))++out->total[slot(View::Locations)];}
  for(const auto& row:out->data.addons){if(!row.id)throw InvalidInventory{};std::string key;keyNumber(key,row.id);add(View::Addons,row.source,std::move(key),row.name+L"\n"+row.kind+L"\n"+row.path+L"\n"+row.publisher);}
  for(const auto& row:out->data.recovery){if(!row.id)throw InvalidInventory{};std::string key;if(row.token==std::array<std::uint8_t,16>{}){key+='i';keyNumber(key,row.id);}else{key+='t';for(auto byte:row.token)key.push_back(static_cast<char>(byte));}keyNumber(key,row.source);add(View::Undo,row.source,std::move(key),row.name+L"\n"+row.when+L"\n"+recoveryText(row.state));}
  out->total[1]=out->keys[1].size();out->total[2]=out->keys[2].size();
@@ -108,7 +117,7 @@ class Controller {
  Hooks hooks_;View view_=View::Locations,jobView_=View::Locations,queuedView_=View::Locations;Kind kind_=Kind::Read;
  std::shared_ptr<const Prepared> data_;std::vector<SourceChoice> sources_;std::vector<std::size_t> rows_;std::optional<std::size_t> selectedVisible_;
  std::array<std::string,4> selected_;std::array<std::wstring,4> notes_;std::array<Error,4> errors_{};std::array<int,4> tones_{};
- std::array<std::uint64_t,4> source_{};std::array<std::wstring,4> filters_;std::array<bool,4> reveal_{};std::array<std::optional<Outcome>,4> outcomes_;bool showEmpty_=true,queued_=false,closing_=false,requiresRefresh_=false,inspection_=false;
+ std::array<std::uint64_t,4> source_{};std::array<std::wstring,4> filters_;std::array<bool,4> reveal_{};std::array<std::optional<Outcome>,4> outcomes_;bool showEmpty_=true,showWindows_=false,queued_=false,closing_=false,requiresRefresh_=false,inspection_=false;
  std::uint64_t generation_=0,activeGeneration_=0;std::future<Completion> work_;std::shared_ptr<Operation> operation_;
  void fail(View v,Error e)noexcept{errors_[slot(v)]=e;notes_[slot(v)].clear();tones_[slot(v)]=e==Error::NotConnected?2:3;}
  void note(View v,const std::wstring& s){notes_[slot(v)]=s;errors_[slot(v)]=Error::None;tones_[slot(v)]=0;}
@@ -116,15 +125,19 @@ class Controller {
  const std::wstring& name(View v,std::size_t n,const Prepared& p)const{return startupView(v)?p.data.entries[n].name:v==View::Addons?p.data.addons[n].name:p.data.recovery[n].name;}
  void rebuild(std::shared_ptr<const Prepared> next){
   std::vector<std::size_t> rows;std::vector<SourceChoice> sources{{0,L"All supported sources",State::Known,0}};const auto v=slot(view_);std::map<std::uint64_t,std::size_t> counts;const auto needle=fold(filters_[v]);
-  for(std::size_t i=0;i<next->keys[v].size();++i){if(startupView(view_)&&next->system[i]!=(view_==View::System))continue;++counts[rowSource(view_,i,*next)];if((!source_[v]||source_[v]==rowSource(view_,i,*next))&&(needle.empty()||next->search[v][i].find(needle)!=std::wstring::npos))rows.push_back(i);}
-  sources[0].count=next->total[v];for(const auto& s:next->data.sources)if(s.views&(1u<<v)){const auto count=counts[s.id];if(showEmpty_||count||s.id==source_[v]||!(s.state==State::Known||s.state==State::Empty))sources.push_back({s.id,s.name,s.state,count});}
+  for(std::size_t i=0;i<next->keys[v].size();++i){if(startupView(view_)){
+   const auto& entry=next->data.entries[i];
+   if(view_==View::System?(!showWindows_||!systemItem(entry)):!startupItem(entry))continue;
+  }++counts[rowSource(view_,i,*next)];if((!source_[v]||source_[v]==rowSource(view_,i,*next))&&(needle.empty()||next->search[v][i].find(needle)!=std::wstring::npos))rows.push_back(i);}
+  sources[0].count=view_==View::System&&!showWindows_?0:next->total[v];for(const auto& s:next->data.sources)if(s.views&(1u<<v)){const auto count=counts[s.id];if(showEmpty_||count||s.id==source_[v]||!(s.state==State::Known||s.state==State::Empty))sources.push_back({s.id,s.name,s.state,count});}
   std::stable_sort(rows.begin(),rows.end(),[&](std::size_t a,std::size_t b){const auto& x=name(view_,a,*next);const auto& y=name(view_,b,*next);return x==y?next->keys[v][a]<next->keys[v][b]:x<y;});
   std::optional<std::size_t> selected;for(std::size_t i=0;i<rows.size();++i)if(next->keys[v][rows[i]]==selected_[v]){selected=i;break;}
   data_=std::move(next);rows_.swap(rows);sources_.swap(sources);selectedVisible_=selected;
  }
  // A file check can reclassify the selected row (a hosted service checked as a third-party DLL leaves System): the selection follows it to its tab.
  void follow(const std::string& key){if(key.empty()||!startupView(view_)||selectedVisible_)return;const auto& index=data_->index[slot(view_)];const auto found=index.find(key);if(found==index.end())return;
-  const View target=data_->system[found->second]?View::System:View::Locations;if(target==view_)return;selected_[slot(target)]=key;view_=target;rebuild(data_);}
+  const auto& entry=data_->data.entries[found->second];
+  const View target=systemItem(entry)?View::System:View::Locations;if(target==view_||(target==View::System?!showWindows_:!startupItem(entry)))return;selected_[slot(target)]=key;view_=target;rebuild(data_);}
  std::optional<std::size_t> selectedPosition()const{const auto& index=data_->index[slot(view_)];const auto found=index.find(selected_[slot(view_)]);return found==index.end()?std::optional<std::size_t>{}:found->second;}
  bool startRead(View target,std::function<Inventory(const std::shared_ptr<Operation>&)> reader={}){try{
   const bool inspection=static_cast<bool>(reader);if(!reader)reader=hooks_.inventory;
@@ -178,27 +191,46 @@ public:
  bool readyToDestroy()const{return !busy();}
  void setView(View v){if(slot(v)>3)return;const auto old=view_;view_=v;try{rebuild(data_);}catch(...){view_=old;throw;}}View view()const{return view_;}
  void setFilter(const std::wstring& text){auto old=filters_[slot(view_)];filters_[slot(view_)]=text;try{rebuild(data_);}catch(...){filters_[slot(view_)].swap(old);throw;}}
+ void showWindowsItems(bool show){const bool old=showWindows_;showWindows_=show;try{if(view_==View::System)rebuild(data_);}catch(...){showWindows_=old;throw;}}
+ bool showingWindowsItems()const{return showWindows_;}
+ std::size_t windowsCount()const{return data_->total[slot(View::System)];}
+ std::size_t hiddenWindowsCount()const{return showWindows_?0:windowsCount();}
  void showEmpty(bool show){const bool old=showEmpty_;showEmpty_=show;try{rebuild(data_);}catch(...){showEmpty_=old;throw;}}
  void chooseSource(std::uint64_t id){const auto old=source_[slot(view_)];source_[slot(view_)]=id;try{rebuild(data_);}catch(...){source_[slot(view_)]=old;throw;}}
  std::uint64_t selectedSource()const{return source_[slot(view_)];}bool showingEmpty()const{return showEmpty_;}const std::wstring& filterText()const{return filters_[slot(view_)];}
- std::size_t visibleCount()const{return rows_.size();}std::size_t totalCount()const{return data_->total[slot(view_)];}
+ std::size_t visibleCount()const{return rows_.size();}std::size_t totalCount()const{return view_==View::System&&!showWindows_?0:data_->total[slot(view_)];}
  std::size_t partialCount()const{std::size_t count=0;for(const auto& s:data_->data.sources)if((s.views&(1u<<slot(view_)))&&s.state!=State::Known&&s.state!=State::Empty)++count;return count;}
  const std::vector<SourceChoice>& sources()const{return sources_;}
  void select(std::size_t row){if(row>=rows_.size())return;const auto& key=data_->keys[slot(view_)][rows_[row]];if(selected_[slot(view_)]!=key)reveal_[slot(view_)]=false;selected_[slot(view_)]=key;selectedVisible_=row;}
  const std::string& selectedKey()const{return selected_[slot(view_)];}
  std::optional<std::size_t> selectedRow()const{return selectedVisible_;}
- static std::wstring oneLine(std::wstring text){const auto end=text.find_first_of(L"\r\n");if(end!=text.npos)text.resize(end);if(text.size()>300){text.resize(300);text+=L'\x2026';}return text;}
+ static std::wstring oneLine(std::wstring text){const auto end=text.find_first_of(L"\r\n");if(end!=text.npos)text.resize(end);
+  if(text.rfind(L"Action type ",0)==0){const auto colon=text.find(L": ");if(colon!=text.npos)text.erase(0,colon+2);}
+  if(text.size()>300){text.resize(300);text+=L'\x2026';}return text;}
  static bool disabledRaw(const Entry& e){if(e.snapshot.state!=State::Known)return false;if(const auto r=std::get_if<startup_core::RegistryState>(&e.snapshot.raw))return !r->present;if(const auto f=std::get_if<startup_core::FolderState>(&e.snapshot.raw))return !f->active;if(const auto t=std::get_if<startup_core::TaskState>(&e.snapshot.raw))return t->present&&!t->enabled;if(const auto v=std::get_if<startup_core::ServiceState>(&e.snapshot.raw))return v->start==startup_core::Start::Disabled;return false;}
- // The State column of one visible row: its label and pill tone (0 information, 1 good, 2 warning).
+ // A negative tone draws plain text instead of a state chip.
  std::pair<std::wstring,int> status(std::size_t row)const{if(row>=rows_.size())return {};const auto n=rows_[row];
   if(view_==View::Addons){const auto s=data_->data.addons[n].state;return {stateText(s),s==State::Known?1:2};}
   if(view_==View::Undo){const auto s=data_->data.recovery[n].state;return {recoveryText(s),s==RecoveryState::Available||s==RecoveryState::Restored?1:s==RecoveryState::Incomplete||s==RecoveryState::Conflicting?2:0};}
-  const auto& e=data_->data.entries[n];if(e.snapshot.state==State::Denied)return {L"Access denied",2};if(e.snapshot.state!=State::Known)return {stateText(e.snapshot.state),2};
-  if(const auto r=std::get_if<startup_core::RegistryState>(&e.snapshot.raw))return r->present?std::pair<std::wstring,int>{L"Enabled",1}:std::pair<std::wstring,int>{L"Disabled",0};
-  if(const auto f=std::get_if<startup_core::FolderState>(&e.snapshot.raw))return f->active?std::pair<std::wstring,int>{L"Enabled",1}:std::pair<std::wstring,int>{L"Disabled",0};
-  if(const auto t=std::get_if<startup_core::TaskState>(&e.snapshot.raw))return !t->present?std::pair<std::wstring,int>{L"Deleted",2}:t->enabled?std::pair<std::wstring,int>{L"Enabled",1}:std::pair<std::wstring,int>{L"Disabled",0};
-  const auto& v=std::get<startup_core::ServiceState>(e.snapshot.raw);
-  return v.start==startup_core::Start::Disabled?std::pair<std::wstring,int>{L"Disabled",0}:v.start==startup_core::Start::Manual?std::pair<std::wstring,int>{L"Manual",0}:v.start==startup_core::Start::Automatic?std::pair<std::wstring,int>{v.delayed?L"Enabled (delayed)":L"Enabled",1}:std::pair<std::wstring,int>{L"Unsupported",2};}
+  const auto& e=data_->data.entries[n];const bool actionable=hooks_.apply&&actionEligible(e);
+  if(const auto service=std::get_if<startup_core::ServiceState>(&e.snapshot.raw)){
+   if(e.snapshot.state==State::Known||e.snapshot.state==State::Unsupported||e.snapshot.state==State::Partial){
+    switch(service->start){
+     case startup_core::Start::Disabled:return {L"Off",actionable?0:-1};
+     case startup_core::Start::Manual:return {L"Started by Windows when needed",actionable?0:-1};
+     case startup_core::Start::Automatic:return {service->delayed?L"Starts shortly after sign-in":L"Starts with Windows",actionable?1:-1};
+     case startup_core::Start::Boot:return {L"Starts during boot",-1};
+     case startup_core::Start::System:return {L"Starts before sign-in",-1};
+    }
+    return {L"Start type unknown",-1};
+   }
+  }
+  if(e.snapshot.state!=State::Known)return {e.snapshot.state==State::Unsupported?L"Read only":stateText(e.snapshot.state),-1};
+  if(const auto task=std::get_if<startup_core::TaskState>(&e.snapshot.raw);task&&!task->present)return {L"Deleted",-1};
+  const bool off=disabledRaw(e);
+  if(systemItem(e))return {off?L"Off":L"Runs at sign-in",-1};
+  return {off?L"Disabled":L"Enabled",actionable?(off?0:1):-1};
+ }
  int tone(std::size_t row)const{return status(row).second;}
  // Columns: 0 name, 1 publisher (Undo: when), 2 command (Add-ons: path), 3 state.
  std::wstring cell(std::size_t row,unsigned column)const{if(row>=rows_.size())return {};const auto n=rows_[row];if(!column)return safeText(name(view_,n,*data_));if(column==3)return status(row).first;
@@ -214,7 +246,7 @@ public:
    if(startup()){const auto& id=data_->data.entries[n].snapshot.id;const int order=id.index()==0?(std::get<0>(id).hive==startup_core::Hive::User?0:1):id.index()==1?2:id.index()==3?3:4;g=&at(order,names[order]);}
    else if(view_==View::Addons){const auto& kind=data_->data.addons[n].kind;g=&at(0,kind.empty()?L"Add-ons":kind);}
    else{const auto s=data_->data.recovery[n].state;const bool open=s==RecoveryState::Available;const bool check=s==RecoveryState::Incomplete||s==RecoveryState::Conflicting;g=&at(open?0:check?1:2,open?L"Can be undone":check?L"Needs a check":L"Already done");}
-   g->rows.push_back(r);if(status(r).second>=2)++g->flagged;}
+   g->rows.push_back(r);if(startup()?unreadable(data_->data.entries[n].snapshot.state):status(r).second>=2)++g->flagged;}
   if(filters_[v].empty())for(const auto& s:data_->data.sources)if(relevant(s)&&unreadable(s.state)){RowGroup* g=nullptr;
    if(startup()){const int order=s.group<5?s.group:5;g=&at(order,names[order]);}else g=&at(5,s.name);if(!g->unreadable++)g->unreadableState=stateText(s.state);}
   std::vector<RowGroup> out;for(auto& entry:found)out.push_back(std::move(entry.second));return out;}
@@ -223,7 +255,10 @@ public:
  bool relevant(const Source& s)const{return view_==View::System?false:view_==View::Undo?s.views==4:(s.views&(1u<<slot(view_)))!=0;}
  static bool unreadable(State s){return s==State::Denied||s==State::Partial||s==State::Failed||s==State::Stale||s==State::Unsupported;}
  std::size_t unreadableCount()const{std::size_t count=0;for(const auto& s:data_->data.sources)if(relevant(s)&&unreadable(s.state))++count;return count;}
- std::size_t disabledCount()const{std::size_t count=0;for(std::size_t i=0;i<data_->data.entries.size();++i)if(data_->system[i]==(view_==View::System)&&disabledRaw(data_->data.entries[i]))++count;return count;}
+ std::wstring unreadableLocations()const{std::wstring names;for(const auto& s:data_->data.sources)if(relevant(s)&&unreadable(s.state)){if(!names.empty())names+=L", ";names+=s.name;}return safeText(names);}
+ std::size_t disabledCount()const{std::size_t count=0;for(const auto& entry:data_->data.entries)
+  if((view_==View::System?showWindows_&&systemItem(entry):startupItem(entry))&&disabledRaw(entry))++count;
+  return count;}
  // Banner tone for message(): 0 information, 1 done, 2 warning, 3 problem.
  int messageTone()const{return tones_[slot(view_)];}
  bool scanned()const{for(const auto& s:data_->data.sources)if(relevant(s)&&s.state==State::Pending)return false;return true;}
@@ -242,7 +277,7 @@ public:
  bool copy()noexcept{try{if(!selectedVisible_||!selectedPosition()||!hooks_.clipboard)return false;return hooks_.clipboard(details(true)+L"\r\n\r\nView status: "+message());}catch(...){fail(view_,Error::Worker);return false;}}
  bool openLocation()noexcept{try{const auto n=selectedPosition();if(!n||!hooks_.openLocation||view_==View::Undo)return false;const auto path=startup()?data_->data.entries[*n].image:data_->data.addons[*n].path;return !path.empty()&&hooks_.openLocation(path);}catch(...){fail(view_,Error::Worker);return false;}}
  bool action(startup_core::Action action,startup_core::Start start=startup_core::Start::Manual,bool delayed=false)noexcept{const auto target=view_;try{
-  const auto n=selectedPosition();if(busy()||closing_||requiresRefresh_||!startup()||!selectedVisible_||!n||!hooks_.apply){fail(target,Error::NotConnected);return false;}const auto& e=data_->data.entries[*n];auto intended=e.snapshot.raw;
+  const auto n=selectedPosition();if(busy()||closing_||requiresRefresh_||!startup()||!selectedVisible_||!n||!hooks_.apply){fail(target,Error::NotConnected);return false;}const auto& e=data_->data.entries[*n];if(!actionEligible(e)){fail(target,Error::Refused);return false;}auto intended=e.snapshot.raw;
   if(auto value=std::get_if<startup_core::RegistryState>(&intended))value->present=action==startup_core::Action::Enable;
   else if(auto folder=std::get_if<startup_core::FolderState>(&intended))folder->active=action==startup_core::Action::Enable;
   else if(auto task=std::get_if<startup_core::TaskState>(&intended)){if(action==startup_core::Action::DeleteEntry)task->present=false;else task->enabled=action==startup_core::Action::Enable;}
@@ -257,7 +292,7 @@ public:
  bool undo()noexcept{const auto target=view_;try{const auto n=selectedPosition();if(!canUndo()||!n){fail(target,Error::Refused);return false;}const auto record=data_->data.recovery[*n];const auto prompt=record.resolveCopy?L"Finish this interrupted startup change? Waymark keeps the verified original or completes the restore before removing the extra copy.\r\n":L"Undo this change? This only works if the item still matches what Waymark saved.\r\n";if(!hooks_.confirm||!hooks_.confirm(prompt+details(true))){note(target,L"Cancelled. Nothing changed.");return false;}auto restore=hooks_.restore;return startAction(Kind::Undo,target,[restore=std::move(restore),record](const std::shared_ptr<Operation>& operation){return restore(record,operation);});}catch(const std::bad_alloc&){fail(target,Error::Allocation);}catch(...){fail(target,Error::Worker);}return false;}
  Error error(View v)const{return errors_[slot(v)];}
  std::wstring message()const{const auto e=error(view_);std::wstring text=notes_[slot(view_)];if(e==Error::NotConnected)text=L"WayStart is not connected to Windows. Nothing was read or changed.";else if(e==Error::InvalidInventory)text=L"The startup list came back inconsistent, so the previous list was kept. Try Refresh.";else if(e==Error::Refused)text=L"This item cannot be changed here. Nothing changed.";else if(e==Error::Worker||e==Error::Allocation)text=L"That did not work and the previous list was kept. "+text+L" Try again, or check Undo history if a change had started.";return safeText(text);}
- bool canApply()const{const auto n=selectedPosition();if(busy()||closing_||requiresRefresh_||!startup()||!selectedVisible_||!n||!hooks_.apply)return false;const auto& e=data_->data.entries[*n];return e.snapshot.state==State::Known&&e.safety.assessment==State::Known&&!e.safety.self&&!e.safety.critical&&!e.safety.protectedTarget&&(e.snapshot.id.index()!=3||(e.safety.ordinaryService&&e.safety.verifiedNonMicrosoft));}
+ bool canApply()const{const auto n=selectedPosition();if(busy()||closing_||requiresRefresh_||!startup()||!selectedVisible_||!n||!hooks_.apply)return false;return actionEligible(data_->data.entries[*n]);}
  bool isCopyResolution()const{const auto n=selectedPosition();return view_==View::Undo&&n&&data_->data.recovery[*n].resolveCopy;}
  bool canUndo()const{const auto n=selectedPosition();return !busy()&&!closing_&&!requiresRefresh_&&view_==View::Undo&&selectedVisible_&&n&&hooks_.restore&&(data_->data.recovery[*n].resolveCopy||(data_->data.recovery[*n].state==RecoveryState::Available&&data_->data.recovery[*n].restoreReady));}
  std::optional<Outcome> outcome(View v)const{return outcomes_[slot(v)];}

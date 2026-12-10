@@ -2,8 +2,40 @@
 
 PE builder: separate download. `Waymark-PE-Builder-<version>.zip`
 contains the builder and matching x64 Waymark programs. The builder uses
-Microsoft components installed by the technician to write a bootable ISO
-on the technician's PC.
+Windows files already on the technician's PC to write a bootable ISO or
+USB stick on that PC.
+
+## One-click builder (WaymarkPEBuilder.exe)
+
+Verify the ZIP against the published SHA-256, extract it and keep its
+files together. Run `WaymarkPEBuilder.exe` and accept the one
+administrator prompt. It runs on Windows 10 22H2 and Windows 11, x64
+only, and needs no Python and no ADK.
+
+- **Start from:** this PC's Windows Recovery image, your own Windows 10
+  or 11 x64 media (a USB stick, a mounted ISO or its folder), or an
+  installed Windows ADK. The boot files come from the same source.
+- **Save to:** an ISO file, or a USB stick. For a stick, Waymark lists
+  USB disks of 4 GB or more only, never the Windows disk or a disk that
+  holds the builder, the media or the work folder. You confirm the exact
+  disk, and Waymark checks it again right before erasing it. The stick
+  gets one FAT32 partition of up to 32 GB that boots on UEFI and BIOS.
+- **Add:** network drivers from WayNet Catalog packs found on this PC,
+  and PawnIO CPU temperatures when the release includes them.
+
+The build needs 8 GB free on the drive that holds `%LOCALAPPDATA%`. While
+it runs it works in a hidden `Waymark-PE-work` folder at the root of that
+drive, open to administrators only (DISM cannot open an image under
+`AppData`). The folder is removed when the build ends, and leftovers from
+an interrupted build are cleared the next time the builder runs. Logs stay
+under `%LOCALAPPDATA%\Waymark\Logs\PEBuilder`. The ISO is checked after
+writing and its SHA-256 is shown; every file on a stick is read back and
+compared. Waymark never ships Windows files: the image is built from your
+own Windows for your own use. Do not share or redistribute it.
+
+## ADK builder (kept for this version)
+
+The Python and ADK builder below stays in the ZIP for one version.
 
 ## Prerequisites
 
@@ -56,13 +88,28 @@ command.
 each folder. Keep the INF, its signed catalog, and the complete driver files
 together. The builder reports the eligible x64 INF count for each folder
 and lists other architectures and unsigned or unverifiable packages as
-skipped. DISM enforces driver signing when it services the image.
+skipped. Preflight fails if an explicitly selected folder has no eligible
+drivers. DISM enforces driver signing when it services the image.
 
 `--drivers waymark` uses the packages WayNet imported into the current
 user's portable runtime under
 `%LOCALAPPDATA%\Waymark\Runtime-*\Drivers\Network\X64`.
-For an installed copy of Waymark or a portable cache beside the launcher,
-use its actual `Drivers\Network\X64` folder as an explicit path.
+
+The PE Builder automatically checks for completed WayNet Catalog packages in
+these locations:
+
+- `Waymark-Data\Drivers\Network\X64` inside the selected release folder or
+  beside the selected portable ZIP.
+- `%LOCALAPPDATA%\Waymark\Drivers\Network\X64`.
+- `Waymark-Data\Drivers\Network\X64` beside the launcher when
+  `WAYMARK_OWNER_EXE` supplies its absolute path.
+
+If the portable copy is on a separate USB drive, run this command from an
+administrator Command Prompt. Add `--check` to verify the inputs before building.
+
+```cmd
+build-waymark-pe.cmd "C:\Downloads\Waymark-Suite-<version>.zip" "C:\Recovery Media" --drivers "E:\Waymark-Data\Drivers\Network\X64"
+```
 
 `--pawnio` opts into CPU temperature monitoring for supported x64 Intel
 and AMD processors. The builder verifies the pinned, unmodified PawnIO

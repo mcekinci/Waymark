@@ -10,5 +10,6 @@ struct Lease {startup_recovery::storage::Handle file;std::vector<startup_recover
 struct Opened {State state=State::Pending;DWORD error=0;std::shared_ptr<Lease> lease;};
 struct Facts {State state=State::Pending;DWORD error=0;Identity identity;std::wstring path;Field<USHORT> machine;Field<bool> isDll;Field<std::wstring> sha256,company,version,signature,signer,issuer,signerOrganization;};
 Opened open(const std::wstring& absolutePath);
+Facts readPublisher(const std::wstring& absolutePath,const Cancel& cancel={});
 Facts read(const std::shared_ptr<Lease>&,const Cancel& cancel={});
 }

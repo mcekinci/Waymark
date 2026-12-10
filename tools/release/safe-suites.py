@@ -76,6 +76,7 @@ required_fixtures = (
     'network-tests.exe',
     'network_filter-tests.exe',
     'network_import_ui-tests.exe',
+    'pe_builder-tests.exe',
     'pe_hub_dpi-tests.exe',
     'physical_clone-tests.exe',
     'physical_clone_ui-tests.exe',

@@ -12,7 +12,8 @@ struct ServiceProof {
  std::optional<image_metadata::Facts> facts;
  std::wstring publisher,reason;
 };
-ServiceImages serviceImages(const startup_services::Entry&,const std::wstring& windows);
+ServiceImages serviceImages(const startup_services::Entry&,const std::wstring& windows,bool forChange=true);
+bool microsoftPublisher(const image_metadata::Facts&);
 bool servicePublisher(const image_metadata::Facts&,bool windowsHost);
 ServiceProof verifyService(const startup_services::Entry&,const startup_services::Cancel& cancel={});
 }

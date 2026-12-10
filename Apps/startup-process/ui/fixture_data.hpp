@@ -8,7 +8,7 @@ inline Inventory syntheticInventory(){Inventory data;
  data.recovery.push_back({0x200000001ull,9,1,L"Disable same",L"REG_EXPAND_SZ bytes",L"Absent",L"Fixture time",L"Full recovery detail",RecoveryState::Available});return data;
 }
 
-// A fuller synthetic list for the preview and the grouped-list tests: 14 startup items in every group, 3 of them disabled, one location that cannot be read.
+// A fuller synthetic list for the preview and the grouped-list tests: startup items across five groups, Windows items and an unreadable location.
 inline Inventory previewInventory(){Inventory data=syntheticInventory();data.entries.clear();data.sources=supportedLocations().sources;data.addons.clear();
  for(auto& source:data.sources){source.state=State::Known;source.detail=L"Synthetic preview";}data.sources[7].state=State::Denied;data.sources[7].error=5; // Machine RunOnce / 64-bit
  const wchar_t* run=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -26,9 +26,19 @@ inline Inventory previewInventory(){Inventory data=syntheticInventory();data.ent
  const auto folder=[&](std::uint64_t source,bool common,const wchar_t* name,const wchar_t* publisher){add(source,startup_core::FolderId{u"",u"C:\\Startup\\"+std::u16string(name,name+wcslen(name)),common,1,static_cast<std::uint64_t>(data.entries.size()+1),0},startup_core::FolderState{true,{1},{},true},name,L"",publisher);};
  folder(9,false,L"Dropbox.lnk",L"Dropbox, Inc.");folder(10,true,L"Backup tray.lnk",L"Contoso Backup Ltd.");
  const auto service=[&](const wchar_t* name,const wchar_t* image,const wchar_t* publisher,startup_core::Start start){add(12,startup_core::ServiceId{u"",std::u16string(name,name+wcslen(name))},startup_core::ServiceState{start,false,std::u16string(image,image+wcslen(image)),u"LocalSystem",{}},name,image,publisher);};
- service(L"Acme Update Service",L"\"C:\\Program Files\\Acme\\update.exe\"",L"Acme Software",startup_core::Start::Automatic);service(L"Remote Support Service",L"\"C:\\Program Files\\Contoso\\service.exe\"",L"Contoso Support Ltd.",startup_core::Start::Manual);
- const auto task=[&](const wchar_t* name,const wchar_t* command,const wchar_t* publisher,bool on){startup_core::TaskState state;state.enabled=on;state.xml=u"<Task/>";add(11,startup_core::TaskId{u"",u"\\Acme\\"+std::u16string(name,name+wcslen(name))},state,name,command,publisher);};
+ service(L"Acme Update Service",L"\"C:\\Program Files\\Acme\\update.exe\"",L"Acme Software",startup_core::Start::Automatic);
+ data.entries.back().safety.ordinaryService=data.entries.back().safety.verifiedNonMicrosoft=true;
+ service(L"Unsigned Auto Service",L"%SystemRoot%\\System32\\fixture.exe",L"",startup_core::Start::Automatic);
+ service(L"Windows Update Service",L"%SystemRoot%\\System32\\svchost.exe",L"Microsoft Corporation",startup_core::Start::Automatic);
+ data.entries.back().microsoftSigned=true;
+ std::get<startup_core::ServiceState>(data.entries.back().snapshot.raw).delayed=true;
+ service(L"Windows Trigger Service",L"%SystemRoot%\\System32\\svchost.exe",L"Microsoft Corporation",startup_core::Start::Manual);
+ data.entries.back().microsoftSigned=true;
+ service(L"Remote Support Service",L"\"C:\\Program Files\\Contoso\\service.exe\"",L"Contoso Support Ltd.",startup_core::Start::Manual);
+ const auto task=[&](const wchar_t* name,const wchar_t* command,const wchar_t* publisher,bool on){startup_core::TaskState state;state.enabled=on;state.xml=u"<Task/>";add(11,startup_core::TaskId{u"",u"\\Fixture\\"+std::u16string(name,name+wcslen(name))},state,name,command,publisher);};
  task(L"Acme Update Check",L"Action type 0: C:\\Program Files\\Acme\\check.exe --daily",L"Acme Software",true);task(L"Driver Health Check",L"Action type 0: C:\\Program Files\\Contoso\\drivers.exe /scan",L"Contoso Support Ltd.",false);
+ task(L"Windows Logon Check",L"Action type 0: %SystemRoot%\\System32\\fixture.exe",L"Microsoft Corporation",false);
+ data.entries.back().microsoftSigned=true;
  data.addons.push_back({0x100000001ull,13,L"Preview shell extension",L"Shell extension",L"C:\\Windows\\System32\\preview.dll",L"Microsoft Corporation",L"Synthetic add-on",State::Known});
  data.addons.push_back({0x100000002ull,13,L"Preview browser extension",L"Browser extension",L"Profile 1",L"Contoso Ltd.",L"Synthetic add-on",State::Known});
  return data;}

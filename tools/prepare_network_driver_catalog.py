@@ -25,7 +25,6 @@ DOWNLOAD_SUFFIX = '.download.windowsupdate.com'
 UPDATE_ID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
 DIALOG_URL = re.compile(
     rb"""downloadInformation\[\d+\]\.files\[\d+\]\.url\s*=\s*(['"])([^'"\s<>]+)\1\s*;""")
-MODEL = re.compile(r'(?im)^[^\S\r\n]*[^;\r\n=]+=[^;\r\n]*?,\s*"?((?:PCI|USB)\\[A-Z0-9_&]+)')
 
 
 ROOT = BASE / 'build/EnrichedSuite/Drivers/Network'
@@ -239,7 +238,39 @@ def expand_cab(cabinet, output):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def network_models(output, version=None):
+def declared_models(text, architecture=None):
+    # Hardware IDs from the model sections [Manufacturer] declares for this architecture, read the way
+    # Windows and WayNet's install check (network_catalog::matchingInf) read them. A section the INF never
+    # declares (BCM43xx 7.35.275.2 has a mistyped ID in one) must not become an expected ID.
+    allowed = {'NT', 'NTAMD64'} if architecture == 'X64' else {'NT', 'NTX86'} if architecture == 'X86' else None
+    token = lambda value: value.strip(' \t"').upper()
+    lines, section, sections = [], '', set()
+    for line in text.split('\n'):
+        body = token(line.split(';', 1)[0])
+        if len(body) > 2 and body[0] == '[' and body[-1] == ']':
+            section = body[1:-1]
+            continue
+        lines.append((section, body))
+        if section != 'MANUFACTURER' or '=' not in body:
+            continue
+        base, *decorations = (token(field) for field in body.split('=', 1)[1].split(','))
+        if not base:
+            continue
+        if not decorations:
+            sections.add(base)
+        sections.update(f'{base}.{decoration}' for decoration in decorations
+                        if allowed is None or decoration.split('.', 1)[0] in allowed)
+    found = set()
+    for section, body in lines:
+        equals = body.find('=')
+        comma = body.find(',', equals + 1)
+        if section in sections and equals >= 0 and comma >= 0:
+            found.update(value for value in (token(item) for item in body[comma + 1:].split(','))
+                         if value.startswith(('PCI\\', 'USB\\')))
+    return found
+
+
+def network_models(output, version=None, architecture=None):
     found = set()
     for inf in output.rglob('*.inf'):
         raw = inf.read_bytes()
@@ -252,7 +283,7 @@ def network_models(output, version=None):
             # INFs may zero-pad parts (1126.030.0508.2026 is 1126.30.508.2026), so compare the numbers.
             if not match or [int(part) for part in match[1].split('.') if part] != [int(part) for part in version.split('.')]:
                 continue
-        found.update(value.upper() for value in MODEL.findall(text))
+        found.update(declared_models(text, architecture))
     return found
 
 
@@ -264,7 +295,7 @@ def extract_verified(cabinet, output, row, *, verify=microsoft_signature, expand
         raise ValueError('CAB Microsoft signature could not be verified')
     output.mkdir()
     expand(cabinet, output)
-    found = network_models(output)
+    found = network_models(output, architecture=row.get('architecture'))
     if not found or not set(row['hardware_ids']).issubset(found):
         raise ValueError('CAB does not contain the expected network INF hardware IDs')
 
@@ -304,7 +335,7 @@ def verify_candidates(rows, version):
                     safe_relative(path.relative_to(output).as_posix()) for path in files
                 ):
                     raise ValueError('CAB expanded size or file paths are invalid')
-                found = network_models(output, row['version'])
+                found = network_models(output, row['version'], row['architecture'])
                 expected = {value.upper() for value in row['listing_hardware_ids']}
                 if not found.intersection(expected):
                     raise ValueError('Network INF version or Catalog-listed hardware ID did not match')

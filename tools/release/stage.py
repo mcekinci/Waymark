@@ -15,6 +15,17 @@ from pe_binary import PE, validate_layout
 from public_drivers import APPROVED_PACKAGES, filter_network, public_release
 from vendor_payloads import retired_vendor_path
 from stage_archive_engine import stage as stage_archive_engines
+import public_seed
+
+# A clean public build has no previous release: it starts from the text below and the verified public seed.
+clean = previous is None
+BASE = {'Apps/Legacy/X64/Waymark-Help.html': 'resources/runtime/Waymark-Help.html',
+        'Apps/Legacy/X86/Waymark-Help.html': 'resources/runtime/Waymark-Help.html',
+        'Apps/Support/DISK-IMAGE-CLONE.md': 'resources/runtime/DISK-IMAGE-CLONE.md',
+        'Apps/Support/WINDOWS-RECOVERY.md': 'resources/runtime/WINDOWS-RECOVERY.md'}
+if clean:
+    pinned = public_seed.load()
+    seed = public_seed.verify(suite / 'build' / public_seed.asset(pinned), pinned, public_seed.folder(pinned))
 
 def digest(path):
     with path.open('rb') as stream:
@@ -43,7 +54,7 @@ for name, sha in (('PawnIO_setup.exe', '1f519a22e47187f70a1379a48ca604981c4fcf69
                   ('COPYING-modules.txt', '1e7e6bae5a5bde32f1ae5a7c37a082d1ab03cf89354f7f936ac40be9e39a6531')):
     source = suite / 'resources' / 'pawnio' / name
     if public and not source.is_file() and name != 'COPYING-modules.txt':
-        source = suite / 'build' / 'PawnIO' / name
+        source = seed / 'PawnIO' / name if clean else suite / 'build' / 'PawnIO' / name
     if not (digest(source) == sha):
         raise ValueError(source)
     added[f'Apps/Legacy/X64/PawnIO/{name}'] = source
@@ -51,7 +62,7 @@ if public:
     added['Apps/Legacy/X64/PawnIO/COPYING-driver.txt'] = suite / 'resources/pawnio/COPYING-driver.txt'
     added['LICENSE'] = suite / 'LICENSE'
 archive_inputs = work / 'ArchiveEngine'
-stage_archive_engines(archive_inputs)
+stage_archive_engines(archive_inputs, seed / 'ArchiveEngine' if clean else None)
 for file in archive_inputs.rglob('*'):
     if file.is_file():
         added[file.relative_to(archive_inputs).as_posix()] = file
@@ -125,13 +136,20 @@ def retired(name):
         return True
     return low.startswith('apps/support/ofgb/') or low in ('apps/files/x64/waymarktoolkit.exe', 'apps/files/x86/waymarktoolkit.exe')
 for rel, source in replacements.items():
-    if not ((previous / 'Runtime' / rel).is_file() and source.is_file()):
+    if not ((clean or (previous / 'Runtime' / rel).is_file()) and source.is_file()):
         raise ValueError((rel, source))
     validate_layout(PE(source))
 if not (not stage.exists()):
     raise ValueError(stage)
 runtime = stage / 'Runtime'
-shutil.copytree(previous / 'Runtime', runtime)
+created = set()
+if clean:
+    for rel, source in BASE.items():
+        (runtime / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(suite / source, runtime / rel)
+    created = set(BASE) | set(replacements)
+else:
+    shutil.copytree(previous / 'Runtime', runtime)
 removed = set()
 for file in sorted(runtime.rglob('*')):
     name = file.relative_to(runtime).as_posix()
@@ -143,18 +161,21 @@ for folder in sorted((p for p in runtime.rglob('*') if p.is_dir()), key=lambda p
         folder.rmdir()
 replacement_digests = {}
 for rel, source in replacements.items():
+    (runtime / rel).parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, runtime / rel)
     replacement_digests[rel] = digest(source)
-modified = set(replacements)
+modified = set(replacements) | created
 for package in driver_packages:  # provenance and coverage name every package that ships
     provenance_path = runtime / 'Drivers/Network/PROVENANCE.json'
-    provenance = json.loads(provenance_path.read_text(encoding='utf-8-sig'))
+    provenance = (json.loads(provenance_path.read_text(encoding='utf-8-sig')) if provenance_path.is_file()
+                  else {'schema': 2, 'packages': []})
+    provenance_path.parent.mkdir(parents=True, exist_ok=True)
     if not any(p['folder'] == package['folder'] for p in provenance['packages']):
         provenance['packages'].append(package)
         provenance_path.write_text(json.dumps(provenance, indent=2), encoding='utf-8')
         modified.add('Drivers/Network/PROVENANCE.json')
     coverage_path = runtime / 'Drivers/Network/COVERAGE.md'
-    coverage = coverage_path.read_text(encoding='utf-8-sig')
+    coverage = coverage_path.read_text(encoding='utf-8-sig') if coverage_path.is_file() else '# Bundled network packages\n'
     name = package['folder'].split('/')[-1]
     if f'| {name} |' not in coverage:
         row = f"| AMD64 | {name} | {package['distinct_model_hardware_ids']} | [Intel (IT administrators)]({package['source_page']}) |"
@@ -167,8 +188,8 @@ for package in driver_packages:  # provenance and coverage name every package th
 for rel, source in added.items():
     (runtime / rel).parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, runtime / rel)
-    before = previous / 'Runtime' / rel
-    if not before.is_file() or digest(before) != digest(source):
+    before = None if clean else previous / 'Runtime' / rel
+    if before is None or not before.is_file() or digest(before) != digest(source):
         modified.add(rel)
 # Match the former dated build label and the current version label.
 line = re.compile(rb'Find the way\. / (?:[^/\r\n]+ Build \d{4}\.\d+\.\d+\.\d+|Version \d+\.\d+\.\d+(?:\.\d+)?)')
@@ -224,7 +245,7 @@ for name in ('THIRD-PARTY-NOTICES.txt', 'Apps/Support/README.txt'):
         updated = b'\n\n'.join((suite / source).read_bytes() for source in notice_sources)
     else:
         updated = (suite / name).read_bytes()
-    if path.read_bytes() != updated:
+    if not path.is_file() or path.read_bytes() != updated:
         path.write_bytes(updated)
         modified.add(name)
 driver_removed, driver_modified = filter_network(runtime, enabled=public)
@@ -244,8 +265,9 @@ for file in sorted(runtime.rglob('*')):
     name = file.relative_to(runtime).as_posix()
     sha = digest(file)
     records.append({'path': name, 'sha256': sha, 'bytes': file.stat().st_size, 'group': group(name, public_notices=public), 'arch': arch(name)})
-old = {r['path']: r for r in json.loads((previous / 'payload-manifest.json').read_text(encoding='utf-8-sig'))}
-expected = (set(old) | set(added) | driver_modified) - removed
+old = {} if clean else {r['path']: r for r in json.loads((previous / 'payload-manifest.json').read_text(encoding='utf-8-sig'))}
+notices = {'THIRD-PARTY-NOTICES.txt', 'Apps/Support/README.txt'} if clean else set()
+expected = (set(old) | set(added) | driver_modified | created | notices) - removed
 if not (removed <= (set(old) | set(added)) and expected == {r['path'] for r in records}):
     raise ValueError(sorted(expected ^ {r['path'] for r in records}))
 changed = {r['path'] for r in records if r['path'] not in old or r['sha256'] != old[r['path']]['sha256']}

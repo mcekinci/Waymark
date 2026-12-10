@@ -23,13 +23,14 @@ for label, found in (
     ('root.manifest', f'version="{full}"' in (resources / 'root.manifest').read_text(encoding='utf-8')),
     ('WayFile manifest', f'version="{full}"' in (suite / 'WaymarkFiles/resources/waymark.manifest').read_text(encoding='utf-8')),
     (f'release notes {notes.name}', notes.is_file() and notes.read_text(encoding='utf-8').strip() != ''),
+) + ((
     (f'previous workspace {previous_stage.name}/Runtime and payload-manifest.json',
      (previous_stage / 'Runtime').is_dir() and (previous_stage / 'payload-manifest.json').is_file()),
     (f'previous packed {previous_packed.name} network cabinet folder',
      any((previous_packed / name).is_dir() for name in ('group-2', 'group-3'))),
     ('local release vocabulary tools/private/legacy_terms.json',
      (suite / 'tools/private/legacy_terms.json').is_file()),
-):
+) if previous_stage else ()):
     if not found:
         problems.append(label)
 if problems:

@@ -253,13 +253,14 @@ void layout(){RECT r{};GetClientRect(window,&r);const int w=MulDiv(r.right,96,in
  if(eventsPage){
   using namespace job_events;
   if(!findings.empty()){
-   const int lines=int(std::min(std::size_t(4),findings.size()));
-   const int stripHeight=std::max(64,34+lines*21);
-   ui::card(window,24,y-scroll,w-48,stripHeight);
-   at(findingsTitle,36,y+6,w-72,21);
-   at(findingsList,36,y+29,w-295,stripHeight-33);
-   at(findingAction,w-244,y+29,206,30);
-   y+=stripHeight+8;
+   // One row of finding cards; it scrolls sideways when they do not fit, and the action acts on the selected card.
+   const int stripWidth=w-292,bar=MulDiv(GetSystemMetrics(SM_CYHSCROLL),96,int(ui::dpi));
+   const int rowHeight=cardHeight+(int(findings.size())*cardWidth>stripWidth?bar:0);
+   ui::card(window,24,y-scroll,w-48,rowHeight+42);
+   at(findingsTitle,38,y+8,stripWidth,21);
+   at(findingsList,32,y+33,stripWidth,rowHeight);
+   at(findingAction,w-244,y+33+(cardHeight-30)/2,206,30);
+   y+=rowHeight+50;
   }
   at(banner,24,y,w-48,38);y+=46;
   at(tabs[0],24,y,150,34);at(tabs[1],180,y,150,34);
@@ -270,19 +271,24 @@ void layout(){RECT r{};GetClientRect(window,&r);const int w=MulDiv(r.right,96,in
   int x=start;
   for(HWND button:buttons){const int width=ui::fitButton(button);at(button,x,y,width,34);x+=width+gap;}
   y+=44;
-  const int listH=std::max(144,h-y-414);
-  at(list,24,y,w-48,listH);y+=listH+10;
-  const int cardH=std::max(394,h-y-18);
-  ui::card(window,24,y-scroll,w-48,cardH);
-  at(detailTitle,38,y+10,w-76,25);
-  at(detailChips,38,y+37,w-76,24);
-  const int left=(w-94)/2,right=54+left;
-  at(meaningTitle,38,y+70,left,20);at(adviceTitle,right,y+70,left,20);
-  at(detailMeaning,38,y+92,left,77);at(detailAdvice,right,y+92,left,77);
-  at(detailAction,w-244,y+170,206,30);
-  at(messageTitle,38,y+181,w-288,20);
-  at(detail,38,y+206,w-76,cardH-216);
-  y+=cardH+10;
+  // Two panes that fill the window: the grouped list on the left, the selected event's card on the right. Nothing above them
+  // changes height with the selection, so the list keeps its place.
+  const int top=y,bottom=std::max(top+300,h-18),paneH=bottom-top;
+  const int listW=std::max(360,(w-60)*56/100),cardX=24+listW+12,cardW=std::max(280,w-24-cardX);
+  at(list,24,top,listW,paneH);
+  ui::card(window,cardX,top-scroll,cardW,paneH);
+  const int ix=cardX+16,iw=cardW-32;int dy=top+12;
+  at(detailTitle,ix,dy,iw,25);dy+=28;
+  at(detailChips,ix,dy,iw,24);dy+=34;
+  if(explained){
+   at(meaningTitle,ix,dy,iw,20);at(detailMeaning,ix,dy+22,iw,56);dy+=86;
+   at(adviceTitle,ix,dy,iw,20);at(detailAdvice,ix,dy+22,iw,56);dy+=86;
+  }
+  at(detailAction,ix,dy,std::min(iw,240),30);at(searchButton,ix,dy,std::min(iw,240),30);
+  if(actionRow)dy+=42;
+  at(messageTitle,ix,dy,iw,20);dy+=24;
+  at(detail,ix,dy,iw,std::max(60,bottom-12-dy));
+  y=bottom;
   RECT inside{};GetClientRect(job_events::list,&inside);const int cw=inside.right-ui::scrollbarWidth(job_events::list),lv=ui::fitColumn(job_events::list,L"Level",{L"Warning",L"Information"}),tm=ui::fitColumn(job_events::list,L"Times",{L"999"}),ls=ui::fitColumn(job_events::list,L"Last seen",{L"Wed 30 Nov 23:59",L"Yesterday 23:59"}),src=cw*18/100;const int widths[]={std::max(ui::d(120),cw-lv-tm-ls-src),lv,tm,ls,src};for(int c=0;c<5;++c)ListView_SetColumnWidth(job_events::list,c,widths[c]);}
  else if(prefsPage){int top=y; // the report folder comes first
   y+=18;at(generalLabels[4],40,y,w-80,28);y+=36;{const int choose=std::max(128,ui::fitButton(prefButtons[0])),clear=std::max(128,ui::fitButton(prefButtons[1]));at(folderLabel,40,y+6,180,22);at(folderEdit,230,y,std::max(160,w-270-choose-12),30);at(prefButtons[0],w-40-choose,y,choose,34);y+=48;at(prefButtons[1],w-40-clear,y,clear,36);y+=52;}ui::card(window,24,top-scroll,w-48,y-top);y+=14;
@@ -314,7 +320,7 @@ std::wstring windowsLine(){auto value=[](const wchar_t* name){wchar_t b[256]{};D
  auto product=value(L"ProductName");const auto build=value(L"CurrentBuild"),display=value(L"DisplayVersion");if(_wtoi(build.c_str())>=22000&&product.rfind(L"Windows 10",0)==0)product.replace(8,2,L"11"); // Windows 11 still reports "Windows 10" here
  return L"Windows: "+(product.empty()?std::wstring(L"unknown"):product)+(display.empty()?L"":L" "+display)+(build.empty()?L"":L" (build "+build+L")");}
 void create(HWND w){window=w;ui::init(w);ui::surface(w);title=ui::text(w,L"WayLog",1,ui::title);subtitle=ui::text(w,L"Windows errors and warnings from the last 7 days.",2);ui::secondary(subtitle);for(HWND c:{title,subtitle})SetPropW(c,L"WaymarkCanvas",(HANDLE)1);
- job_events::create(w);job_events::clipboard=toClipboard;const wchar_t*names[]={L"WayLog",L"Preferences",L"About"};for(int i=0;i<3;++i){nav[i]=ui::button(w,names[i],NavFirst+i,i==0);SetPropW(nav[i],L"WaymarkNav",(HANDLE)1);ShowWindow(nav[i],SW_HIDE);}
+ job_events::create(w);job_events::clipboard=toClipboard;job_events::relayout=[]{if(page==LogPage)layout();};const wchar_t*names[]={L"WayLog",L"Preferences",L"About"};for(int i=0;i<3;++i){nav[i]=ui::button(w,names[i],NavFirst+i,i==0);SetPropW(nav[i],L"WaymarkNav",(HANDLE)1);ShowWindow(nav[i],SW_HIDE);}
  createPreferences(w);
  // The folder is shown read-only and saved as soon as it is chosen or cleared, like every other preference (one save model).
  folderLabel=ui::text(w,L"Report folder",0,ui::strong);folderEdit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL|ES_READONLY,0,0,1,1,w,(HMENU)FolderEdit,nullptr,nullptr);ui::field(folderEdit);
@@ -416,6 +422,7 @@ LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::
     event=&job_events::events[timeline->members.front()];
    openEventTool(job_events::actionForFinding(),event);return 0;}
   if(id==job_events::DetailAction){openEventTool(job_events::actionForSelection(),job_events::selected());return 0;}
+  if(id==job_events::SearchOnline){job_events::openSearch(w);return 0;}
   if(id>=NavFirst&&id<NavFirst+3){setPage(Page(id-NavFirst));return 0;}
   switch(id){
 case FolderBrowse:{std::wstring f;if(pickFolder(f)){SetWindowTextW(folderEdit,f.c_str());savePrefs();}break;}

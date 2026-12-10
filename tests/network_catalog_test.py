@@ -122,18 +122,30 @@ class CatalogTests(unittest.TestCase):
             row = {"archive_sha256": catalog.sha(cabinet), "hardware_ids": [expected]}
 
             def expand_wrong(_cabinet, output):
-                (output / "device.inf").write_text("[Version]\nClass = Net\n[Models]\n"
+                (output / "device.inf").write_text("[Version]\nClass = Net\n[Manufacturer]\n%m% = Models\n[Models]\n"
                                                    r"%model% = Install,PCI\VEN_8086&DEV_1234")
 
             def expand_right(_cabinet, output):
                 (output / "device.inf").write_bytes(
-                    ("[Version]\r\nClass = Net\r\n[Models]\r\n%model% = Install," + expected + "\r\n").encode())
+                    ("[Version]\r\nClass = Net\r\n[Manufacturer]\r\n%m% = Models\r\n[Models]\r\n%model% = Install,"
+                     + expected + "\r\n").encode())
 
             catalog.extract_verified(cabinet, root / "valid", row,
                                      verify=lambda _: True, expand=expand_right)
             with self.assertRaisesRegex(ValueError, "expected network INF"):
                 catalog.extract_verified(cabinet, root / "staged", row,
                                          verify=lambda _: True, expand=expand_wrong)
+
+    def test_only_declared_model_sections_give_expected_ids(self):
+        # BCM43xx 7.35.275.2: a mistyped ID sits in [BROADCOM.NTamd64], which [Manufacturer] never declares.
+        text = ("[Version]\nClass = Net\n[Manufacturer]\n%V% = BROADCOM, NTx86.6.2, NTamd64.6.2\n"
+                "[BROADCOM.NTamd64.6.2]\n%d% = Install, PCI\\VEN_14E4&DEV_4365&SUBSYS_804A103C ; note\n"
+                "[BROADCOM.NTx86.6.2]\n%d% = Install, PCI\\VEN_14E4&DEV_4365&SUBSYS_00000001\n"
+                "[BROADCOM.NTamd64]\n%d% = Install, PCI\\VEN_14E4&DEV_4365&SUBSYS_804A4103C\n"
+                "[Strings]\nV = \"x = y, PCI\\VEN_FFFF\"\n")
+        self.assertEqual(catalog.declared_models(text, "X64"), {r"PCI\VEN_14E4&DEV_4365&SUBSYS_804A103C"})
+        self.assertEqual(catalog.declared_models(text, "X86"), {r"PCI\VEN_14E4&DEV_4365&SUBSYS_00000001"})
+        self.assertEqual(len(catalog.declared_models(text)), 2)
 
     def test_roots_are_resolved_again(self):
         local = Path(r"C:\profile")

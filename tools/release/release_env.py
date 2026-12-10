@@ -7,13 +7,16 @@ from public_drivers import public_release
 suite = Path(__file__).resolve().parents[2]
 build = suite / 'build'
 version = os.environ['WAYMARK_RELEASE_VERSION']
-previous = os.environ['WAYMARK_RELEASE_PREVIOUS']
+# Empty: a clean public build from the verified public seed, with no previous release (public edition only).
+previous = os.environ.get('WAYMARK_RELEASE_PREVIOUS', '')  # PowerShell removes a variable set to ''
+if not previous and not public_release():
+    raise SystemExit('A build without a previous release is only for the public edition')
 work = build / f'Release-{version}'
 out = work / 'Downloads'
 stage = build / f'NativeUnifiedArchiveWorkspace-{version}'
 packed = build / f'NativeUnifiedArchivePacked-{version}'
-previous_stage = build / f'NativeUnifiedArchiveWorkspace-{previous}'
-previous_packed = build / f'NativeUnifiedArchivePacked-{previous}'
+previous_stage = build / f'NativeUnifiedArchiveWorkspace-{previous}' if previous else None
+previous_packed = build / f'NativeUnifiedArchivePacked-{previous}' if previous else None
 notes = suite / 'release-notes' / f'{version}.txt'
 
 setup_name = f'Waymark-Setup-{version}.exe'

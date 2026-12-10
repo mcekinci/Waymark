@@ -25,6 +25,34 @@ release notes and both of these local inputs before running the command:
   (`group-2`, or `group-3` for 0.9.7). Packing reuses its cabinet if the
   inputs still match.
 
+### Clean public build (no previous release)
+
+Leave out `-Previous` (public edition only):
+```
+python tools\release\public_seed.py verify
+powershell -ExecutionPolicy Bypass -File tools\release\release.ps1 -Version 0.9.8 -Edition Public
+```
+The public seed holds the few downloaded inputs that source cannot make:
+the pinned 7-Zip DLLs (x64, x86) and the PawnIO setup and modules.
+Download `Waymark-Public-Seed-<n>.zip` from the GitHub release that carries it
+into `build/`. `public-seed-manifest.json` pins the zip's SHA-256 and every
+file in it. Staging checks the zip again, unpacks it to `build/PublicSeed-<n>`,
+starts from the guide text in `resources/runtime`, and checks the runtime
+against the exact expected file list. Packing builds every cabinet fresh.
+Toolchain: Visual Studio 2022 with Windows SDK 10.0.22621 or later. Builds are
+unsigned. The staged file list and contents are repeatable. The program bytes
+can differ between machines (timestamps, toolchain updates).
+
+The old-name scan needs the maintainer's private term list
+(`tools/private/legacy_terms.json`, not in the public source). Without it, a
+clean public build skips that scan and says so. The maintainer's machine has
+the list, so the scan always runs there.
+
+Only the maintainer makes or changes a seed:
+`python tools\release\public_seed.py make <new number>` builds the zip from the
+pinned inputs and rewrites the manifest. A published seed never changes; a
+new pin gets a new number.
+
 The previous runtime must be eligible for the chosen release. The staging
 gate rejects any retained prohibited wording. For release staging, provide the pinned 7-Zip DLLs under
 `build/ReviewInputs/ArchiveEngine-26.06/runtime/<architecture>/`. The promoted
@@ -68,8 +96,8 @@ input. Run `python tools/release/fetch-pawnio.py` to obtain the pinned
 PawnIO inputs before public staging. No driver downloads are needed with the
 empty approval list.
 
-Staging requires the maintainer's local vocabulary file at
-`tools/private/legacy_terms.json`. Supply it separately when validating a
+Staging from a previous release requires the maintainer's local vocabulary file at
+`tools/private/legacy_terms.json` (a clean public build skips that scan without it, see above). Supply it separately when validating a
 release from the export. The scanner rejects requests when this required
 input is missing. To scan an input runtime directly, run
 `python tools/release/legacy-scan.py <runtime>`. Add `--public` for the public
@@ -80,7 +108,8 @@ pinned by exact path, term and SHA-256. For direct private runtime scans, use
 ## 4. Waymark PE media
 
 PE builder: separate download. `Waymark-PE-Builder-<version>.zip` contains
-the builder, the versioned and hashed x64 payload from the staged runtime,
+the one-click `WaymarkPEBuilder.exe` (no ADK or Python needed, see
+[tools/pe/README.md](../pe/README.md)), the script builder described below, the versioned and hashed x64 payload from the staged runtime,
 and the public hub as `WaymarkPE.exe` and `Waymark-PE-x64.exe` inside
 `payload/`. The ZIP root includes the licence, third-party notices and
 README files. The public privacy and legacy scans cover every staged

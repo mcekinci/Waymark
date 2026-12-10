@@ -315,6 +315,7 @@ static network_catalog::Download downloadState;
 static progress_card::Card downloadCard(const network_catalog::Download& state,std::uint64_t now);
 static void refreshCommands();
 static void renderPack();
+static void openPack(HWND w,bool open);
 static bool catalogActive();
 static std::wstring packSummary(bool all);
 static std::wstring catalogLabel(std::string_view text);
@@ -835,14 +836,17 @@ static std::wstring connectionType(const std::wstring& name,bool bluetooth=false
 static void renderPack(){
  SetWindowTextW(summaryLabel,inventory.pack.empty()?L"Checking the pinned Catalog inventory…":packSummary(true).c_str());
  SendMessageW(packList,WM_SETREDRAW,FALSE,0);
+ static bool folded[2]{};
+ for(int g=0;g<2;++g)if(ListView_HasGroup(packList,g+1))folded[g]=grouped::collapsed(packList,g+1);
  ListView_DeleteAllItems(packList);
- for(const auto arch:{"X64","X86"}){
+ ListView_RemoveAllGroups(packList);
+ for(int g=0;g<2;++g){
+  const char* arch=g?"X86":"X64";
   unsigned total=0,verified=0;
   for(const auto& p:inventory.pack)if(p.row.arch==arch){++total;if(p.state==network_catalog::PackState::Verified)++verified;}
   if(!total)continue;
-  const auto title=catalogLabel(arch)+L" · "+std::to_wstring(verified)+L"/"+std::to_wstring(total)+L" verified";
-  LVITEMW item{};item.mask=LVIF_TEXT;item.iItem=ListView_GetItemCount(packList);item.pszText=const_cast<wchar_t*>(title.c_str());
-  ListView_InsertItem(packList,&item);
+  grouped::add(packList,g+1,grouped::header(catalogLabel(arch),total,total-verified,L"not on the drive"),folded[g]);
+  LVITEMW item{};item.mask=LVIF_TEXT|LVIF_GROUPID;item.iGroupId=g+1;
   for(const auto& p:inventory.pack){
    if(p.row.arch!=arch)continue;
    const bool exact=std::any_of(inventory.devices.begin(),inventory.devices.end(),[&](const auto& d){return matchesAdapter(p.row,d);});
@@ -853,8 +857,9 @@ static void renderPack(){
    std::wstring status=p.state==network_catalog::PackState::Verified?L"Verified":
      p.state==network_catalog::PackState::Damaged?L"Damaged":
      p.state==network_catalog::PackState::Older?L"Newer available":L"Missing";
-   if(p.state!=network_catalog::PackState::Verified&&p.row.id==downloadState.current.id){
-    if(downloadState.failed)status+=L" · Download failed";
+   const bool failed=std::any_of(downloadState.failures.begin(),downloadState.failures.end(),[&](const auto& f){return f.id==p.row.id;});
+   if(p.state!=network_catalog::PackState::Verified&&(failed||p.row.id==downloadState.current.id)){
+    if(failed||downloadState.stopped)status+=L" · Download failed";
     else if(catalogActive())status+=L" · Downloading";
    }else if(p.state==network_catalog::PackState::Missing&&p.row.arch!=utf8(nativeArch()))status+=L" · Other architecture";
    if(exact&&p.row.arch==utf8(nativeArch()))status+=L" · This PC";
@@ -987,6 +992,7 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
  emptyLabel=ui::text(w,L"Scanning devices…",6);ui::secondary(emptyLabel);
  listBox=networkList(w,110,L"Network adapters", {L"Adapter",L"Status",L"Installed driver",L"Action",L"Offer origin"});
  packList=networkList(w,121,L"Offline driver packages", {L"Brand and device",L"Driver version",L"Type",L"Size",L"Status"});
+ grouped::enable(packList);
  installedTitle=ui::text(w,L"Installed driver",7,ui::section);
  detailsLabel=ui::text(w,L"Pack / Windows offer",4,ui::section);
  installedBox=detailBox(w,122);statusBox=detailBox(w,111);
@@ -1032,6 +1038,7 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
   break;
  }
  case WM_NOTIFY:if(LRESULT drawn=0;ui::customDraw(lp,drawn))return drawn;
+  if(LRESULT drawn=0;grouped::drawHeader(lp,drawn,packList))return drawn;
   if(((NMHDR*)lp)->hwndFrom==listBox&&((NMHDR*)lp)->code==NM_CUSTOMDRAW)
    return drawAdapters(reinterpret_cast<NMLVCUSTOMDRAW*>(lp));if(((NMHDR*)lp)->hwndFrom==listBox&&((NMHDR*)lp)->code==LVN_ITEMCHANGED&&!rendering){showIds=false;showSelection();refreshCommands();}return 0;
  case WM_COMMAND:{
@@ -1054,6 +1061,8 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
   if(LOWORD(wp)==100){inventory={};Device fixture;fixture.name=L"Intel Wi-Fi 7 BE211";fixture.network=true;
    fixture.driver={L"oem27.inf",L"24.70.0.3",L"Intel",L"2026-07-10"};
    fixture.hardware={L"PCI\\VEN_8086&DEV_272B"};inventory.devices.push_back(std::move(fixture));
+   for(const auto& row:network_catalog::loadInventory(runtimeRoot()))
+    inventory.pack.push_back({row,inventory.pack.size()%3?network_catalog::PackState::Missing:network_catalog::PackState::Verified});
    inventory.note=packageNotice(false,false);renderRows(0);refreshCommands();}
   return 0;
 #endif
@@ -1292,8 +1301,27 @@ static void catalogProgressTests(){
  state.current.name="Realtek-RTL8852AE-6001.10.356.3";state.current.version="6001.10.356.3";
  card=downloadCard(state,10001);
  assert(card.permille==192&&!card.indeterminate&&!card.showPercent&&card.detail.find(L"4.2 MB/s")!=card.detail.npos);
- state.failed=1;assert(downloadCard(state,10001).tone==progress_card::Bad);
- state.failed=0;state.cancelled=true;assert(downloadCard(state,10001).title==L"Download cancelled");
+ state.stopped=true;card=downloadCard(state,10001);
+ assert(card.tone==progress_card::Bad&&card.title==L"Download stopped"&&card.steps.size()==1&&card.steps[0].state==progress_card::Failed);
+ state.expanding=true;assert(downloadCard(state,10001).steps[0].note.find(L"verifying")==std::wstring::npos);
+ state.stopped=false;state.expanding=false;state.cancelled=true;assert(downloadCard(state,10001).title==L"Download cancelled");
+ {
+  std::vector<network_catalog::Row> packages(54);
+  std::vector<std::pair<const network_catalog::Row*,fs::path>> pending;
+  for(size_t i=0;i<packages.size();++i){packages[i].id="id"+std::to_string(i);packages[i].name="Pkg-"+std::to_string(i)+"-1.0";packages[i].version="1.0";packages[i].bytes=100;pending.emplace_back(&packages[i],fs::path{});}
+  network_catalog::Download run;run.total=5400;run.count=54;network_catalog::Cancel stop{false};size_t calls=0;
+  network_catalog::downloadAll(pending,run,stop,[](const network_catalog::Download&){},[&](const network_catalog::Row& row,const fs::path&,const network_catalog::ByteProgress&,const std::function<void()>& expanding){
+   ++calls;expanding();if(row.id=="id49")throw std::runtime_error("CAB does not contain the expected network INF hardware IDs.");});
+  assert(calls==54&&run.done&&run.verified==53&&run.failed==1&&run.failures.size()==1&&run.failures[0].id=="id49"&&run.bytes==run.total);
+  card=downloadCard(run,10001);
+  assert(card.title==L"Done · 1 failed"&&card.tone==progress_card::Warn&&card.steps.size()==2);
+  assert(card.steps[0].name==L"Pkg 49"&&card.steps[0].note.find(L"hardware IDs")!=std::wstring::npos&&card.steps[0].state==progress_card::Failed);
+  for(const auto& step:card.steps)assert(step.note.find(L"verifying")==std::wstring::npos);
+  network_catalog::Download cancelled;stop=true;bool threw=false;
+  try{network_catalog::downloadAll(pending,cancelled,stop,[](const network_catalog::Download&){},[&](const network_catalog::Row&,const fs::path&,const network_catalog::ByteProgress&,const std::function<void()>&){throw std::runtime_error("cancelled");});}
+  catch(const std::runtime_error&){threw=true;}
+  assert(threw&&cancelled.cancelled&&!cancelled.done&&cancelled.failed==0);
+ }
  state.cancelled=false;state.done=true;state.bytes=state.total;
  card=downloadCard(state,10001);
  assert(card.title==L"Done"&&card.permille==1000&&progress_card::summary(card).find(L'%')==std::wstring::npos);

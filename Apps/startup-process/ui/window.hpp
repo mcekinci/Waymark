@@ -38,11 +38,11 @@ class Window {
   timer_=(environment_.armPoll?environment_.armPoll(window_):SetTimer(window_,PollTimer,40,nullptr))!=0;pollFailed_=!timer_;}
  int mode()const{return controller_->view()==View::System?0:static_cast<int>(slot(controller_->view()));}
  void layout(){if(!window_||!controls_[Entries])return;RECT client{};GetClientRect(window_,&client);const int w=MulDiv(client.right,96,static_cast<int>(ui::dpi)),h=MulDiv(client.bottom,96,static_cast<int>(ui::dpi));
-  const bool progress=controller_->busy()&&controller_->workingView()==controller_->view();const auto g=geometry(w,h,progress,mode());
+  const bool progress=controller_->busy()&&controller_->workingView()==controller_->view();const auto g=geometry(w,h,progress,mode(),controller_->view()==View::System);
   ui::clearCards(window_);if(ui::brandControl)ui::place(ui::brandControl,24,16,40,40);
   for(int n=0;n<ControlCount;++n){const auto& b=g[static_cast<std::size_t>(n)];if(n==Card){if(b.shown)ui::card(window_,b.x,b.y,b.w,b.h);continue;}if(!controls_[n])continue;ShowWindow(controls_[n],b.shown?SW_SHOWNA:SW_HIDE);if(b.shown)ui::place(controls_[n],b.x,b.y,b.w,b.h);}
   {RECT wr{},ri{};GetWindowRect(controls_[Entries],&wr);const int tall=int(wr.bottom-wr.top);int fit=0;bool cut=false;for(int n=0,c=ListView_GetItemCount(controls_[Entries]);n<c;++n)if(ListView_GetItemRect(controls_[Entries],n,&ri,LVIR_BOUNDS)&&ri.top<tall){if(ri.bottom<=tall)fit=std::max(fit,int(ri.bottom));else cut=true;}if(cut&&fit>0)SetWindowPos(controls_[Entries],nullptr,0,0,wr.right-wr.left,fit,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);} // whole rows: no half row at the bottom
-  RECT list{};GetClientRect(controls_[Entries],&list);const int width=std::max(4,static_cast<int>(list.right)),state=std::max(ui::d(110),width*15/100),name=(width-state)*30/100,publisher=(width-state)*22/100;
+  RECT list{};GetClientRect(controls_[Entries],&list);const int width=std::max(4,static_cast<int>(list.right)),state=std::max(ui::d(controller_->startup()?234:110),width*15/100),name=(width-state)*30/100,publisher=(width-state)*22/100;
   ListView_SetColumnWidth(controls_[Entries],0,name);ListView_SetColumnWidth(controls_[Entries],1,publisher);ListView_SetColumnWidth(controls_[Entries],2,width-state-name-publisher);ListView_SetColumnWidth(controls_[Entries],3,state);
   RedrawWindow(window_,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);
  }
@@ -62,11 +62,18 @@ class Window {
   if(const auto row=controller_->selectedRow()){const auto found=std::find(rowOf_.begin(),rowOf_.end(),*row);if(found!=rowOf_.end())ListView_SetItemState(list,static_cast<int>(found-rowOf_.begin()),LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);}
   SendMessageW(list,WM_SETREDRAW,TRUE,0);InvalidateRect(list,nullptr,TRUE);
  }
- std::wstring summary(int& tone)const{const auto& c=*controller_;const auto bad=c.unreadableCount();const std::wstring trouble=bad?L" "+std::to_wstring(bad)+(bad==1?L" location":L" locations")+L" could not be read.":std::wstring{};
+ std::wstring summary(int& tone)const{const auto& c=*controller_;const auto bad=c.unreadableCount();const std::wstring trouble=bad?L" \x00B7 Could not read "+c.unreadableLocations():std::wstring{};
   if(!c.scanned()){tone=0;return L"Reading startup items...";}
   const auto total=c.totalCount();
-  if(c.view()==View::System){tone=1;return !total?L"No system items found.":std::to_wstring(total)+(total==1?L" system item. These belong to Windows; change them only if you know why.":L" system items. These belong to Windows; change them only if you know why.");}
-  if(c.view()==View::Locations){const auto off=c.disabledCount();tone=bad?2:1;if(!total)return L"No startup items found."+trouble;return std::to_wstring(total)+(total==1?L" startup item":L" startup items")+(off?L", "+std::to_wstring(off)+L" disabled":std::wstring{})+L"."+trouble;}
+  if(c.view()==View::System){tone=1;if(!c.showingWindowsItems())return std::to_wstring(c.hiddenWindowsCount())+L" Windows items hidden";
+   return std::to_wstring(total)+(total==1?L" Windows item":L" Windows items")+L" ("+std::to_wstring(c.disabledCount())+L" disabled)";}
+  if(c.view()==View::Locations){tone=bad?2:1;
+   std::wstring text=std::to_wstring(total)+(total==1?L" startup item (":L" startup items (")+std::to_wstring(c.disabledCount())+L" disabled)";
+   if(c.windowsCount()){
+    text+=L" \x00B7 "+std::to_wstring(c.windowsCount());
+    text+=c.showingWindowsItems()?L" Windows items on the System tab":L" Windows items hidden";
+   }
+   return text+trouble;}
   if(c.view()==View::Addons){tone=bad?2:1;return (total?std::to_wstring(total)+(total==1?L" add-on or device found.":L" add-ons and devices found."):std::wstring(L"No add-ons or devices found."))+trouble;}
   tone=bad?2:0;if(!total)return L"No changes yet. Anything you change here can be undone from this page."+trouble;return std::to_wstring(total)+(total==1?L" change saved, ":L" changes saved, ")+std::to_wstring(c.availableCount())+L" can be undone."+trouble;}
  void banner(){const auto& c=*controller_;
@@ -78,10 +85,11 @@ class Window {
  // Updates everything except the list rows: texts, button states, banner, layout.
  void sync(){if(!window_)return;updating_=true;struct Guard{bool& flag;~Guard(){flag=false;}} guard{updating_};const auto& c=*controller_;const auto view=c.view();const bool ready=!c.closing();
   SetWindowTextW(controls_[Heading],view==View::Locations||view==View::System?L"WayStart":view==View::Addons?L"Add-ons and devices":L"Undo history");
-  SetWindowTextW(controls_[Subtitle],view==View::System?L"Windows services and components that start with Windows. Leave these alone unless you know why.":view==View::Locations?L"Apps, folders and tasks that start with Windows. Turn off, remove or undo.":view==View::Addons?L"Shell add-ons and devices found on this PC. This page only shows them.":L"Every change made here is saved, so you can put it back.");
+  SetWindowTextW(controls_[Subtitle],view==View::System?L"Windows services and scheduled tasks. These items are read-only.":view==View::Locations?L"Apps, folders, services and tasks that start with Windows.":view==View::Addons?L"Shell add-ons and devices found on this PC. This page only shows them.":L"Every change made here is saved, so you can put it back.");
   if(text(controls_[Filter])!=c.filterText())SetWindowTextW(controls_[Filter],c.filterText().c_str());
   HWND tabs[]={controls_[LocationsTab],controls_[SystemTab],controls_[AddonsTab],controls_[UndoTab]};ui::choose(tabs,4,view==View::Locations?0:view==View::System?1:view==View::Addons?2:3);for(const auto t:tabs)EnableWindow(t,ready);
   EnableWindow(controls_[Filter],ready);EnableWindow(controls_[Refresh],ready);
+  EnableWindow(controls_[ShowWindows],ready);SendMessageW(controls_[ShowWindows],BM_SETCHECK,c.showingWindowsItems()?BST_CHECKED:BST_UNCHECKED,0);
   SetWindowTextW(controls_[Details],c.details().c_str());
   const bool undoView=view==View::Undo,deletable=c.canDelete();
   SetWindowTextW(controls_[Toggle],undoView?L"Recheck":c.selectedIsDisabled()?L"Enable":L"Disable");EnableWindow(controls_[Toggle],undoView?(ready&&c.canReconcile()):c.selectedIsDisabled()?c.canEnable():c.canApply());
@@ -89,7 +97,7 @@ class Window {
   EnableWindow(controls_[Delete],deletable);if(deletable){SetPropW(controls_[Delete],L"WaymarkPrimary",reinterpret_cast<HANDLE>(1));SetPropW(controls_[Delete],L"WaymarkDanger",reinterpret_cast<HANDLE>(1));}else{RemovePropW(controls_[Delete],L"WaymarkPrimary");RemovePropW(controls_[Delete],L"WaymarkDanger");}InvalidateRect(controls_[Delete],nullptr,FALSE);
   SetWindowTextW(controls_[Undo],c.isCopyResolution()?L"Resolve":L"Restore");EnableWindow(controls_[Undo],c.canUndo());if(c.canUndo())SetPropW(controls_[Undo],L"WaymarkPrimary",reinterpret_cast<HANDLE>(1));else RemovePropW(controls_[Undo],L"WaymarkPrimary");InvalidateRect(controls_[Undo],nullptr,FALSE);
   EnableWindow(controls_[More],ready);EnableWindow(controls_[Close],TRUE);
-  const auto shown=c.visibleCount(),total=c.totalCount();const wchar_t* noun=view==View::System?L" system items":view==View::Locations?L" startup items":view==View::Addons?L" add-ons and devices":L" changes";
+  const auto shown=c.visibleCount(),total=c.totalCount();const wchar_t* noun=view==View::System?L" Windows items":view==View::Locations?L" startup items":view==View::Addons?L" add-ons and devices":L" changes";
   std::wstring caption=shown==total?std::to_wstring(total):std::to_wstring(shown)+L" of "+std::to_wstring(total);caption+=noun;SetWindowTextW(controls_[Status],caption.c_str());
   arm();banner();layout();InvalidateRect(controls_[Progress],nullptr,FALSE);
  }
@@ -106,6 +114,8 @@ class Window {
   button(LocationsTab,L"Startup items");button(SystemTab,L"System");button(AddonsTab,L"Add-ons and devices");button(UndoTab,L"Undo history");
   controls_[Refresh]=ui::glyphButton(window_,L"Refresh",Base+Refresh,0xE72C);
   make(Filter,L"EDIT",WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL);ui::field(controls_[Filter]);SendMessageW(controls_[Filter],WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),TRUE);SendMessageW(controls_[Filter],EM_SETLIMITTEXT,256,0);ui::cue(controls_[Filter],L"Find a startup item");
+  const auto showWindows=make(ShowWindows,L"BUTTON",WS_TABSTOP|BS_AUTOCHECKBOX);
+  SetWindowTextW(showWindows,L"Show Windows items");SendMessageW(showWindows,WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),TRUE);ui::toggle(showWindows);
   make(Entries,WC_LISTVIEWW,WS_VISIBLE|WS_TABSTOP|LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS);const auto list=controls_[Entries];
   ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);SendMessageW(list,WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),TRUE);ui::modern(list);grouped::enable(list);
   for(int c=0;c<4;++c){LVCOLUMNW col{};col.mask=LVCF_TEXT|LVCF_WIDTH;col.cx=120;col.pszText=const_cast<wchar_t*>(L"");ListView_InsertColumn(list,c,&col);}ui::polishList(list);
@@ -137,17 +147,29 @@ class Window {
   case WM_GETMINMAXINFO:{auto info=reinterpret_cast<MINMAXINFO*>(b);RECT work{};info->ptMinTrackSize={ui::d(640),ui::d(560)};if(ui::workArea(window_,work)){info->ptMinTrackSize.x=std::min(info->ptMinTrackSize.x,work.right-work.left);info->ptMinTrackSize.y=std::min(info->ptMinTrackSize.y,work.bottom-work.top);}return 0;}
   case WM_CTLCOLORSTATIC:case WM_CTLCOLOREDIT:return ui::color(reinterpret_cast<HDC>(a),reinterpret_cast<HWND>(b));
   case WM_DRAWITEM:{const auto item=reinterpret_cast<DRAWITEMSTRUCT*>(b);
-   if(item->CtlID==static_cast<UINT>(Base+Banner)){const auto tone=bannerTone_;const auto words=bannerText_;ui::buffered(item,[tone,words](DRAWITEMSTRUCT* d){ui::banner(d->hDC,d->rcItem,tone,words,ui::tokenColor(ui::ground,COLOR_WINDOW));});return TRUE;}
+   if(item->CtlID==static_cast<UINT>(Base+Banner)){ui::buffered(item,[this](DRAWITEMSTRUCT* d){
+    const auto note=bannerText_.find(L" \x00B7 Could not read ");
+    const int band=note==std::wstring::npos?0:ui::d(23);
+    ui::banner(d->hDC,d->rcItem,bannerTone_,bannerText_.substr(0,note),ui::tokenColor(ui::ground,COLOR_WINDOW),band);
+    if(band){
+     RECT text=d->rcItem;text.left+=ui::d(50);text.right-=ui::d(12);text.top+=band;
+     const auto font=SelectObject(d->hDC,ui::body);SetBkMode(d->hDC,TRANSPARENT);SetTextColor(d->hDC,ui::ink);
+     DrawTextW(d->hDC,bannerText_.c_str()+note+3,-1,&text,DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+     SelectObject(d->hDC,font);
+    }
+   });return TRUE;}
    if(item->CtlID==static_cast<UINT>(Base+Progress)){drawProgress(item);return TRUE;}
    if(ui::drawButton(b))return TRUE;break;}
-  case WM_NOTIFY:{auto hdr=reinterpret_cast<NMHDR*>(b);if(hdr->hwndFrom!=controls_[Entries])break;LRESULT result=0;
-   if(grouped::emptyText(b,result,controls_[Entries],startupView(controller_->view())?(controller_->filterText().empty()?(controller_->scanned()?L"No startup items were found.":L"Reading startup items..."):L"No startup items match your search."):controller_->view()==View::Addons?L"No add-ons or devices were found.":L"No changes have been made here yet."))return result;
-   if(grouped::drawStatus(b,result,controls_[Entries],3,[this](int row){return row>=0&&static_cast<std::size_t>(row)<rowOf_.size()?(rowOf_[static_cast<std::size_t>(row)]==NoRow?2:controller_->tone(rowOf_[static_cast<std::size_t>(row)])):-1;}))return result;
+  case WM_NOTIFY:{LRESULT result=0;if(ui::customDraw(b,result))return result;
+   auto hdr=reinterpret_cast<NMHDR*>(b);if(hdr->hwndFrom!=controls_[Entries])break;
+   if(grouped::emptyText(b,result,controls_[Entries],controller_->view()==View::System&&!controller_->showingWindowsItems()?L"Turn on Show Windows items to see this list.":startupView(controller_->view())?(controller_->filterText().empty()?(controller_->scanned()?L"No startup items were found.":L"Reading startup items..."):L"No startup items match your search."):controller_->view()==View::Addons?L"No add-ons or devices were found.":L"No changes have been made here yet."))return result;
+   if(grouped::drawStatus(b,result,controls_[Entries],3,[this](int row){return row>=0&&static_cast<std::size_t>(row)<rowOf_.size()?(rowOf_[static_cast<std::size_t>(row)]==NoRow?-1:controller_->tone(rowOf_[static_cast<std::size_t>(row)])):-1;}))return result;
    if(hdr->code==LVN_ITEMCHANGED&&!updating_){const auto change=reinterpret_cast<NMLISTVIEW*>(b);if(change->iItem>=0&&static_cast<std::size_t>(change->iItem)<rowOf_.size()&&(change->uChanged&LVIF_STATE)&&(change->uNewState&LVIS_SELECTED)&&!(change->uOldState&LVIS_SELECTED)&&rowOf_[static_cast<std::size_t>(change->iItem)]!=NoRow){controller_->select(rowOf_[static_cast<std::size_t>(change->iItem)]);sync();}return 0;}
    break;}
   case WM_COMMAND:{if(updating_)return 0;const int id=LOWORD(a)-Base,event=HIWORD(a);if(id==Filter&&event==EN_CHANGE){controller_->setFilter(text(controls_[Filter]));render();return 0;}if(event!=BN_CLICKED)return 0;
    if(id>=LocationsTab&&id<=UndoTab){controller_->setView(id==LocationsTab?View::Locations:id==SystemTab?View::System:id==AddonsTab?View::Addons:View::Undo);render();return 0;}
    switch(id){
+   case ShowWindows:controller_->showWindowsItems(SendMessageW(controls_[ShowWindows],BM_GETCHECK,0,0)==BST_CHECKED);render();break;
    case Refresh:pulse();if(window_){controller_->refresh();render();}break;
    case Toggle:if(controller_->view()==View::Undo)controller_->reconcile();else controller_->action(controller_->selectedIsDisabled()?startup_core::Action::Enable:startup_core::Action::Disable);render();break;
    case Delete:controller_->action(startup_core::Action::DeleteEntry);render();break;

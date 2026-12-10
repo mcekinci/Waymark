@@ -26,13 +26,14 @@ static std::wstring mb(std::uint64_t bytes){
 static progress_card::Card downloadCard(const network_catalog::Download& state,std::uint64_t now){
  progress_card::Card card;
  card.showPercent=false;
- card.title=state.done?L"Done":state.cancelled?L"Download cancelled":state.failed?L"Download stopped":L"Downloading the offline driver pack";
- card.tone=state.done?progress_card::Good:state.failed?progress_card::Bad:state.cancelled?progress_card::Warn:progress_card::Info;
- card.indeterminate=state.checking&&!state.cancelled&&!state.failed;
+ const bool running=!state.done&&!state.cancelled&&!state.stopped;
+ card.title=state.done?(state.failed?L"Done · "+std::to_wstring(state.failed)+L" failed":L"Done"):state.cancelled?L"Download cancelled":state.stopped?L"Download stopped":L"Downloading the offline driver pack";
+ card.tone=state.done?(state.failed?progress_card::Warn:progress_card::Good):state.stopped?progress_card::Bad:state.cancelled?progress_card::Warn:progress_card::Info;
+ card.indeterminate=state.checking&&running;
  if(state.total){
   card.permille=int((std::min)(state.bytes,state.total)*1000/state.total);
   card.detail=mb(state.bytes)+L" of "+mb(state.total);
-  if(!state.done&&!state.failed&&!state.cancelled&&state.transferred&&state.started&&now>state.started){
+  if(running&&state.transferred&&state.started&&now>state.started){
    const auto speed=state.transferred*1000/(now-state.started);
    if(speed){card.detail+=L" · "+mb(speed)+L"/s";
     if(state.bytes<state.total){
@@ -47,11 +48,17 @@ static progress_card::Card downloadCard(const network_catalog::Download& state,s
                {L"Failed",std::to_wstring(state.failed),state.failed?progress_card::Bad:-1}};
  if(!state.current.name.empty()&&!state.done)
   card.steps.push_back({packageName(state.current),L"driver "+catalogLabel(state.current.version)+L" · "+
-    std::to_wstring(state.index)+L" of "+std::to_wstring(state.count)+(state.expanding?L" · verifying":L""),
-    state.failed?progress_card::Failed:state.cancelled?progress_card::Skipped:progress_card::Running});
+    std::to_wstring(state.index)+L" of "+std::to_wstring(state.count)+(running&&state.expanding?L" · verifying":L""),
+    state.stopped?progress_card::Failed:state.cancelled?progress_card::Skipped:progress_card::Running});
+ for(size_t i=0;i<state.failures.size()&&i<3;++i){
+  network_catalog::Row failed;failed.name=state.failures[i].name;
+  card.steps.push_back({packageName(failed),catalogLabel(state.failures[i].reason),progress_card::Failed});
+ }
+ if(state.failures.size()>3)card.steps.push_back({L"and "+std::to_wstring(state.failures.size()-3)+L" more failed",L"",progress_card::Failed});
+ if(state.done&&state.failed)card.steps.push_back({L"The verified packages are kept",L"Update the driver pack to retry only the failed packages.",progress_card::Skipped});
  return card;
 }
-static void startCatalog(HWND w,const std::string& only={},const Device* device=nullptr){
+static void startCatalog(HWND w,const std::set<std::string>& only={},const Device* device=nullptr){
  if(catalogRun||peSession())return;
  try{
   auto job=std::make_unique<CatalogRun>();
@@ -101,6 +108,8 @@ static void startCatalog(HWND w,const std::string& only={},const Device* device=
    SetWindowTextW(cancelButton,L"Cancel download");
    SetWindowTextW(catalogProgress,progress_card::summary(downloadCard(downloadState,GetTickCount64())).c_str());
   }else SetWindowTextW(noticeLabel,L"Matching this adapter against the Catalog inventory.");
+  // A pack download shows the pack: its progress sits above the full-height package list instead of squeezing the adapters.
+  if(!device&&!showPack)openPack(w,true);
   refreshCommands();
   networkLayout(w);
   SetTimer(w,4,125,nullptr);
@@ -150,7 +159,7 @@ static void pickCatalogDriver(HWND w,const std::vector<network_catalog::Row>& en
  dialog.pszContent=L"After it downloads, choose Install selected driver to review and confirm installation.";
  dialog.cButtons=static_cast<UINT>(buttons.size());dialog.pButtons=buttons.data();
  const int pick=ui::askConfig(dialog)-1000;
- if(pick>=0&&size_t(pick)<labels.size())startCatalog(w,entries[size_t(pick)].id);
+ if(pick>=0&&size_t(pick)<labels.size())startCatalog(w,{entries[size_t(pick)].id});
 }
 static void pollCatalog(HWND w){
  if(!catalogRun)return;
@@ -163,7 +172,7 @@ static void pollCatalog(HWND w){
   }
   if(done){
    downloadState.cancelled=catalogRun->cancel.load()&&!downloadState.done;
-   if(!downloadState.cancelled&&!catalogRun->error.empty()&&!downloadState.failed)downloadState.failed=1;
+   downloadState.stopped=!downloadState.cancelled&&!catalogRun->error.empty();
   }
   const auto location=downloadState.destination.empty()?L"":(downloadState.portable?L"Saving to the USB: ":L"Saving to this PC: ")+downloadState.destination.wstring();
   SetWindowTextW(downloadLocation,location.c_str());
@@ -197,11 +206,35 @@ static void cancelCatalog(){
  EnableWindow(cancelButton,FALSE);
  SetWindowTextW(cancelButton,L"Cancelling...");
 }
+// The packages that name one of this PC's adapters, for its own architecture: a few MB instead of the full pack.
+static std::set<std::string> thisPcPackages(const std::vector<network_catalog::Row>& entries,std::uint64_t& bytes){
+ std::set<std::string> ids;bytes=0;
+ const auto arch=utf8(nativeArch());
+ for(const auto& row:entries)
+  if(row.arch==arch&&std::any_of(inventory.devices.begin(),inventory.devices.end(),[&](const auto& d){return matchesAdapter(row,d);})){
+   ids.insert(row.id);bytes+=row.bytes;
+  }
+ return ids;
+}
 static void confirmPack(HWND w,bool refresh){
- const unsigned mb=network_catalog::estimateMB(runtimeRoot());
- if(!mb){tell(w,TD_WARNING_ICON,L"Driver pack inventory is unavailable",L"Open WayNet from a complete Waymark runtime.");return;}
- const auto estimate=L"Up to "+std::to_wstring(mb)+L" MB from Microsoft's Update Catalog. Existing verified packages are reused.";
- if(ui::ask(w,L"WayNet",refresh?L"Update the offline driver pack?":L"Build the offline driver pack?",
-            estimate.c_str(),L"",{IDYES,L"Download"},L"Cancel")==IDYES)startCatalog(w);
+ const auto entries=network_catalog::loadInventory(runtimeRoot());
+ if(entries.empty()){tell(w,TD_WARNING_ICON,L"Driver pack inventory is unavailable",L"Open WayNet from a complete Waymark runtime.");return;}
+ std::uint64_t all=0,mine=0;
+ for(const auto& row:entries)all+=row.bytes;
+ const auto pc=inventory.complete?thisPcPackages(entries,mine):std::set<std::string>{};
+ const auto mineLabel=L"Drivers for this PC\n"+std::to_wstring(pc.size())+(pc.size()==1?L" package":L" packages")+L" for this PC's adapters · up to "+mb(mine);
+ const auto allLabel=L"Full pack\nAll "+std::to_wstring(entries.size())+L" packages, for any PC you repair with this USB · up to "+mb(all);
+ std::vector<TASKDIALOG_BUTTON> buttons;
+ if(!pc.empty())buttons.push_back({1001,mineLabel.c_str()});
+ buttons.push_back({1002,allLabel.c_str()});
+ TASKDIALOGCONFIG dialog{};dialog.cbSize=sizeof(dialog);dialog.hwndParent=w;
+ dialog.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_USE_COMMAND_LINKS|TDF_SIZE_TO_CONTENT;
+ dialog.dwCommonButtons=TDCBF_CANCEL_BUTTON;dialog.nDefaultButton=buttons.front().nButtonID;
+ dialog.pszWindowTitle=L"WayNet";dialog.pszMainInstruction=refresh?L"Update the offline driver pack?":L"Build the offline driver pack?";
+ dialog.pszContent=L"Downloads from Microsoft's Update Catalog. Verified packages already on the drive are reused, so an update fetches only what is missing.";
+ dialog.cButtons=static_cast<UINT>(buttons.size());dialog.pButtons=buttons.data();
+ const int pick=ui::askConfig(dialog);
+ if(pick==1001)startCatalog(w,pc);
+ else if(pick==1002)startCatalog(w);
 }
 

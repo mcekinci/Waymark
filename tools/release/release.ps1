@@ -2,11 +2,13 @@
 # Usage: powershell -ExecutionPolicy Bypass -File tools\release\release.ps1 -Version 0.9.0 -Previous 2026.11.18.1 -Edition Public
 #   -Version   the new version; resources\build_version.hpp, version.rc2, both manifests and release-notes\<Version>.txt must already say it.
 #   -Previous  the release whose build\NativeUnifiedArchiveWorkspace-<Previous> and ...Packed-<Previous> folders are reused.
+#              Leave it out for a clean public build from the verified public seed (see README.md).
 param([Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+(\.[1-9]\d*)?$')][string]$Version,
-      [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+(\.\d+)?$')][string]$Previous,
+      [ValidatePattern('^\d+\.\d+\.\d+(\.\d+)?$')][string]$Previous,
       [ValidateSet('Public', 'Private')][string]$Edition)
 if (-not $Edition) { throw 'Specify -Edition Public or -Edition Private' }
 $Edition = if ($Edition -ieq 'Public') { 'Public' } else { 'Private' }
+if (-not $Previous -and $Edition -cne 'Public') { throw 'The Private edition needs -Previous' }
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\release-scan-common.ps1"
 Assert-ReleasePythonEnvironment
@@ -100,6 +102,10 @@ if ($env:WAYMARK_PUBLIC_RELEASE -eq '1') {
   Step 'PE hub build' {
     CmdStep "$suite\tools\pe\build-hub.cmd" @($work, "$work\WaymarkPE.exe") "$work\pe-hub.log"
     if ((Get-Item -LiteralPath "$work\WaymarkPE.exe").VersionInfo.ProductVersion -ne $Version) { throw 'PE hub has another version' }
+  }
+  Step 'PE Builder build' {
+    CmdStep "$suite\tools\pe\build-pe-builder.cmd" @($work, "$work\WaymarkPEBuilder.exe") "$work\pe-builder.log"
+    if ((Get-Item -LiteralPath "$work\WaymarkPEBuilder.exe").VersionInfo.ProductVersion -ne $Version) { throw 'PE Builder has another version' }
   }
 }
 Step 'assemble' { Py 'assemble.py' @() "$work\assemble.log" }

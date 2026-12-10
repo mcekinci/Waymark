@@ -4,6 +4,7 @@
 #include "../tasks/startup_tasks.hpp"
 #include "../services/startup_services.hpp"
 #include "../ui/controller.hpp"
+#include "../image-metadata/image_metadata.hpp"
 #include "startup_history.hpp"
 #include <stdexcept>
 namespace startup_sources {
@@ -18,5 +19,5 @@ struct Readers {
 bool sharedView(startup_core::Hive);
 startup_ui::Inventory read(const Readers&,const std::shared_ptr<startup_ui::Operation>&,bool keepRegistryAliases=false);
 void fillPublishers(startup_ui::Inventory&,const startup_registry::Cancel&,
-                    const std::function<std::wstring(const std::wstring&)>& lookup);
+                    const std::function<image_metadata::Facts(const std::wstring&)>& lookup={});
 }

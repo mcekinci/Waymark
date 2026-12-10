@@ -27,7 +27,7 @@ constexpr ULONGLONG CsvIntervals[]={1000,5000,15000,60000};
 constexpr UINT TickReady=WM_APP+1,PawnDone=WM_APP+2;
 const wchar_t* const Subtitle=L"Live temperatures, clocks, load, power and battery wear.";
 
-struct Row {bool header=false;std::size_t index=0;}; // header: index into the board's groups; else into its rows
+using Row=ViewRow; // Header and Cores: index into the board's groups; Sensor: into its rows; Core: its load, clock and temperature
 struct App {
  HWND timeline=nullptr,series=nullptr,logInterval=nullptr;
 #ifdef WAYSENSE_PREVIEW
@@ -37,6 +37,7 @@ struct App {
  std::vector<std::pair<std::wstring,std::wstring>> seriesKeys;
  HWND window=nullptr,heading=nullptr,subtitle=nullptr,pause=nullptr,reset=nullptr,summary=nullptr,banner=nullptr,pawn=nullptr,listTitle=nullptr,list=nullptr,save=nullptr,log=nullptr,status=nullptr,close=nullptr;
  HIMAGELIST rows=nullptr;bool preview=false,reduced=false,paused=false,pawnReady=false,installing=false;
+ std::set<std::wstring> coresOpen;int hot=-1; // devices whose per-core rows are unfolded; the row under the pointer
  Board board;std::vector<Row> view;std::vector<std::wstring> missing;ULONGLONG since=0;
  // Shared with the worker.
  std::mutex lock;std::condition_variable wake;std::vector<Reading> tick;std::vector<std::wstring> tickMissing;bool tickReady=false,tickPawn=false;
@@ -84,25 +85,50 @@ void stopWorker(){if(!app.worker.joinable())return;{std::lock_guard<std::mutex> 
 
 // ---- list model ----
 void rebuildView(){
- const auto& rows=app.board.rows();const auto& groups=app.board.groups();std::vector<Row> v;
- constexpr const wchar_t* prefixes[]={L"CPU",L"GPU",L"Drive",L"Battery"};
- if(app.device==5){for(std::size_t i=0;i<app.board.events().size();++i)v.push_back({false,i});}
- else for(std::size_t g=0;g<groups.size();++g){
-  const auto matches=[&](int device){return groups[g].rfind(prefixes[device],0)==0;};
-  if(app.device<4?!matches(app.device):(matches(0)||matches(1)||matches(2)||matches(3)))continue;
-  const auto header=v.size();
-  v.push_back({true,g});
-  for(std::size_t i=0;i<rows.size();++i)
-   if(rows[i].group==groups[g]&&(!app.temperaturesOnly||rows[i].kind==Kind::Temperature))v.push_back({false,i});
-  if(v.size()==header+1)v.pop_back();}
+ std::vector<Row> v;
+ static constexpr const wchar_t* prefixes[]={L"CPU",L"GPU",L"Drive",L"Battery"};
+ if(app.coresOpen.count(L"*"))for(const auto& g:app.board.groups())app.coresOpen.insert(g);
+ if(app.device==5){for(std::size_t i=0;i<app.board.events().size();++i)v.push_back({RowType::Sensor,i});}
+ else v=viewRows(app.board,[](const std::wstring& group){
+  const auto matches=[&](int device){return group.rfind(prefixes[device],0)==0;};
+  return app.device<4?matches(app.device):!(matches(0)||matches(1)||matches(2)||matches(3));},app.temperaturesOnly,app.coresOpen);
  const bool grew=v.size()!=app.view.size();app.view=std::move(v);
  if(grew)ListView_SetItemCountEx(app.list,static_cast<int>(app.view.size()),LVSICF_NOSCROLL|LVSICF_NOINVALIDATEALL);
  InvalidateRect(app.list,nullptr,FALSE);
 }
+// A device header's key figure: its hottest temperature, else its load, else its charge.
+const Series* headerKey(std::size_t group){
+ const auto& name=app.board.groups()[group];const Series* best=nullptr;
+ for(const auto& s:app.board.rows())if(s.fresh&&s.group==name&&s.kind==Kind::Temperature&&(!best||s.last>best->last))best=&s;
+ if(best)return best;
+ for(const wchar_t* wanted:{L"Load (total)",L"Load",L"Charge"})if(const auto* s=app.board.find(name,wanted);s&&s->fresh)return s;
+ return nullptr;
+}
+int groupLevel(std::size_t group,bool& fresh){
+ int worst=0;fresh=false;
+ for(const auto& s:app.board.rows())if(s.group==app.board.groups()[group]&&s.fresh){fresh=true;worst=std::max(worst,s.level());}
+ return worst;
+}
+// "1038 MHz · 54 °C": the clock and temperature beside a core's load.
+std::wstring coreExtras(const Row& r){
+ std::wstring out;const auto& rows=app.board.rows();
+ for(auto i:{r.clock,r.temperature}){
+  if(i>=rows.size()||&rows[i]==primary(app.board,r)||!rows[i].fresh)continue;
+  out+=(out.empty()?L"":L"  \x00B7  ")+format(rows[i].kind,rows[i].last);
+ }
+ return out;
+}
 std::wstring cell(const Row& r,int col){
  if(app.device==5){const auto& e=app.board.events()[app.board.events().size()-1-r.index];return col==SensorColumn?e.time+L"  ·  "+e.description:L"";}
- if(r.header)return col==SensorColumn?app.board.groups()[r.index]:L"";
- const auto& s=app.board.rows()[r.index];
+ if(r.type==RowType::Header){
+  if(col!=SensorColumn)return L"";
+  const auto* key=headerKey(r.index);
+  return app.board.groups()[r.index]+(key?L"  \x00B7  "+format(key->kind,key->last):L"");
+ }
+ if(r.type==RowType::Cores)return col==SensorColumn?L"Cores ("+std::to_wstring(r.cores)+L")":L"";
+ const auto* found=primary(app.board,r);if(!found)return L"";
+ const auto& s=*found;
+ if(r.type==RowType::Core&&col==SensorColumn){const auto extras=coreExtras(r);return L"Core "+std::to_wstring(r.core)+(extras.empty()?L"":L"  \x00B7  "+extras);}
  if(s.kind==Kind::Flag&&col>=MinColumn)return col==TrendColumn?flagHistory(s):L"";
  switch(col){case SensorColumn:return s.name;case NowColumn:return s.fresh?format(s.kind,s.last):L"—";case MinColumn:return format(s.kind,s.low);case MaxColumn:return format(s.kind,s.high);
   case AverageColumn:return s.count?format(s.kind,s.average()):L"—";default:return L"";}
@@ -126,30 +152,111 @@ void drawTrend(HDC dc,RECT plot,const Series& s,double span){
  const auto last=points.back();ui::roundRect(dc,{last.x-2,last.y-2,last.x+3,last.y+3},2,colour,CLR_NONE);
  SelectObject(dc,old);DeleteObject(pen);
 }
+// A right-aligned figure with its unit in the lighter tone ("1038" ink, "MHz" muted), so the numbers line up.
+void figure(HDC dc,const std::wstring& value,RECT t,HFONT font,COLORREF colour,Kind kind){
+ const auto space=value.rfind(L' ');
+ if(space==std::wstring::npos||kind==Kind::Duration||kind==Kind::Flag){words(dc,value,t,font,colour,DT_RIGHT|DT_VCENTER);return;}
+ const auto unitText=value.substr(space+1);
+ auto old=SelectObject(dc,ui::captionFont);SIZE size{};GetTextExtentPoint32W(dc,unitText.c_str(),static_cast<int>(unitText.size()),&size);SelectObject(dc,old);
+ words(dc,unitText,RECT{t.right-size.cx,t.top,t.right,t.bottom},ui::captionFont,ui::muted,DT_RIGHT|DT_VCENTER);
+ words(dc,value.substr(0,space),RECT{t.left,t.top,t.right-size.cx-ui::d(4),t.bottom},font,colour,DT_RIGHT|DT_VCENTER);
+}
+void hairlineAt(HDC dc,RECT b){HBRUSH line=CreateSolidBrush(ui::hairline());RECT r{b.left,b.bottom-1,b.right,b.bottom};FillRect(dc,&r,line);DeleteObject(line);}
+void chevron(HDC dc,int x,int y,bool open,COLORREF colour){
+ const int h=ui::d(3);HPEN pen=CreatePen(PS_SOLID,std::max(1,ui::d(1)),colour);auto old=SelectObject(dc,pen);
+ const POINT right[]={{x-h/2,y-h},{x+h/2,y},{x-h/2,y+h+1}},down[]={{x-h,y-h/2},{x,y+h/2},{x+h+1,y-h/2-1}};
+ Polyline(dc,open?down:right,3);SelectObject(dc,old);DeleteObject(pen);
+}
 LRESULT drawRow(NMLVCUSTOMDRAW* c){
  if(c->nmcd.dwDrawStage==CDDS_PREPAINT)return CDRF_NOTIFYITEMDRAW;
  if(ui::highContrast)return CDRF_DODEFAULT;
  const auto row=static_cast<std::size_t>(c->nmcd.dwItemSpec);if(row>=app.view.size())return CDRF_DODEFAULT;const auto& r=app.view[row];HDC dc=c->nmcd.hdc;
+ const bool sel=ListView_GetItemState(app.list,static_cast<int>(row),LVIS_SELECTED)!=0,hover=static_cast<int>(row)==app.hot;
+ const COLORREF ground=sel?ui::tintAccent():hover?ui::ground:ui::white;
  if(c->nmcd.dwDrawStage==CDDS_ITEMPREPAINT){
-  if(!r.header)return CDRF_NOTIFYSUBITEMDRAW;
-  RECT b{};ListView_GetItemRect(app.list,static_cast<int>(row),&b,LVIR_BOUNDS);HBRUSH back=CreateSolidBrush(ui::tintSoft());FillRect(dc,&b,back);DeleteObject(back);
-  words(dc,app.board.groups()[r.index],RECT{b.left+ui::d(8),b.top,b.right-ui::d(8),b.bottom},ui::strong,ui::ink,DT_LEFT|DT_VCENTER);return CDRF_SKIPDEFAULT;}
- if(c->nmcd.dwDrawStage!=(CDDS_ITEMPREPAINT|CDDS_SUBITEM)||r.header)return CDRF_DODEFAULT;
+  if(app.device==5||(r.type!=RowType::Header&&r.type!=RowType::Cores))return CDRF_NOTIFYSUBITEMDRAW;
+  RECT b{};ListView_GetItemRect(app.list,static_cast<int>(row),&b,LVIR_BOUNDS);
+  RECT now{};ListView_GetSubItemRect(app.list,static_cast<int>(row),NowColumn,LVIR_BOUNDS,&now);
+  if(r.type==RowType::Header){
+   // The device's section card: a status dot, the name, and one key figure lined up with the Now column.
+   HBRUSH back=CreateSolidBrush(ui::white);FillRect(dc,&b,back);DeleteObject(back);
+   RECT card{b.left+ui::d(2),b.top+ui::d(2),b.right-ui::d(2),b.bottom-ui::d(1)};ui::roundRect(dc,card,ui::d(6),ui::tintSoft(),ui::hairline());
+   bool fresh=false;const int level=groupLevel(r.index,fresh);const int cy=(b.top+b.bottom)/2,dot=ui::d(4);
+   ui::roundRect(dc,{b.left+ui::d(12)-dot,cy-dot,b.left+ui::d(12)+dot,cy+dot},dot,fresh?strongTone(level>=2?level:1):ui::muted,CLR_NONE);
+   words(dc,app.board.groups()[r.index],RECT{b.left+ui::d(24),b.top,now.left-ui::d(8),b.bottom},ui::strong,ui::ink,DT_LEFT|DT_VCENTER);
+   if(const auto* key=headerKey(r.index))figure(dc,format(key->kind,key->last),RECT{now.left+ui::d(8),b.top,now.right-ui::d(8),b.bottom},ui::strong,key->level()>=2?strongTone(key->level()):ui::ink,key->kind);
+  }else{
+   HBRUSH back=CreateSolidBrush(ground);FillRect(dc,&b,back);DeleteObject(back);
+   const bool open=app.coresOpen.count(app.board.groups()[r.index])!=0;
+   chevron(dc,b.left+ui::d(24),(b.top+b.bottom)/2,open,ui::muted);
+   words(dc,L"Cores ("+std::to_wstring(r.cores)+L")",RECT{b.left+ui::d(36),b.top,now.left,b.bottom},ui::body,ui::ink,DT_LEFT|DT_VCENTER);
+   words(dc,open?L"Load, clock and temperature per core":L"Select to show each core",RECT{now.right+ui::d(8),b.top,b.right-ui::d(8),b.bottom},ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
+   hairlineAt(dc,b);
+  }
+  return CDRF_SKIPDEFAULT;}
+ if(c->nmcd.dwDrawStage!=(CDDS_ITEMPREPAINT|CDDS_SUBITEM))return CDRF_DODEFAULT;
  const int col=c->iSubItem;
  RECT b{};if(!ListView_GetSubItemRect(app.list,static_cast<int>(row),col,LVIR_BOUNDS,&b))return CDRF_DODEFAULT;if(col==0)b.right=b.left+ListView_GetColumnWidth(app.list,0);
- const bool sel=ListView_GetItemState(app.list,static_cast<int>(row),LVIS_SELECTED)!=0;HBRUSH back=CreateSolidBrush(sel?ui::tintAccent():ui::white);FillRect(dc,&b,back);DeleteObject(back);
- RECT t=b;t.left+=ui::d(col==0?20:8);t.right-=ui::d(8);
+ HBRUSH back=CreateSolidBrush(ground);FillRect(dc,&b,back);DeleteObject(back);hairlineAt(dc,b);
+ RECT t=b;t.left+=ui::d(col==0?(r.type==RowType::Core?36:20):8);t.right-=ui::d(8);
  if(app.device==5){words(dc,cell(r,col),t,ui::body,ui::ink,DT_LEFT|DT_VCENTER);return CDRF_SKIPDEFAULT;}
- const auto& s=app.board.rows()[r.index];const int level=s.level();
+ const auto* found=primary(app.board,r);if(!found)return CDRF_SKIPDEFAULT;
+ const auto& s=*found;const int level=s.level();
+ if(col==SensorColumn&&r.type==RowType::Core){
+  words(dc,L"Core "+std::to_wstring(r.core),t,ui::body,s.fresh?ui::ink:ui::muted,DT_LEFT|DT_VCENTER);
+  words(dc,coreExtras(r),RECT{t.left+ui::d(64),t.top,t.right,t.bottom},ui::captionFont,ui::muted,DT_RIGHT|DT_VCENTER);
+  return CDRF_SKIPDEFAULT;
+ }
  if(col==TrendColumn){
   if(s.kind==Kind::Flag)words(dc,cell(r,col),t,ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
   else{InflateRect(&t,-ui::d(3),-ui::d(6));drawTrend(dc,t,s,app.board.elapsed());}
   return CDRF_SKIPDEFAULT;
  }
- if(col==NowColumn)words(dc,cell(r,col),t,level>=2?ui::strong:ui::body,!s.fresh?ui::muted:level>=2?strongTone(level):ui::ink,DT_RIGHT|DT_VCENTER);
- else if(col==MaxColumn){const int peak=waysense::level(s.limit,s.limit.low?s.low:s.high);words(dc,cell(r,col),t,ui::body,peak>=2?strongTone(peak):ui::muted,DT_RIGHT|DT_VCENTER);}
- else words(dc,cell(r,col),t,ui::body,col==SensorColumn&&s.fresh?ui::ink:ui::muted,col==SensorColumn?DT_LEFT|DT_VCENTER:DT_RIGHT|DT_VCENTER);
+ if(col==NowColumn){
+  if(s.fresh&&(s.kind==Kind::Load||s.kind==Kind::Percent)){
+   // A small bar for percentages, on the left of the cell; the figure stays right-aligned.
+   const int mid=(t.top+t.bottom)/2,width=ui::d(34);RECT track{t.left,mid-ui::d(2),t.left+width,mid+ui::d(2)};
+   ui::roundRect(dc,track,ui::d(2),ui::hairline(),CLR_NONE);
+   RECT fill=track;fill.right=fill.left+static_cast<LONG>(width*std::clamp(s.last,0.0,100.0)/100.0);
+   if(fill.right>fill.left)ui::roundRect(dc,fill,ui::d(2),level>=2?strongTone(level):ui::accent,CLR_NONE);
+   t.left=track.right+ui::d(6);
+  }
+  figure(dc,cell(r,col),t,level>=2?ui::strong:ui::body,!s.fresh?ui::muted:level>=2?strongTone(level):ui::ink,s.kind);
+ }
+ else if(col==MaxColumn){const int peak=waysense::level(s.limit,s.limit.low?s.low:s.high);figure(dc,cell(r,col),t,ui::body,peak>=2?strongTone(peak):ui::muted,s.kind);}
+ else if(col==SensorColumn)words(dc,cell(r,col),t,ui::body,s.fresh?ui::ink:ui::muted,DT_LEFT|DT_VCENTER);
+ else figure(dc,cell(r,col),t,ui::body,ui::muted,s.kind);
  return CDRF_SKIPDEFAULT;
+}
+// Opens or folds a device's per-core rows (click, Space or Enter; Right opens, Left folds).
+void toggleCores(int at,int key=0){
+ if(at<0||static_cast<std::size_t>(at)>=app.view.size()||app.view[static_cast<std::size_t>(at)].type!=RowType::Cores)return;
+ const auto& name=app.board.groups()[app.view[static_cast<std::size_t>(at)].index];const bool open=app.coresOpen.count(name)!=0;
+ if((key==VK_LEFT&&!open)||(key==VK_RIGHT&&open))return;
+ if(open)app.coresOpen.erase(name);else app.coresOpen.insert(name);
+ rebuildView();ListView_SetItemState(app.list,at,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+}
+LRESULT CALLBACK listHover(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR){
+ if(m==WM_MOUSEMOVE||m==WM_MOUSELEAVE){
+  int hot=-1;
+  if(m==WM_MOUSEMOVE){TRACKMOUSEEVENT leave{sizeof(leave),TME_LEAVE,w,0};TrackMouseEvent(&leave);LVHITTESTINFO hit{};hit.pt={static_cast<short>(LOWORD(b)),static_cast<short>(HIWORD(b))};hot=ListView_HitTest(w,&hit);}
+  if(hot!=app.hot){const int old=app.hot;app.hot=hot;for(int row:{old,hot})if(row>=0)ListView_RedrawItems(w,row,row);}
+ }
+ return DefSubclassProc(w,m,a,b);
+}
+// The device tabs as one segmented track: each button paints its slice of the shared track, the chosen one raised in white.
+void drawSegment(DRAWITEMSTRUCT* q){
+ HDC dc=q->hDC;const RECT r=q->rcItem;const int i=static_cast<int>(q->CtlID)-idDevice;
+ HBRUSH card=CreateSolidBrush(ui::white);FillRect(dc,&r,card);DeleteObject(card);
+ RECT first{},last{};bool any=false;
+ for(std::size_t k=0;k<app.devices.size();++k){if(app.reduced&&k==1)continue;RECT at{};GetWindowRect(app.devices[k],&at);if(!any)first=at;last=at;any=true;}
+ RECT track{first.left,first.top,last.right,last.bottom};MapWindowPoints(nullptr,q->hwndItem,reinterpret_cast<POINT*>(&track),2);
+ ui::roundRect(dc,track,ui::d(8),ui::tintSoft(),ui::hairline());
+ const bool chosen=i==app.device;
+ if(chosen){RECT pill=r;InflateRect(&pill,-ui::d(3),-ui::d(3));ui::roundRect(dc,pill,ui::d(6),ui::white,ui::hairline());}
+ wchar_t label[32]{};GetWindowTextW(q->hwndItem,label,32);
+ words(dc,label,r,chosen?ui::strong:ui::body,chosen?ui::accent:ui::muted,DT_CENTER|DT_VCENTER);
+ if((q->itemState&ODS_FOCUS)&&!(q->itemState&ODS_NOFOCUSRECT)){RECT focus=r;InflateRect(&focus,-ui::d(5),-ui::d(5));DrawFocusRect(dc,&focus);}
 }
 
 // ---- summary and banner ----
@@ -372,7 +479,7 @@ void layout(){
  ui::place(app.timeline,pad+8,239,w-2*pad-16,99);
  int deviceX=pad+8;
  for(std::size_t i=0;i<app.devices.size();++i){if(app.reduced&&i==1)continue;
-  ui::place(app.devices[i],deviceX,top+7,84,28);deviceX+=89;
+  ui::place(app.devices[i],deviceX,top+7,84,30);deviceX+=84; /* flush: one segmented track */
  }
  ui::place(app.list,pad+8,top+42,w-2*pad-16,std::max(1,bottom-top-50));
  const int room=w-2*pad-16-MulDiv(ui::scrollbarWidth(app.list),96,static_cast<int>(ui::dpi))-6;const bool wide=room>=820;const int fixed[]={105,96,96,wide?98:0,wide?175:140};int used=0;for(int f:fixed)used+=f;
@@ -385,7 +492,7 @@ HWND makeList(HWND w){
  HWND list=CreateWindowExW(0,WC_LISTVIEWW,L"Sensors",WS_CHILD|WS_VISIBLE|WS_TABSTOP|LVS_REPORT|LVS_OWNERDATA|LVS_SINGLESEL|LVS_SHOWSELALWAYS|LVS_SHAREIMAGELISTS|LVS_NOSORTHEADER,0,0,1,1,w,(HMENU)(INT_PTR)idList,nullptr,nullptr);
  SendMessageW(list,WM_SETFONT,(WPARAM)ui::body,FALSE);ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);int i=0;
  for(const auto* head:{L"Sensor",L"Now",L"Min",L"Max",L"Average",L"Session"}){LVCOLUMNW col{};col.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT;col.fmt=i>0&&i<5?LVCFMT_RIGHT:LVCFMT_LEFT;col.pszText=const_cast<wchar_t*>(head);col.cx=100;ListView_InsertColumn(list,i++,&col);}
- ui::modern(list);ui::polishList(list);ListView_SetImageList(list,app.rows,LVSIL_SMALL);return list;
+ ui::modern(list);ui::polishList(list);ListView_SetImageList(list,app.rows,LVSIL_SMALL);SetWindowSubclass(list,listHover,9,0);return list;
 }
 void setPaused(bool on){app.paused=on;app.hold=on;setLabel(app.pause,on?L"Resume":L"Pause");InvalidateRect(app.banner,nullptr,FALSE);status();}
 LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::paintSurface(w,m,painted))return painted;
@@ -440,10 +547,13 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
  case WM_DRAWITEM:{auto item=reinterpret_cast<DRAWITEMSTRUCT*>(b);const auto id=static_cast<int>(item->CtlID);
   if(id==idTimeline){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawTimeline(q->hDC,q->rcItem);});return TRUE;}
   if(id==idSummary){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawSummary(q->hDC,q->rcItem);});return TRUE;}if(id==idBanner){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawBanner(q->hDC,q->rcItem);});return TRUE;}
+  if(!ui::highContrast&&id>=idDevice&&id<idDevice+static_cast<int>(app.devices.size())){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawSegment(q);});return TRUE;}
   if(ui::drawButton(b))return TRUE;break;}
  case WM_NOTIFY:{auto header=reinterpret_cast<NMHDR*>(b);
   if(header->hwndFrom==app.list){
    if(header->code==NM_CUSTOMDRAW)return drawRow(reinterpret_cast<NMLVCUSTOMDRAW*>(b));
+   if(header->code==NM_CLICK){toggleCores(reinterpret_cast<NMITEMACTIVATE*>(b)->iItem);return 0;}
+   if(header->code==LVN_KEYDOWN){const int key=reinterpret_cast<NMLVKEYDOWN*>(b)->wVKey;if(key==VK_SPACE||key==VK_RETURN||key==VK_LEFT||key==VK_RIGHT)toggleCores(ListView_GetNextItem(app.list,-1,LVNI_FOCUSED),key);return 0;}
    if(header->code==LVN_GETDISPINFOW){auto info=reinterpret_cast<NMLVDISPINFOW*>(b);const auto row=static_cast<std::size_t>(info->item.iItem);if(row<app.view.size()&&(info->item.mask&LVIF_TEXT)&&info->item.pszText)wcsncpy_s(info->item.pszText,static_cast<std::size_t>(info->item.cchTextMax),cell(app.view[row],info->item.iSubItem).c_str(),_TRUNCATE);return 0;}
   }
   break;}
@@ -487,6 +597,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int){
 #ifdef WAYSENSE_PREVIEW
  app.preview=true;
  app.csvPreview=wcsstr(GetCommandLineW(),L"--preview-csv")!=nullptr;
+ if(wcsstr(GetCommandLineW(),L"--open-cores"))app.coresOpen.insert(L"*"); /* captures: every device's cores start open */
 #endif
  app.reduced=pe_keyboard::isPE();
  WNDCLASSW cls{};cls.hInstance=instance;cls.lpfnWndProc=windowProc;cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);cls.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));cls.lpszClassName=L"Waymark.WaySense";RegisterClassW(&cls);

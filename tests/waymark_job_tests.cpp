@@ -10,6 +10,7 @@ static bool tidy(){RECT client;GetClientRect(window,&client);std::vector<RECT> s
  for(HWND c=GetWindow(window,GW_CHILD);c;c=GetWindow(c,GW_HWNDNEXT)){if(!(GetWindowLongW(c,GWL_STYLE)&WS_VISIBLE)||pinnedPrefs(c))continue;RECT r;GetWindowRect(c,&r);MapWindowPoints(nullptr,window,reinterpret_cast<POINT*>(&r),2);
   wchar_t cls[32]{};GetClassNameW(c,cls,32);if(!wcscmp(cls,L"ComboBox")){COMBOBOXINFO i{sizeof(i)};GetComboBoxInfo(c,&i);r.bottom=r.top+(i.rcButton.bottom-i.rcButton.top)+2;} // the drop-down list height is not on screen
   if(r.left<0||r.right>client.right+1||r.top<0&&r.bottom>0)return false;RECT x;for(auto&o:seen)if(IntersectRect(&x,&r,&o))return false;seen.push_back(r);}return true;}
+static bool shownFlag(HWND c){return (GetWindowLongW(c,GWL_STYLE)&WS_VISIBLE)!=0;}
 static void finishRead(){for(int i=0;i<500&&!job_events::poll([](const std::wstring& s){sayFor(EventsView,s);});++i)Sleep(10);}
 int wmain(int argc,wchar_t** argv){
  if(argc==2&&!wcscmp(argv[1],L"--fixture-drive-link")){
@@ -99,7 +100,7 @@ int wmain(int argc,wchar_t** argv){
   assert(ListView_GetNextItem(job_events::list,-1,LVNI_SELECTED)==0&&IsWindowEnabled(job_events::buttons[1])&&IsWindowEnabled(job_events::buttons[2])&&job_events::bannerTone==2&&job_events::bannerText==viewMessages[EventsView]); // the first open row is selected and the result is a banner
   assert(text(job_events::detailAdvice).find(L"Back up")!=std::wstring::npos&&text(job_events::detail).find(L"More detail.")!=std::wstring::npos);
   assert(job_events::actionForFinding()==win_events::Action::DriveHealth);
-  assert(text(job_events::findingsTitle).find(L"Select a finding")!=std::wstring::npos);
+  assert(text(job_events::findingsTitle)==L"Findings across both logs"&&(GetWindowLongW(job_events::findingsList,GWL_STYLE)&LBS_MULTICOLUMN)&&"findings are one row of cards");
   assert(ListView_GetImageList(job_events::list,LVSIL_STATE));
   assert(ListView_GetItemState(job_events::list,0,LVIS_STATEIMAGEMASK)==INDEXTOSTATEIMAGEMASK(1));
   assert(text(job_events::detail).find(L"WayLogFixture")!=std::wstring::npos);
@@ -172,6 +173,7 @@ int wmain(int argc,wchar_t** argv){
   const auto detail=text(job_events::detail);
   assert(detail==L"AppUp.IntelArcSoftware\r\nOpenAI.Codex");
   assert(text(job_events::detailMeaning).find(L"Windows Update reported a failure")==0);
+  assert(text(job_events::detailMeaning).find(L"This time the app was in use while Windows tried to update it.")!=std::wstring::npos&&"the update error code is explained");
   ListView_SetGroupState(list,job_events::repeatingGroup,LVGS_COLLAPSED,0);
   wchar_t cell[160]{};ListView_GetItemText(list,3,0,cell,160);
   assert(std::wstring(cell).find(L"about every 2 h since")!=std::wstring::npos);
@@ -232,6 +234,34 @@ int wmain(int argc,wchar_t** argv){
   LRESULT result=0;assert(job_events::notify(LPARAM(&click),result));
   assert(!job_events::timelineSelection()&&text(job_events::detail)==L"Storage reset.\r\nThe full Windows message ends here.");
   assert(text(job_events::detailChips).find(L"about every 2 h")!=std::wstring::npos);
+  // Finding cards: count and date range on the card, severity from the worst event, and a tidy two-pane layout.
+  assert(job_events::findingFacts(*reset).find(L"4 entries")==0&&job_events::findingTone(*reset)>=2);
+  for(int width:{720,1000}){RECT outer{0,0,ui::d(width),ui::d(640)};AdjustWindowRect(&outer,WS_OVERLAPPEDWINDOW|WS_VSCROLL,FALSE);
+   SetWindowPos(w,nullptr,0,0,outer.right-outer.left,outer.bottom-outer.top,SWP_NOMOVE|SWP_NOZORDER);job::layout();
+   if(!tidy()){printf("FAIL WayLog two panes at %d DIP\n",width);return 1;}
+   RECT a{},b{};GetWindowRect(job_events::list,&a);GetWindowRect(job_events::detail,&b);assert(b.left>a.right&&"the detail sits beside the list");}
+ }
+ {
+  // No filler: an event the knowledge base does not explain shows its facts and an online search, not generic sentences.
+  win_events::Event unknown{};unknown.log=L"System";unknown.provider=L"Vendor-Helper";unknown.id=4242;unknown.level=2;unknown.time=5;unknown.message=L"Vendor service hiccup.";
+  win_events::Event policy=unknown;policy.provider=L"Microsoft-Windows-GroupPolicy";policy.id=1129;policy.level=2;policy.time=4;policy.message=L"The processing of Group Policy failed because of lack of network connectivity to a domain controller.";
+  job_events::reader=[=](std::vector<win_events::Event>& out){out={unknown,policy};return true;};
+  SendMessageW(w,WM_COMMAND,job_events::Refresh,0);finishRead();SendMessageW(w,WM_COMMAND,job_events::SystemTab,0);
+  const auto pickId=[w](unsigned id){for(int tab:{job_events::SystemTab,job_events::AppTab}){SendMessageW(w,WM_COMMAND,tab,0);
+   for(std::size_t i=0;i<job_events::shown.size();++i)if(job_events::eventFor(job_events::shown[i]).id==id){
+    ListView_SetItemState(job_events::list,-1,0,LVIS_SELECTED);ListView_SetItemState(job_events::list,int(i),LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);return true;}}return false;};
+  const bool picked=pickId(4242);
+  if(!picked||job_events::explained||!job_events::searchable()||!job_events::actionRow){printf("FAIL search state: picked %d app %d shown %zu explained %d searchable %d row %d\n",picked,job_events::app,job_events::shown.size(),job_events::explained,job_events::searchable(),job_events::actionRow);return 1;}
+  assert(shownFlag(job_events::searchButton)&&!shownFlag(job_events::detailMeaning)&&!shownFlag(job_events::adviceTitle));
+  assert(text(job_events::detailMeaning).empty()&&text(job_events::detailAdvice).empty()&&text(job_events::detail)==L"Vendor service hiccup.");
+  assert(job_events::searchUrl(unknown)==L"https://learn.microsoft.com/en-us/search/?terms=Vendor-Helper%20event%204242");
+  assert(tidy());
+  assert(pickId(1129)&&job_events::explained&&!shownFlag(job_events::searchButton)&&shownFlag(job_events::detailMeaning));
+  assert(text(job_events::detailAdvice).find(L"away from the company network")!=std::wstring::npos);
+  assert(tidy());
+  win_events::Event wlan=unknown;wlan.provider=L"Microsoft-Windows-WLAN-AutoConfig";
+  for(unsigned id:{4001u,11004u,10002u}){wlan.id=id;assert(win_events::help(wlan).action==win_events::Action::Network&&*win_events::help(wlan).meaning);}
+  assert(knowledge::updateError(0x80070070)&&!knowledge::updateError(0x12345678)&&knowledge::valid());
  }
  puts("PASS WayLog: System / App tabs, groups, levels, hint text, Copy, Save events, failed read");
  io.closeMetadata=[](){return IDNO;};

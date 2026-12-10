@@ -3,7 +3,6 @@
 #define NOMINMAX
 #include "../ui/window.hpp"
 #include "../ui/fixture_data.hpp"
-#include "../ui/publisher.hpp"
 #include "startup_sources.hpp"
 #include "app_options.hpp"
 #include "startup_native_inspection.hpp"
@@ -35,8 +34,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
     return checked;
    };
    auto coordinator=std::make_shared<startup_owner::Coordinator>(std::move(readers),startup_owner::nativeInspection,resolve);
-   // Publisher names come from the program files' version information (read only), added on the same worker thread.
-   const auto publishers=[](startup_ui::Inventory& data,const std::shared_ptr<startup_ui::Operation>& operation){startup_sources::fillPublishers(data,[&]{return operation&&operation->cancelled();},startup_ui::companyOf);};
+   const auto publishers=[](startup_ui::Inventory& data,const std::shared_ptr<startup_ui::Operation>& operation){startup_sources::fillPublishers(data,[&]{return operation&&operation->cancelled();});};
    const auto withPublishers=[publishers](startup_ui::Result result,const std::shared_ptr<startup_ui::Operation>& operation){if(result.refreshed)publishers(*result.refreshed,operation);return result;};
    hooks.inventory=[coordinator,publishers](const std::shared_ptr<startup_ui::Operation>& operation){auto data=coordinator->read(operation);publishers(data,operation);return data;};
    hooks.apply=[coordinator,withPublishers](const startup_core::ReviewPlan& plan,std::uint64_t review,const std::shared_ptr<startup_ui::Operation>& operation){return withPublishers(coordinator->apply(plan,review,operation),operation);};

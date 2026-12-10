@@ -63,10 +63,32 @@ writable. Setup installs and read-only media use the local Waymark driver folder
 
 ## Waymark PE
 
-The separate PE Builder download makes a bootable Waymark PE ISO with the matching
-x64 Waymark tools. Today it needs Python 3.11 or later and Microsoft's
-[Windows ADK and WinPE add-on](https://learn.microsoft.com/en-us/windows-hardware/get-started/adk-install)
-on an x64 PC. A one-click builder without Python or the ADK is planned for 0.9.8.
+The separate PE Builder download makes a bootable Waymark PE ISO or USB stick with
+the matching x64 Waymark tools. Run `WaymarkPEBuilder.exe` on Windows 10 22H2 or
+Windows 11 x64: it builds the image from this PC's own Windows Recovery image or
+your own Windows media, with no Python and no ADK. Waymark never ships Windows
+files; the image is for your own use and must not be shared or redistributed.
+
+The older builder, which needs Python 3.11 or later and Microsoft's
+[Windows ADK and WinPE add-on](https://learn.microsoft.com/en-us/windows-hardware/get-started/adk-install),
+stays in the download for this version.
+
+The PE Builder automatically checks for completed WayNet Catalog packages in
+these locations:
+
+- `Waymark-Data\Drivers\Network\X64` inside the selected release folder or
+  beside the selected portable ZIP.
+- `%LOCALAPPDATA%\Waymark\Drivers\Network\X64`.
+- `Waymark-Data\Drivers\Network\X64` beside the launcher when
+  `WAYMARK_OWNER_EXE` supplies its absolute path.
+
+With the older builder, if the portable copy is on a separate USB drive, run this
+command from an administrator Command Prompt. Add `--check` to verify the inputs
+before building.
+
+```cmd
+build-waymark-pe.cmd "C:\Downloads\Waymark-Suite-<version>.zip" "C:\Recovery Media" --drivers "E:\Waymark-Data\Drivers\Network\X64"
+```
 
 See the [PE Builder instructions](tools/pe/README.md) for the steps, driver packs,
 PawnIO temperatures, building from your own Windows Recovery image and Secure Boot.

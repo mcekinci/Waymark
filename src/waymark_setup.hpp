@@ -550,7 +550,8 @@ static int CollectUninstallWorker(HANDLE worker,const std::wstring& staged,
   const DWORD error=GetLastError();
   // The staged file is this process's own image, so Windows removes it, then the emptied folder, at the next restart.
   if(error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PATH_NOT_FOUND){
-   if(!testRoot.empty()||!moveFile(staged.c_str(),nullptr,MOVEFILE_DELAY_UNTIL_REBOOT))return 3;
+   if(!testRoot.empty())return int(result); /* a test install cannot queue a restart delete; the copy stays in the test folder */
+   if(!moveFile(staged.c_str(),nullptr,MOVEFILE_DELAY_UNTIL_REBOOT))return 3;
    if(!root.empty())moveFile(root.c_str(),nullptr,MOVEFILE_DELAY_UNTIL_REBOOT);
    return int(result);
   }
@@ -603,7 +604,7 @@ static int Main(){const auto architecture=DetectArchitecture(GetProcAddress,GetM
 #else
  if(root.empty()){
   std::wstring registered;
-  if(!quiet&&testRoot.empty()&&registeredFolder(registered)==RegistrationOwner::Here)root=registered;
+  if(testRoot.empty()&&registeredFolder(registered)==RegistrationOwner::Here)root=registered;
   else root=defaultRoot();
  }
  if(quiet){

@@ -26,14 +26,15 @@ def run(command, **options):
     return subprocess.run(command, **options)
 
 pack.subprocess = SimpleNamespace(run=run, STDOUT=subprocess.STDOUT)
-# Version 0.9.7 used group 3 for network. Group 3 now carries Home.
-previous_network = next(
-    folder for folder in (previous_packed / 'group-2', previous_packed / 'group-3')
-    if (folder / 'inputs.json').is_file()
-    and any(path.startswith('Drivers/') for path in json.loads((folder / 'inputs.json').read_text()))
-)
-shutil.copytree(previous_network, packed / 'group-2', dirs_exist_ok=True)
-sys.argv.append('--incremental')
+# Version 0.9.7 used group 3 for network. Group 3 now carries Home. A clean public build has no previous cabinet.
+if previous_packed:
+    previous_network = next(
+        folder for folder in (previous_packed / 'group-2', previous_packed / 'group-3')
+        if (folder / 'inputs.json').is_file()
+        and any(path.startswith('Drivers/') for path in json.loads((folder / 'inputs.json').read_text()))
+    )
+    shutil.copytree(previous_network, packed / 'group-2', dirs_exist_ok=True)
+    sys.argv.append('--incremental')
 seal(stage / 'Runtime', required=windows_targets(), launchers=windows_launchers(), verify=True)
 pack.main()
 expected = json.loads((stage / 'payload-manifest.json').read_text(encoding='utf-8'))
