@@ -19,7 +19,8 @@ here = Path(__file__).resolve().parent
 suite = here.parents[1]
 sys.path.insert(0, str(suite / 'tools'))
 from vendor_payloads import VENDOR_FOLDERS, VENDOR_METADATA, retired_vendor_path
-from build_waymark_pe import REQUIRED, WAYSENSE
+sys.path.insert(0, str(suite / 'tools/release'))
+from pe_payload import optional as pe_optional, required as pe_required
 
 version, base_iso = sys.argv[1], Path(sys.argv[2])
 runtime = suite / f'build/NativeUnifiedArchiveWorkspace-{version}/Runtime'
@@ -100,7 +101,7 @@ for file in sorted(p for p in payload.rglob('*') if p.is_file()):
 added = []
 # New x64 network driver packages too: the refreshed PROVENANCE.json and COVERAGE.md list them.
 drivers = sorted(p.relative_to(runtime).as_posix() for p in (runtime / 'Drivers/Network/X64').rglob('*') if p.is_file())
-pe_tools = {name for name in (*REQUIRED, WAYSENSE) if name.startswith('Apps/')}
+pe_tools = {name for name in (*pe_required(), *pe_optional()) if name.startswith('Apps/') and name.endswith('.exe')}
 for name in sorted(pe_tools) + drivers:
     if not (payload / name).is_file():
         (payload / name).parent.mkdir(parents=True, exist_ok=True)

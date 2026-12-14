@@ -225,6 +225,7 @@ WaymarkFiles/src/shell_integration.cpp
 WaymarkFiles/src/shell_integration.hpp
 WaymarkFiles/src/storage_model.hpp
 WaymarkFiles/src/suite_model.hpp
+WaymarkFiles/src/system_overview.cpp
 WaymarkFiles/src/system_overview.hpp
 WaymarkFiles/src/toolbar_icons.hpp
 WaymarkFiles/src/toolkit.cpp
@@ -506,6 +507,7 @@ src/fast_bootstrap.cpp
 src/grouped_list.hpp
 src/guide_payload.cpp
 src/hive_chooser.hpp
+src/home_findings.hpp
 src/home_model.hpp
 src/home_tool_route.hpp
 src/home_update_check.hpp
@@ -516,6 +518,7 @@ src/image_catalogue.hpp
 src/image_naming.hpp
 src/install_plan.hpp
 src/job_events_tab.hpp
+src/job_findings.hpp
 src/knowledge_base.hpp
 src/launch_payload.cpp
 src/locked_ntfs.hpp
@@ -558,6 +561,7 @@ src/secure_launch.hpp
 src/checked_tool_launch.hpp
 src/tool_links.hpp
 src/support_tools.cpp
+src/system_file_repair.hpp
 src/target_lock.hpp
 src/temp_cleaner.cpp
 src/temp_cleaner_core.hpp
@@ -566,6 +570,7 @@ src/ui_tokens.hpp
 src/vss_live.hpp
 src/waybsod.cpp
 src/waybsod_core.hpp
+src/wayfix_undo.hpp
 src/waylate.cpp
 src/waylate_analysis.hpp
 src/waylate_core.hpp
@@ -654,15 +659,18 @@ tests/imaging_bench.cpp
 tests/imaging_scroll_paint_tests.cpp
 tests/imaging_small_screen_tests.cpp
 tests/imaging_ui_inert.hpp
+tests/job_findings_tests.cpp
 tests/knowledge_base_tests.cpp
 tests/live_clone_vhd_test.cpp
 tests/locked_ntfs_tests.cpp
 tests/native_diagnostics_tests.cpp
 tests/native_layout_tests.cpp
 tests/native_workspace_preview.cpp
+tests/network_catalog_space_tests.cpp
 tests/network_filter_tests.cpp
 tests/network_import_ui_tests.cpp
 tests/offline_windows_tests.cpp
+tests/pe_builder_reconnect_tests.cpp
 tests/pe_builder_tests.cpp
 tests/pe_hub_dpi_tests.cpp
 tests/physical_clone_tests.cpp
@@ -681,8 +689,8 @@ tests/support_compact_layout_tests.cpp
 tests/temp_cleaner_tests.cpp
 tests/test_public_drivers.py
 tests/test_public_seed.py
+tests/test_pe_payload.py
 tests/test_portable_paths.py
-tests/test_pe_builder.py
 tests/test_stage_archive_engine.py
 tests/waybsod_core_tests.cpp
 tests/waybsod_local_check.cpp
@@ -696,10 +704,13 @@ tests/waymark_session_tests.cpp
 tests/wayprivacy_tests.cpp
 tests/wayremove_core_tests.cpp
 tests/wayremove_sandbox_harness.cpp
+tests/waysense_board_tests.cpp
 tests/waysense_core_tests.cpp
+tests/waysense_memory_retry_tests.cpp
 tests/wdiag_estimate_tests.cpp
 tests/window_bounds_tests.cpp
 tests/windows_events_tests.cpp
+tests/windows_fixes_control_set_tests.cpp
 tests/windows_fixes_tests.cpp
 tests/windows_recovery_tests.cpp
 tests/workspace_model_tests.cpp
@@ -713,8 +724,6 @@ tools/init-arm64-build.cmd
 tools/pe/boot-test.py
 tools/pe/build-hub.cmd
 tools/pe/build-pe-builder.cmd
-tools/pe/build-waymark-pe.cmd
-tools/pe/build_waymark_pe.py
 tools/pe/README.md
 tools/pe/repack-pe.py
 tools/pe_binary.py
@@ -741,6 +750,7 @@ tools/release/public-allowlist.txt
 tools/release/public-seed-manifest.json
 tools/release/public_drivers.py
 tools/release/public_seed.py
+tools/release/pe_payload.py
 tools/release/raid-probe.cmd
 tools/release/release.ps1
 tools/release/release_env.py
@@ -758,7 +768,6 @@ tools/stage_archive_engine.py
 tools/stage_home_workspace.py
 tools/vcvars.cmd
 tools/vendor_payloads.py
-
 src/network_catalog_paths.hpp
 tests/network_catalog_test.py
 tests/fixtures/network-catalog-dialog.txt

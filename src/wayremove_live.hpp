@@ -4,6 +4,7 @@
 #endif
 #include <windows.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <taskschd.h>
 #include <wrl/client.h>
 #include <array>
@@ -177,6 +178,7 @@ inline Command command(const Program& program, bool quiet) {
         cmd.executable = nativePath(std::move(executable));
     }
     cmd.perUser = program.source == Source::HKCU;
+    cmd.store = program.store;
     return cmd;
 }
 
@@ -194,6 +196,42 @@ struct Handle {
     ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
 };
 
+struct StoreAccount {
+    std::wstring processSid, desktopSid, name;
+    bool canRemove() const { return !processSid.empty() && processSid == desktopSid; }
+    const wchar_t* blockedReason() const {
+        return desktopSid.empty() || processSid.empty()
+            ? L"Store removal is unavailable because the desktop account could not be verified."
+            : L"Store removal is unavailable because WayRemove is running under a different account.";
+    }
+};
+
+inline StoreAccount storeAccount() {
+    StoreAccount account;
+    account.processSid = wayremove_journal::detail::currentUserSid();
+    DWORD pid = 0;
+    if (const HWND shell = GetShellWindow()) GetWindowThreadProcessId(shell, &pid);
+    if (pid) {
+        const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+        HANDLE opened = nullptr;
+        if (process.value && OpenProcessToken(process.value, TOKEN_QUERY, &opened)) {
+            const Handle token(opened);
+            account.desktopSid = wayremove_journal::detail::tokenUserSid(token.value);
+        }
+    }
+    PSID sid = nullptr;
+    if (!account.processSid.empty() && ConvertStringSidToSidW(account.processSid.c_str(), &sid)) {
+        wchar_t user[256]{}, domain[256]{};
+        DWORD users = DWORD(std::size(user)), domains = DWORD(std::size(domain));
+        SID_NAME_USE use{};
+        if (LookupAccountSidW(nullptr, sid, user, &users, domain, &domains, &use))
+            account.name = domain[0] ? std::wstring(domain) + L"\\" + user : user;
+        LocalFree(sid);
+    }
+    if (account.name.empty()) account.name = account.processSid.empty() ? L"the WayRemove account" : account.processSid;
+    return account;
+}
+
 using LaunchPin = std::shared_ptr<secure_launch::Pin>;
 inline LaunchPin reviewExecutable(const Command& cmd) {
     if (!available(cmd)) return {};
@@ -209,8 +247,7 @@ inline std::wstring executableWarning(const Command& cmd, const LaunchPin& pin) 
            L"Run it with administrator rights only if you trust its source.";
 }
 
-inline std::wstring runUninstaller(const Command& cmd, bool& completed, LaunchPin pinned) {
-    completed = false;
+inline std::wstring launchUninstaller(const Command& cmd, bool& completed, LaunchPin pinned) {
     if (!pinned) return L"Could not keep the reviewed uninstaller available for launch.";
     Handle job(CreateJobObjectW(nullptr, nullptr));
     if (!job.value) return L"Could not create the uninstaller tracking job.";
@@ -267,6 +304,17 @@ inline std::wstring runUninstaller(const Command& cmd, bool& completed, LaunchPi
     if (exitCode == ERROR_SUCCESS_REBOOT_REQUIRED || exitCode == ERROR_SUCCESS_REBOOT_INITIATED)
         return L"The uninstaller requires a restart (exit " + std::to_wstring(exitCode) + L"). Review leftovers after restarting.";
     return L"Uninstaller exited with code " + std::to_wstring(exitCode) + L".";
+}
+
+inline std::wstring runUninstaller(const Command& cmd, bool& completed, LaunchPin pinned,
+                                   StoreAccount (*accountForDesktop)() = storeAccount,
+                                   std::wstring (*launch)(const Command&, bool&, LaunchPin) = launchUninstaller) {
+    completed = false;
+    if (cmd.store) {
+        const auto account = accountForDesktop();
+        if (!account.canRemove()) return account.blockedReason();
+    }
+    return launch(cmd, completed, std::move(pinned));
 }
 
 inline std::wstring runUninstaller(const Command& cmd, bool& completed) {
@@ -464,7 +512,106 @@ inline std::wstring qualified(Source source, const std::wstring& key) {
     return (source == Source::HKCU ? L"HKCU\\" : L"HKLM\\") + key;
 }
 
-inline std::vector<Match> scan(const std::vector<Program>& targets, const std::vector<Program>& inventory) {
+// Runs a console tool without a window and returns its standard output; false when it did not start or ran past the deadline.
+inline bool captureOutput(const std::wstring& tool, std::wstring arguments, std::string& output, DWORD timeoutMs) {
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    HANDLE read = nullptr, write = nullptr;
+    if (!CreatePipe(&read, &write, &inherit, 0)) return false;
+    SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW startup{sizeof(startup)};
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = write;
+    startup.hStdError = write;
+    PROCESS_INFORMATION process{};
+    std::wstring line = L"\"" + tool + L"\" " + arguments;
+    const BOOL started = CreateProcessW(tool.c_str(), line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+    CloseHandle(write);
+    if (!started) { CloseHandle(read); return false; }
+    const auto until = GetTickCount64() + timeoutMs;
+    bool finished = false;
+    char buffer[4096];
+    for (;;) {
+        DWORD waiting = 0, got = 0;
+        if (PeekNamedPipe(read, nullptr, 0, nullptr, &waiting, nullptr) && waiting) {
+            if (!ReadFile(read, buffer, sizeof(buffer), &got, nullptr) || !got) break;
+            output.append(buffer, got);
+            continue;
+        }
+        if (WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0) {
+            while (ReadFile(read, buffer, sizeof(buffer), &got, nullptr) && got) output.append(buffer, got);
+            finished = true;
+            break;
+        }
+        if (GetTickCount64() >= until) break;
+        Sleep(20);
+    }
+    if (!finished && TerminateProcess(process.hProcess, ERROR_TIMEOUT)) WaitForSingleObject(process.hProcess, 5000);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    CloseHandle(read);
+    return finished;
+}
+// "@{Package?ms-resource://...}" and similar resource names, as Settings shows them.
+inline std::wstring resourceText(const std::wstring& value) {
+    if (value.empty() || value[0] != L'@') return value;
+    wchar_t text[512]{};
+    return SUCCEEDED(SHLoadIndirectString(value.c_str(), text, 512, nullptr)) ? std::wstring(text) : L"";
+}
+inline std::wstring storeDisplayName(const std::wstring& full) {
+    const auto key = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages\\" + full;
+    wchar_t value[1024]{};
+    DWORD bytes = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), L"DisplayName", RRF_RT_REG_SZ, nullptr, value, &bytes) != ERROR_SUCCESS) return L"";
+    const std::wstring name = value;
+    return name.rfind(L"ms-resource:", 0) == 0 ? L"" : resourceText(name);
+}
+inline std::wstring manifestPublisher(const std::wstring& folder) {
+    if (folder.empty()) return L"";
+    HANDLE file = CreateFileW((folder + L"\\AppxManifest.xml").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return L"";
+    std::string text(256 * 1024, '\0');
+    DWORD got = 0;
+    if (!ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &got, nullptr)) got = 0;
+    CloseHandle(file);
+    text.resize(got);
+    const auto open = text.find("<PublisherDisplayName>"), close = text.find("</PublisherDisplayName>");
+    if (open == std::string::npos || close == std::string::npos || close <= open) return L"";
+    const auto value = text.substr(open + 22, close - open - 22);
+    if (value.rfind("ms-resource:", 0) == 0) return L"";
+    const int n = MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
+    std::wstring wide(static_cast<size_t>(n > 0 ? n : 0), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), wide.data(), n);
+    return wide;
+}
+// The Store apps of the account WayRemove runs as. Empty when PowerShell is missing (Waymark PE) or did not answer.
+inline std::vector<Program> storeApps() {
+    std::vector<Program> rows;
+    const auto shell = systemExe(L"WindowsPowerShell\\v1.0\\powershell.exe");
+    if (shell.empty() || GetFileAttributesW(shell.c_str()) == INVALID_FILE_ATTRIBUTES) return rows;
+    std::string output;
+    if (!captureOutput(shell, L"-NoProfile -NonInteractive -Command \"[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+                              L"Get-AppxPackage|ForEach-Object{$_.PackageFullName+'|'+[int]$_.IsFramework+'|'+[int]$_.NonRemovable+'|'+$_.SignatureKind+'|'+$_.Version+'|'+$_.InstallLocation+'|'+$_.Publisher}\"",
+                       output, 60000)) return rows;
+    const int n = MultiByteToWideChar(CP_UTF8, 0, output.data(), static_cast<int>(output.size()), nullptr, 0);
+    std::wstring text(static_cast<size_t>(n > 0 ? n : 0), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, output.data(), static_cast<int>(output.size()), text.data(), n);
+    std::size_t start = 0;
+    while (start < text.size()) {
+        auto end = text.find(L'\n', start);
+        if (end == std::wstring::npos) end = text.size();
+        StoreLine line;
+        Program program;
+        if (parseStoreLine(text.substr(start, end - start), line) &&
+            storeProgram(line, storeDisplayName(line.full), manifestPublisher(line.location), shell, program))
+            rows.push_back(std::move(program));
+        start = end + 1;
+    }
+    return rows;
+}
+
+inline std::vector<Match> scan(const std::vector<Program>& chosen, const std::vector<Program>& inventory) {
+    const auto targets = leftoverTargets(chosen);
+    if (targets.empty()) return {};
     const auto roots = protectedRoots();
     auto installed = programs();
     std::vector<Candidate> candidates;

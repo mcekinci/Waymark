@@ -2,12 +2,9 @@
 setlocal
 cd /d "%~dp0"
 call "%~dp0..\tools\release\build-identity.cmd"
-set "OVERVIEW_DEFINITION="
-set "OVERVIEW_SOURCE="
-if not "%WAYMARK_PUBLIC_RELEASE%"=="1" if exist "src\private\system_overview.cpp" (
- set "OVERVIEW_DEFINITION=/DWAYMARK_SYSTEM_OVERVIEW"
- set "OVERVIEW_SOURCE=src\private\system_overview.cpp"
-)
+rem System overview with the Production Report, in both editions.
+set "OVERVIEW_DEFINITION=/DWAYMARK_SYSTEM_OVERVIEW"
+set "OVERVIEW_SOURCE=src\system_overview.cpp"
 where cl >nul 2>nul
 if errorlevel 1 (
   echo Open an x64 Native Tools Command Prompt for Visual Studio first.

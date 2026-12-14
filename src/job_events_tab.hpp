@@ -7,6 +7,7 @@
 #include "grouped_list.hpp"
 #include "windows_events.hpp"
 #include "report_privacy.hpp"
+#include "job_findings.hpp"
 #include <functional>
 #include <future>
 #include <memory>
@@ -81,6 +82,24 @@ inline int findingTone(const win_events::Finding& f){
  if(!f.members.empty()){int worst=4;for(auto i:f.members)if(i<events.size())worst=std::min(worst,events[i].level);return win_events::tone(worst);}
  using A=win_events::Action;
  return f.action==A::BlueScreens||f.action==A::DriveHealth||f.action==A::Recovery||f.action==A::Diagnostics?3:2;
+}
+// The findings board: each actionable finding (a warning or problem colour, or a tool to try), saved once per
+// pattern and first entry. Event messages stay out: only the label, counts, dates and the plain meaning are kept.
+inline bool saved(const win_events::Finding& f){return findingTone(f)>=2||f.action!=win_events::Action::None;}
+inline std::wstring findingKey(const win_events::Finding& f){return f.label+L"|"+std::to_wstring(f.first);}
+inline void saveFindings(){
+ for(const auto& f:findings){
+  if(!saved(f))continue;
+  const int tone=findingTone(f);
+  job_findings::record(L"WayLog",L"event-pattern",job_findings::severityOf(tone>=3?2:tone==2?1:0),std::to_wstring(f.times)+(f.times==1?L" entry":L" entries"),
+                       win_events::findingText(f)+(f.meaning.empty()?L"":L". "+f.meaning),findingKey(f));
+ }
+}
+// The saved finding behind the selected timeline row, so the tool it opens can link back to it ("" when none).
+inline std::wstring selectedFindingId(){
+ const auto* f=timelineSelection();
+ if(!f||!saved(*f))return {};
+ return job_findings::keyId(job_findings::currentJob()+L"|WayLog|event-pattern|"+findingKey(*f));
 }
 // "12 entries · 2026-12-04 to 2026-12-06"
 inline std::wstring findingFacts(const win_events::Finding& f){
@@ -252,9 +271,15 @@ inline std::wstring programName(const win_events::Event& e){
  if(e.message.compare(0,prefix.size(),prefix)!=0)return {};
  return e.message.substr(prefix.size(),e.message.find(L',',prefix.size())-prefix.size());
 }
+// A selected finding offers its tool in the detail card too, next to the advice that names it.
 inline win_events::Action actionForSelection(){
- if(timelineSelection())return win_events::Action::None;
+ if(const auto* f=timelineSelection())return f->action;
  const auto* e=selected();return e?win_events::help(*e).action:win_events::Action::None;
+}
+// The event a tool opens on: a finding's first event, else the selected one.
+inline const win_events::Event* actionEvent(){
+ if(const auto* f=timelineSelection();f&&!f->members.empty())return &events[f->members.front()];
+ return selected();
 }
 // The plain meaning of a Windows Update failure code ("0x80070070" or "2147942512"), or nullptr.
 inline const wchar_t* updateCodeMeaning(const win_events::Event& e){
@@ -501,7 +526,7 @@ template<class Say> bool poll(Say say){if(!busy||work.wait_for(std::chrono::mill
  timelineMembers.assign(events.size(),false);
  for(const auto& finding:findings)for(auto i:finding.members)timelineMembers[i]=true;
  rows=win_events::groupRows(events,timelineMembers);expanded.assign(rows.size(),false);
- syncFindings();fonts();loaded=true;
+ syncFindings();saveFindings();fonts();loaded=true;
  if(!findings.empty()&&!findings.front().members.empty())pickFinding();else{fill();selectFirst();}
  show(page);
  countTabs();

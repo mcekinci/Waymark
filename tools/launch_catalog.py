@@ -54,7 +54,9 @@ def windows_targets():
     }
     return {f'Apps/{group}/{arch}/{name}' for arch in ('X64', 'X86')
             for group, names in groups.items() for name in names} | {
-                'Apps/Legacy/X64/PawnIO/PawnIO_setup.exe'
+                'Apps/Legacy/X64/PawnIO/PawnIO_setup.exe',
+                # Waymark PE (x64 only): the builder and the PE hub it copies into the image.
+                'Apps/Support/X64/WaymarkPEBuilder.exe', 'Apps/Support/X64/WaymarkPE.exe',
             }
 
 
@@ -63,7 +65,7 @@ def windows_launchers():
             if Path(path).name in {'WaymarkHome.exe', 'WaymarkWdiag.exe', 'WaymarkJob.exe',
                                    'WaymarkProcesses.exe', 'WaymarkWayLate.exe', 'WaymarkWayBSOD.exe',
                                    'WaymarkDiskImageClone.exe', 'WaymarkWindowsRecovery.exe',
-                                   'WaymarkNetworkCatalog.exe', 'WaymarkFileManager.exe'}}
+                                   'WaymarkNetworkCatalog.exe', 'WaymarkFileManager.exe', 'WaymarkPE.exe'}}
 
 
 def seal(root, extra=(), *, required=(), launchers=(), verify=False):

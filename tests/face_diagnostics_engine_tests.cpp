@@ -1,6 +1,7 @@
 #define WAYMARK_FACE_ENGINE_TEST
 #include "../src/face_original_diagnostics_runtime.cpp"
 #include "../src/face_original_diagnostics_xml.hpp"
+#include "../src/wdiag_verdict.hpp"
 #include <iostream>
 #include <fstream>
 #include <thread>
@@ -25,7 +26,29 @@ int wmain(int argc,wchar_t** argv){try{
   for(const auto& check:face::batteryChecks({},0))need(check.result=="Not applicable"&&!check.partial,"an empty, readable inventory is not applicable");}
  auto profile=[&](face::ProfileId id)->const face::Profile&{for(auto& p:profiles)if(p.id==id)return p;throw std::runtime_error("profile missing");};
  need(profile(face::ProfileId::CpuQuick).expectedNativeNames.size()==15&&profile(face::ProfileId::CpuThorough).expectedNativeNames.size()==16,"CPU Quick 15 / Thorough 16 tests as in original scripts");
- need(profile(face::ProfileId::RamQuick).expectedNativeNames.size()==11&&profile(face::ProfileId::RamThorough).expectedNativeNames.size()==11,"RAM 11 tests as in original scripts");
+ need(profile(face::ProfileId::RamQuick).expectedNativeNames.size()==12&&profile(face::ProfileId::RamThorough).expectedNativeNames.size()==12,"RAM 11 pattern tests plus the Windows Memory Diagnostic result");
+ face::testing::memoryHistory=burnin::MemoryHistory{true,0,1,0};
+ {// Windows Memory Diagnostic and corrected memory errors
+  auto said=burnin::judgeMemoryHistory({});need(said.result=="Skipped","an unreadable log is Skipped");
+  said=burnin::judgeMemoryHistory({true,-1,0,0});need(said.result=="Not applicable"&&said.detail.find("Schedule")!=std::string::npos,"never run offers scheduling");
+  said=burnin::judgeMemoryHistory({true,0,1,3});need(said.result=="Warning"&&said.detail.find("corrected 3")!=std::string::npos,"corrected memory errors warn");
+  said=burnin::judgeMemoryHistory({true,1,1,3});need(said.result=="Failed"&&said.error=="WINDOWS_MEMORY_DIAGNOSTIC","a memory diagnostic failure fails");
+  said=burnin::judgeMemoryHistory({true,-1,0,2});need(said.result=="Warning","corrected errors warn even when the diagnostic never ran");
+  burnin::MemoryHistory pe;pe.pe=true;said=burnin::judgeMemoryHistory(pe);need(said.result=="Not applicable"&&said.detail.find("Waymark PE")!=std::string::npos,"Waymark PE's own log is not judged");}
+ {// Thermal resistance needs paired readings in at least half of the steady samples
+  std::vector<burnin::Sample> all,sparse;
+  for(int i=0;i<200;++i){burnin::Sample x;x.second=i;x.loaded=true;x.mhz=3000;x.cpu=80;x.packageWatts=40;all.push_back(x);x.packageWatts=i%4?0:40;sparse.push_back(x);}
+  auto a=burnin::summarize(all),b=burnin::summarize(sparse);a.roomC=b.roomC=25;
+  need(burnin::resistance(a)&&std::abs(*burnin::resistance(a)-55.0/40)<1e-9,"fully paired readings give thermal resistance");
+  need(!burnin::resistance(b)&&b.packageWatts>0,"a quarter of paired readings gives no thermal resistance but keeps power");}
+ {// The verdict line and its saved form
+  wdiag_verdict::Verdict v;need(!v.any(),"an empty verdict");
+  const auto add=[&](const wchar_t* c,const wchar_t* n,face::TestState s){face::TestFinding t;t.component=c;t.name=n;t.state=s;v.add(t);};
+  add(L"CPU",L"Cache Test",face::TestState::Passed);add(L"Burn-in",L"Temperature",face::TestState::Warning);add(L"Memory",L"Windows Memory Diagnostic",face::TestState::NotApplicable);
+  add(L"Storage",L"SMART",face::TestState::Passed);add(L"Storage",L"Short Self-Test",face::TestState::TimedOut);add(L"Burn-in",L"Hardware Error Events",face::TestState::Failed);add(L"Battery",L"Wear",face::TestState::Failed);
+  need(v.line()==L"CPU passed \u00b7 Cooling warning \u00b7 Disks incomplete \u00b7 Hardware errors failed","the verdict line names each area once");
+  v.when=12345;wdiag_verdict::Verdict back;need(wdiag_verdict::decode(wdiag_verdict::encode(v),back)&&back.line()==v.line()&&back.when==12345,"the verdict survives saving");
+  need(!wdiag_verdict::decode("verdict 1 5 9 0 0 0 0 end",back)&&!wdiag_verdict::decode("garbage",back),"a damaged verdict is ignored");}
  // CPU Quick: every test reported, each on every logical processor, no failures on healthy hardware.
  auto cpu=face::RunProfile(face::ProfileId::CpuQuick,nullptr,{});need(cpu.state==face::RunState::Completed,"CPU Quick completes");auto raw=text(cpu);
  need(raw.find("name=\"Register Test\"")!=std::string::npos&&raw.find("name=\"SSE4.2 Test\"")!=std::string::npos&&raw.find("result=\"Failed\"")==std::string::npos,"CPU Quick reports original tests and passes");
@@ -62,6 +85,7 @@ int wmain(int argc,wchar_t** argv){try{
   auto first=burn(face::ProfileId::BurnThermal);auto raw=text(first);
   need(first.state==face::RunState::Completed&&raw.find("name=\"Verified Load\" result=\"Passed\"")!=std::string::npos&&raw.find("Saved as the Before run")!=std::string::npos,"first thermal check is saved as Before");
   b::Summary before;need(b::readRun(folder/L"first.txt",before),"first saved summary is available");
+  need(first.timeline.size()>1&&std::any_of(first.timeline.begin(),first.timeline.end(),[](const face::Point& p){return p.loaded&&p.mhz>=0;})&&first.timeline.front().second<=first.timeline.back().second,"the Burn-in keeps its samples for the run graph");
   auto found=face::ParseNativeResults(first.rawXml,profile(face::ProfileId::BurnThermal),first.processExit);need(found.profileMatched&&!found.complete,"no sensor means incomplete, never a cooling pass");
   const std::string oldLatest="thermal 2 1 132000000000000000 1 2500.000 4000.000 50.000 9.000 70.0 85.0 end\r\n";
   need(b::saveText((folder/L"latest.txt").wstring(),oldLatest),"legacy latest summary is available");
@@ -180,7 +204,7 @@ int wmain(int argc,wchar_t** argv){try{
   for(size_t i=0;i<done.tests.size();++i)need(done.tests[i].name==order.expectedNativeNames[i],"CPU Thorough lists tests in the order they run");}
  // RAM: all 11 pattern tests pass on healthy memory; injected corruption is detected.
  auto memory=face::RunProfile(face::ProfileId::RamQuick,nullptr,{});need(memory.state==face::RunState::Completed,"RAM Quick completes");auto mem=text(memory);
- need(count(mem,"result=\"Passed\"")==11&&mem.find("name=\"Moving Inversion Test\"")!=std::string::npos&&mem.find("name=\"Modulo-20 Test\"")!=std::string::npos,"RAM 11 tests pass");
+ need(count(mem,"result=\"Passed\"")==12&&mem.find("name=\"Windows Memory Diagnostic\"")!=std::string::npos&&mem.find("name=\"Moving Inversion Test\"")!=std::string::npos&&mem.find("name=\"Modulo-20 Test\"")!=std::string::npos,"RAM 11 tests pass");
  need(face::ParseNativeResults(memory.rawXml,profile(face::ProfileId::RamQuick),memory.processExit).complete,"RAM findings complete");
  face::testing::memoryFault=true;auto damaged=face::RunProfile(face::ProfileId::RamQuick,nullptr,{});face::testing::memoryFault=false;need(count(text(damaged),"result=\"Failed\"")==1,"RAM corruption detected in one test");
  // Cancellation before, during (progress callback) and mid-run from another thread.

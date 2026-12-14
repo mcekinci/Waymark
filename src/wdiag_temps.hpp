@@ -111,13 +111,18 @@ inline bool removeIfOurs(const std::wstring& at=folder()){
  if(present()&&!succeeded(runSetup(at,L"-uninstall",INFINITE)))return false; // the marker stays: the next start tries again
  if(!present())DeleteFileW(mark.c_str());
  return true;}
-// Read-only client: loads one signed module and calls only ioctl_read_msr / ioctl_read_smn.
+// One loaded signed module. The processor reads use only ioctl_read_msr / ioctl_read_smn; waysense_board.hpp keeps
+// its own short list of calls for the board chip and the memory bus.
 class Device {
  static constexpr DWORD LoadBinary=0xA1B20000u|(0x821u<<2),Execute=0xA1B20000u|(0x841u<<2);
  HANDLE h=INVALID_HANDLE_VALUE;
- bool call(const char* name,ULONG64 in,ULONG64& out)const{unsigned char buffer[40]{};strcpy_s(reinterpret_cast<char*>(buffer),32,name);memcpy(buffer+32,&in,8);
-  DWORD got=0;return h!=INVALID_HANDLE_VALUE&&DeviceIoControl(h,Execute,buffer,sizeof(buffer),&out,sizeof(out),&got,nullptr)&&got==sizeof(out);}
+ bool call(const char* name,ULONG64 in,ULONG64& out)const{return run(name,&in,1,&out,1);}
 public:
+ // A module function with n inputs and m outputs (each 64 bits).
+ bool run(const char* name,const ULONG64* in,size_t n,ULONG64* out,size_t m)const{
+  if(h==INVALID_HANDLE_VALUE||n>8)return false;
+  unsigned char buffer[32+8*8]{};strcpy_s(reinterpret_cast<char*>(buffer),32,name);if(n)memcpy(buffer+32,in,n*8);
+  DWORD got=0;return DeviceIoControl(h,Execute,buffer,DWORD(32+n*8),out,DWORD(m*8),&got,nullptr)&&got==m*8;}
  Device()=default;Device(const Device&)=delete;Device& operator=(const Device&)=delete;
  ~Device(){close();}
  void close(){if(h!=INVALID_HANDLE_VALUE){CloseHandle(h);h=INVALID_HANDLE_VALUE;}}

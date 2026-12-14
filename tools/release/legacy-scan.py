@@ -122,26 +122,45 @@ def public_binary_words(raw, path, digest):
     # occurrences and encodings subject to the existing scan.
     linker_records = {
         'Apps/Legacy/X64/Processes/WaymarkProcesses.exe':
-            (COMPILER_SWITCH[1:-1], '20 53 00 00 67 53 00 00 f8 75 11 00 70 53 00 00', 4),
+            (COMPILER_SWITCH[1:-1], '20 53 00 00 67 53 00 00 98 ce 13 00', 4),
         # A RIP-relative byte compare in WayDisk whose displacement bytes spell the label.
         'Apps/Support/X64/WaymarkDiskImageClone.exe':
             (COMPILER_SWITCH[1:-1], '80 3d 47 53 09 00 00 75 10 bf be c8 d2 00', 2),
-        # A RIP-relative load in WDIAG (0.9.7.8) whose displacement bytes spell the label.
-        'Apps/Legacy/X64/WaymarkWdiag.exe':
-            (COMPILER_SWITCH[1:-1], '4c 8b 0d 47 73 09 00 41 b8 05 00 00 00 48', 3),
+        # 0.9.9 rebuild: WDIAG references RVA 0x97367, whose bytes spell the label, once in .rdata
+        # and twice in the .pdata exception table.
+        'Apps/Legacy/X64/WaymarkWdiag.exe': [
+            (COMPILER_SWITCH[1:-1], '2e 3e 73 09 00 2e 67 73 09 00 0c 61 08 00', 6),
+            (COMPILER_SWITCH[1:-1], '0c 00 3e 73 09 00 67 73 09 00 f4 62 0c 00', 6),
+            (COMPILER_SWITCH[1:-1], '09 00 f4 62 0c 00 67 73 09 00 8d 73 09 00', 6)],
         # An x64 exception-table RVA in WayStart (0.9.8) whose bytes spell the label.
         'Apps/Legacy/X64/WaymarkWayStart.exe':
             (COMPILER_SWITCH[1:-1], 'a0 71 09 00 67 73 09 00 f8 3a 15 00 70 73', 4),
         'Apps/Support/X86/WaymarkWayClean.exe':
             ('M' + 'RI', '04 6c 7b cd 06 6d 52 69 63 68 7a cd 06 6d', 5),
+        # 0.9.9: RIP-relative displacements in .text (NetworkCatalog, NetworkRescue, WayLate), an exception-table
+        # RVA in .pdata (Job) and a 32-bit address in x86 Home's .rdata whose bytes spell the labels.
+        'Apps/Support/X64/WaymarkNetworkCatalog.exe':
+            (COMPILER_SWITCH[1:-1], '0f 95 c4 44 38 2d 67 53 09 00 75 08 4c 39', 6),
+        'Apps/Support/X64/WaymarkNetworkRescue.exe':
+            (COMPILER_SWITCH[1:-1], '0f 95 c4 44 38 2d 67 53 09 00 75 08 4c 39', 6),
+        'Apps/Support/X64/WaymarkWayLate.exe':
+            (COMPILER_SWITCH[1:-1], '83 c4 28 48 ff 25 47 73 00 00 cc cc cc 48', 6),
+        'Apps/Workspace/X64/WaymarkJob.exe':
+            (COMPILER_SWITCH[1:-1], '0a 00 68 52 00 00 47 53 00 00 30 ff 0a 00', 6),
+        # 0.9.9.1: x64 exception-table RVAs in .pdata (WayFix, Home) whose bytes spell the label.
+        'Apps/Support/X64/WaymarkWayFix.exe':
+            (COMPILER_SWITCH[1:-1], '0b 00 3e 73 09 00 67 73 09 00 60 bb 0b 00', 6),
+        'Apps/Legacy/X64/WaymarkHome.exe':
+            (COMPILER_SWITCH[1:-1], '11 00 30 71 0a 00 47 73 0a 00 04 1f 12 00', 6),
+        'Apps/Legacy/X86/WaymarkHome.exe':
+            ('M' + 'RI', '49 00 04 00 00 00 6d 72 49 00 05 00 00 00', 6),
     }
-    record = linker_records.get(re.sub(r'^(?:PE/)?payload/', '', path))
-    if record:
-        label, marker, word_offset = record
+    records = linker_records.get(re.sub(r'^(?:PE/)?payload/', '', path), [])
+    for label, marker, word_offset in records if isinstance(records, list) else [records]:
         offset = raw.find(bytes.fromhex(marker))
         if offset >= 0:
             start = offset + word_offset
-            exclusions[label] = ((start, start + len(label)),)
+            exclusions[label] = exclusions.get(label, ()) + ((start, start + len(label)),)
 
     # The pinned archive DLL names the Apple IIGS using the ZIP platform label.
     # Match the surrounding bytes because this label moves between engine builds.

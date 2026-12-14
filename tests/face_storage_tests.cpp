@@ -42,7 +42,7 @@ int wmain(int argc,wchar_t** argv){try{
  face::testing::outputRoot=argc>1?argv[1]:L"build\\FaceStorageTests";face::testing::pollMillis=1;face::testing::testMillis=1;face::testing::stressSeconds=1;face::testing::memoryBytes=16*1024*1024;
  auto profiles=face::GetProfiles();auto profile=[&](face::ProfileId id)->const face::Profile&{for(auto& p:profiles)if(p.id==id)return p;throw std::runtime_error("profile missing");};
  need(profiles.size()==13,"eight catalogue profiles plus Battery health and four Burn-in");need(profile(face::ProfileId::HddQuick).expectedNativeNames.size()==10&&profile(face::ProfileId::HddThorough).expectedNativeNames.size()==16,"HDD Quick 10 / Thorough 16 tests");
- need(profile(face::ProfileId::SystemQuick).expectedNativeNames.size()==15+11+10&&profile(face::ProfileId::SystemThorough).expectedNativeNames.size()==16+11+16,"System profiles combine CPU, RAM and storage");
+ need(profile(face::ProfileId::SystemQuick).expectedNativeNames.size()==15+12+10&&profile(face::ProfileId::SystemThorough).expectedNativeNames.size()==16+12+16,"System profiles combine CPU, RAM (11 patterns plus the Windows Memory Diagnostic result) and storage");
  auto run=[&](face::ProfileId id){auto out=face::RunProfile(id,nullptr,{});auto findings=face::ParseNativeResults(out.rawXml,profile(id),out.processExit);need(out.state==face::RunState::Completed&&findings.profileMatched,"run completes and matches profile");return std::make_pair(text(out),findings);};
  // Healthy SATA SSD and NVMe drive: every applicable test passes; nothing is logged for the targeted read.
  auto sata=std::make_shared<Fake>(face::Drive::Ata,true,64ull<<20,"Disk 0 (fixture SATA SSD)");auto nvme=std::make_shared<Fake>(face::Drive::Nvme,true,64ull<<20,"Disk 1 (fixture NVMe)");
@@ -114,8 +114,9 @@ int wmain(int argc,wchar_t** argv){try{
  need(result(run(face::ProfileId::HddThorough).first,"SMART Extended Self-Test")=="Passed",
   "diagnostics detect the same ATA bridge and run the extended self-test");
  // System Quick: CPU, memory and storage results in one matched report.
+ face::testing::memoryHistory=burnin::MemoryHistory{true,0,1,0}; // this PC's own event log must not decide the fixture
  face::testing::drives={std::make_shared<Fake>(face::Drive::Nvme,true,64ull<<20,"Disk 0 (fixture NVMe)")};
  auto [system,systemFindings]=run(face::ProfileId::SystemQuick);
- need(system.find("component=\"CPU\"")!=std::string::npos&&system.find("component=\"Memory\"")!=std::string::npos&&system.find("component=\"Storage\"")!=std::string::npos&&systemFindings.tests.size()==36&&systemFindings.complete,"System Quick combines all three");
+ need(system.find("component=\"CPU\"")!=std::string::npos&&system.find("component=\"Memory\"")!=std::string::npos&&system.find("component=\"Storage\"")!=std::string::npos&&systemFindings.tests.size()==37&&systemFindings.complete,"System Quick combines all three");
  std::cout<<"PASS FACE storage: health, wear, self-tests, targeted/linear/seek/speed scans, access denied, refused and canceled self-tests, System profiles; fixture drives only\n";return 0;
  }catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

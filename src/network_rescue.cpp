@@ -307,7 +307,7 @@ struct InstallTarget{Device device;Package package;std::unique_ptr<driver_import
 struct ScanResult{Inventory value;bool failed=false;std::unique_ptr<InstallTarget> target;bool confirmed=false,pathTooLong=false;fs::path peInf;std::unique_ptr<driver_import::Snapshot> peSnapshot;};
 struct ScanRequest{HWND window;std::unique_ptr<InstallTarget> target;fs::path peInf;};
 struct PendingInstall{bool active=false;std::wstring instance;fs::path inf;};
-static HWND rollbackButton,closeButton,packButton,onlineButton,packLink,cancelButton,catalogProgress,downloadLocation;
+static HWND rollbackButton,closeButton,packButton,onlineButton,cancelButton,catalogProgress,downloadLocation;
 static HWND installedTitle,installedBox,hardwareButton,copyButton,hiddenButton;
 static HWND packList,packFilter,packUpdate,packFolder;
 static bool showDownload=false,showPack=false,matchPack=false,showIds=false,catalogRescan=false;
@@ -688,8 +688,7 @@ static void networkLayout(HWND w){
  const int width=MulDiv(r.right,96,int(ui::dpi)),height=MulDiv(r.bottom,96,int(ui::dpi));
  const int span=width-48;
  ui::place(ui::brandControl,24,16,40,40);ui::place(networkTitle,80,12,span-56,34);ui::place(networkSubtitle,80,48,span-56,23);
- ui::place(noticeLabel,24,82,span-(peSession()?0:120),40);
- ui::place(packLink,width-146,86,106,32);
+ ui::place(noticeLabel,24,82,span,40);
  const int commandY=134;
  ui::place(scanButton,24,commandY,140,36);
  ui::place(importButton,174,commandY,142,36);
@@ -872,9 +871,8 @@ static void renderPack(){
 }
 static void refreshCommands(){
  const bool pe=peSession();
- for(auto control:{packButton,packLink,onlineButton})ShowWindow(control,pe?SW_HIDE:SW_SHOWNA);
+ for(auto control:{packButton,onlineButton})ShowWindow(control,pe?SW_HIDE:SW_SHOWNA);
  const bool idle=!busy&&!scanning&&!importRun;
- EnableWindow(packLink,!pe);
  EnableWindow(packButton,!pe);
  EnableWindow(packUpdate,idle&&!catalogActive()&&!inventory.pack.empty());
  EnableWindow(scanButton,idle&&!showPack);
@@ -974,7 +972,6 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
  packButton=ui::glyphButton(w,L"Driver pack",108,0xE7B8);
  onlineButton=ui::glyphButton(w,L"Find online",109,0xE774);
  for(auto c:{scanButton,importButton,folderButton,packButton,onlineButton})SetPropW(c,L"WaymarkGlyphOutline",(HANDLE)1);
- packLink=ui::button(w,L"Driver pack",113);SetPropW(packLink,L"WaymarkLink",(HANDLE)1);SetPropW(packLink,L"WaymarkLinkPill",(HANDLE)1);
  cancelButton=ui::button(w,L"Cancel download",114);
  hardwareButton=ui::button(w,L"Hardware IDs",115);SetPropW(hardwareButton,L"WaymarkLink",(HANDLE)1);
  copyButton=ui::glyphButton(w,L"Copy",116,0xE8C8);
@@ -1045,7 +1042,7 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
   if(HIWORD(wp)==BN_CLICKED&&LOWORD(wp)==107){SendMessageW(w,WM_CLOSE,0,0);return 0;}
   if(HIWORD(wp)!=BN_CLICKED)return 0;
   switch(LOWORD(wp)){
-  case 108:case 113:if(!peSession())openPack(w,!showPack);return 0;
+  case 108:if(!peSession())openPack(w,!showPack);return 0;
   case 114:
    if(catalogRun)cancelCatalog();
    else{showDownload=false;for(auto c:{catalogProgress,downloadLocation,cancelButton})ShowWindow(c,SW_HIDE);networkLayout(w);}
@@ -1400,6 +1397,9 @@ static void catalogDownloadTests(){
  const auto local=packRoot(L"C:\\profile\\Waymark");
  assert(writeRoot(portable,local,[&](const auto& path){return path==local;})==local);
  assert(writeRoot({},local,[](const auto&){return true;})==local);
+ assert(writeRoot(portable,local,[](const auto&){return true;},Where::ThisPc)==local);
+ assert(writeRoot(portable,local,[](const auto&){return true;},Where::Usb)==portable);
+ assert(writeRoot(portable,local,[&](const auto& path){return path==local;},Where::Usb).empty());
  Staging work(fs::temp_directory_path());
  const auto cab=work.root/L"package.cab";
  std::ofstream(cab,std::ios::binary)<<"fixture";

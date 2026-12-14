@@ -28,7 +28,6 @@ Get the files from the [latest release](https://github.com/mcekinci/Waymark/rele
 | **Setup**: `Waymark-Setup-<version>.exe` | **Recommended for the technician's own computer.** Installs Waymark like any Windows program, with Start menu shortcuts and an uninstaller. |
 | **Portable Plain**: `Waymark-Portable-Plain-<version>.zip` | The same programs as ordinary files; unpacks nothing. Extract the entire ZIP and start `Waymark.exe` from that folder. Choose it if your antivirus blocks the self-unpacking `Waymark.exe`. |
 | **File Manager**: `Waymark-File-Manager-<version>.zip` | WayFile on its own. |
-| **PE Builder**: `Waymark-PE-Builder-<version>.zip` | Builds a bootable Waymark PE image (see [Waymark PE](#waymark-pe)). |
 
 Check each download against `SHA256SUMS.txt` in the release. The programs are not
 code-signed yet, so Windows SmartScreen may warn on first start, and some cloud
@@ -63,32 +62,15 @@ writable. Setup installs and read-only media use the local Waymark driver folder
 
 ## Waymark PE
 
-The separate PE Builder download makes a bootable Waymark PE ISO or USB stick with
-the matching x64 Waymark tools. Run `WaymarkPEBuilder.exe` on Windows 10 22H2 or
-Windows 11 x64: it builds the image from this PC's own Windows Recovery image or
-your own Windows media, with no Python and no ADK. Waymark never ships Windows
-files; the image is for your own use and must not be shared or redistributed.
+Waymark makes a bootable Waymark PE ISO or USB stick with its own x64 tools:
+open **Home > Waymark PE** on Windows 10 22H2 or Windows 11 x64. It builds the image
+from this PC's own Windows Recovery image, your own Windows media or an installed
+ADK, with no Python. Waymark never ships Windows files; the image is for your own
+use and must not be shared or redistributed.
 
-The older builder, which needs Python 3.11 or later and Microsoft's
-[Windows ADK and WinPE add-on](https://learn.microsoft.com/en-us/windows-hardware/get-started/adk-install),
-stays in the download for this version.
-
-The PE Builder automatically checks for completed WayNet Catalog packages in
-these locations:
-
-- `Waymark-Data\Drivers\Network\X64` inside the selected release folder or
-  beside the selected portable ZIP.
-- `%LOCALAPPDATA%\Waymark\Drivers\Network\X64`.
-- `Waymark-Data\Drivers\Network\X64` beside the launcher when
-  `WAYMARK_OWNER_EXE` supplies its absolute path.
-
-With the older builder, if the portable copy is on a separate USB drive, run this
-command from an administrator Command Prompt. Add `--check` to verify the inputs
-before building.
-
-```cmd
-build-waymark-pe.cmd "C:\Downloads\Waymark-Suite-<version>.zip" "C:\Recovery Media" --drivers "E:\Waymark-Data\Drivers\Network\X64"
-```
+Network drivers come from WayNet packs in `Waymark-Data\Drivers\Network\X64` next
+to a portable Waymark and in `%LOCALAPPDATA%\Waymark\Drivers\Network\X64`, or from
+a folder you choose, for example a pack on another USB stick.
 
 See the [PE Builder instructions](tools/pe/README.md) for the steps, driver packs,
 PawnIO temperatures, building from your own Windows Recovery image and Secure Boot.

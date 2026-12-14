@@ -27,17 +27,29 @@ release notes and both of these local inputs before running the command:
 
 ### Clean public build (no previous release)
 
-Leave out `-Previous` (public edition only):
+Leave out `-Previous` (public edition only). The build needs the public seed:
+the few third-party files that source cannot make, which are the 7-Zip DLLs
+(x64, x86) and the PawnIO setup and modules. The seed is not published; make it
+once from the pinned upstream downloads:
+
+1. Download the official 7-Zip 26.06 installers `7z2606-x64.exe` and `7z2606.exe`
+   (links and SHA-256 in `tools/archive_engine_manifest.json`, `artifacts`).
+   Check both hashes, then extract `7z.dll` from each, for example with
+   7-Zip: `7z e 7z2606-x64.exe 7z.dll -obuild\ReviewInputs\ArchiveEngine-26.06\runtime\X64`
+   and `7z e 7z2606.exe 7z.dll -obuild\ReviewInputs\ArchiveEngine-26.06\runtime\X86`.
+2. Run `python tools\release\fetch-pawnio.py`. It downloads the pinned PawnIO
+   setup and modules into `build\PawnIO` and checks their hashes.
+3. Run `python tools\release\public_seed.py make 2`. It refuses any file whose
+   SHA-256 differs from its pin, writes `build\Waymark-Public-Seed-2.zip`, and
+   records the zip in `public-seed-manifest.json`.
+
+Then build:
 ```
 python tools\release\public_seed.py verify
-powershell -ExecutionPolicy Bypass -File tools\release\release.ps1 -Version 0.9.8 -Edition Public
+powershell -ExecutionPolicy Bypass -File tools\release\release.ps1 -Version <version> -Edition Public
 ```
-The public seed holds the few downloaded inputs that source cannot make:
-the pinned 7-Zip DLLs (x64, x86) and the PawnIO setup and modules.
-Download `Waymark-Public-Seed-<n>.zip` from the GitHub release that carries it
-into `build/`. `public-seed-manifest.json` pins the zip's SHA-256 and every
-file in it. Staging checks the zip again, unpacks it to `build/PublicSeed-<n>`,
-starts from the guide text in `resources/runtime`, and checks the runtime
+Staging checks the seed zip again and unpacks it to `build/PublicSeed-<n>`. It
+starts from the guide text in `resources/runtime` and checks the runtime
 against the exact expected file list. Packing builds every cabinet fresh.
 Toolchain: Visual Studio 2022 with Windows SDK 10.0.22621 or later. Builds are
 unsigned. The staged file list and contents are repeatable. The program bytes
@@ -48,10 +60,8 @@ The old-name scan needs the maintainer's private term list
 clean public build skips that scan and says so. The maintainer's machine has
 the list, so the scan always runs there.
 
-Only the maintainer makes or changes a seed:
-`python tools\release\public_seed.py make <new number>` builds the zip from the
-pinned inputs and rewrites the manifest. A published seed never changes; a
-new pin gets a new number.
+The maintainer keeps their seed on their own PC. A changed pin (a new 7-Zip or
+PawnIO version) gets a new seed number: `public_seed.py make <new number>`.
 
 The previous runtime must be eligible for the chosen release. The staging
 gate rejects any retained prohibited wording. For release staging, provide the pinned 7-Zip DLLs under
@@ -69,8 +79,8 @@ Steps, all on both X64 and X86 where it applies: native build, native suites, Ho
 
 `build/Waymark-Release-<Version>` then holds `Waymark-Setup-<v>.exe`, `Waymark-Suite-<v>.zip`,
 `Waymark-File-Manager-<v>.zip`, `Waymark-Portable-Plain-<v>.zip`, `CHANGES.txt`, `SHA256SUMS.txt` and the
-unshipped `Tests` folder. Public builds also include
-`Waymark-PE-Builder-<v>.zip`. The checksum file covers every shipped download
+unshipped `Tests` folder. The PE Builder ships inside the runtime (Home > Waymark PE).
+The checksum file covers every shipped download
 and `CHANGES.txt`. Plain Portable includes the complete unpacked runtime.
 Extract the whole ZIP and keep `Waymark.exe` next to `Apps` and `Drivers`.
 Restore files by extracting the ZIP again.
@@ -107,29 +117,16 @@ pinned by exact path, term and SHA-256. For direct private runtime scans, use
 
 ## 4. Waymark PE media
 
-PE builder: separate download. `Waymark-PE-Builder-<version>.zip` contains
-the one-click `WaymarkPEBuilder.exe` (no ADK or Python needed, see
-[tools/pe/README.md](../pe/README.md)), the script builder described below, the versioned and hashed x64 payload from the staged runtime,
-and the public hub as `WaymarkPE.exe` and `Waymark-PE-x64.exe` inside
-`payload/`. The ZIP root includes the licence, third-party notices and
-README files. The public privacy and legacy scans cover every staged
-member, and assembly verifies the checksums of the archived members.
-The builder uses the technician's local Microsoft WinPE installation.
-
-The public PE payload manifest also records the existing pinned PawnIO
-installer, signed modules and notices from the staged x64 WDIAG runtime.
-The local builder uses those files when the technician selects
-`--pawnio`. The builder accepts local signed x64 packages through
-`--drivers` and a local recovery image through `--base winre`.
-These build-time inputs stay on the technician's PC.
-
-Technicians install Python 3.11 or later, Windows ADK **10.1.26100.9457**
-with Deployment Tools and the latest patch, and the matching Windows PE
-add-on. From an administrator Command Prompt, run
-`build-waymark-pe.cmd` from the extracted PE Builder ZIP. Select the
-matching portable ZIP or its release folder and choose a local NTFS output
-folder with at least 8 GiB free.
-[Technician instructions](../pe/README.md) ? [Microsoft ADK and WinPE downloads](https://learn.microsoft.com/en-us/windows-hardware/get-started/adk-install)
+The PE Builder (`Apps/Support/X64/WaymarkPEBuilder.exe`) and the PE hub
+(`Apps/Support/X64/WaymarkPE.exe`) ship inside the runtime and are opened from
+Home > Waymark PE; see [tools/pe/README.md](../pe/README.md). `release.ps1` builds
+both before staging. Staging writes `Apps/Support/X64/WaymarkPE-payload.json`
+with the version and SHA-256 of every runtime file the Builder copies into
+the image, including the pinned PawnIO files. Hashes of catalog-bearing
+executables exclude their reserved catalog slots. Staging pins the
+manifest's SHA-256 in the Builder before sealing the runtime. The lists come from `src/pe_builder_core.hpp` through
+`tools/release/pe_payload.py`, so the builder and the release cannot disagree.
+Windows files and driver packs stay on the technician's PC.
 
 `tools/pe/build-hub.cmd <work-folder> <output-exe>` builds the x64 hub. The
 first argument is an existing directory for the intermediate object and

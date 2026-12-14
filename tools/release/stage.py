@@ -10,12 +10,36 @@ from release_env import suite, work, version, stage, previous_stage as previous
 
 sys.path.insert(0, str(suite / 'tools'))
 from build_fast_payload import group, arch
-from launch_catalog import seal, windows_launchers, windows_targets
+from launch_catalog import SIZE, seal, slot, windows_launchers, windows_targets
 from pe_binary import PE, validate_layout
 from public_drivers import APPROVED_PACKAGES, filter_network, public_release
 from vendor_payloads import retired_vendor_path
 from stage_archive_engine import stage as stage_archive_engines
 import public_seed
+import pe_payload
+
+def stage_pe_payload(runtime, version):
+    # Hash the launchers outside their catalog slots. The Builder checks the slot bytes separately.
+    path = runtime / pe_payload.write(runtime, version)
+    manifest = json.loads(path.read_bytes())
+    for name in manifest['files']:
+        source = runtime / pe_payload.source(name)
+        if source.suffix.lower() not in ('.exe', '.dll'):
+            continue
+        data = source.read_bytes()
+        if offset := slot(data):
+            manifest['files'][name] = hashlib.sha256(data[:offset] + data[offset + SIZE:]).hexdigest()
+    path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    builder = runtime / pe_payload.BUILDER
+    marker = b'WAYMARK-PE-MANIFEST-SHA256\n'
+    reserved = marker + b'0' * 64
+    data = builder.read_bytes()
+    if not slot(data) or data.count(reserved) != 1:
+        raise ValueError(f'Expected a reserved PE manifest pin: {builder}')
+    pin = hashlib.sha256(path.read_bytes()).hexdigest().encode('ascii')
+    builder.write_bytes(data.replace(reserved, marker + pin))
+    return pe_payload.MANIFEST
+
 
 # A clean public build has no previous release: it starts from the text below and the verified public seed.
 clean = previous is None
@@ -43,7 +67,7 @@ for platform in ('X64', 'X86'):
     replacements[f'Apps/Files/{platform}/Waymark.exe'] = native / 'files-home.exe'
     replacements[f'Apps/Files/{platform}/WaymarkFileManager.exe'] = files / 'WaymarkFileManager.exe'
 
-# Added files, pinned by hash: PawnIO for WDIAG's processor temperature (resources/pawnio/README.txt).
+# Added files, pinned by hash: PawnIO for WDIAG's and WaySense's sensors (resources/pawnio/README.txt).
 added = {}
 public = public_release()
 if not public and not (suite / 'THIRD-PARTY-NOTICES.txt').is_file():
@@ -51,6 +75,9 @@ if not public and not (suite / 'THIRD-PARTY-NOTICES.txt').is_file():
 for name, sha in (('PawnIO_setup.exe', '1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032'),
                   ('IntelMSR.bin', '30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12'),
                   ('AMDFamily17.bin', 'dae74615761b78bdf064dfb3e136252ddcc6fc727d88f14738d0e5800d427a91'),
+                  ('LpcIO.bin', 'b3896a1cab0d808fca31fe2ebcae045d59dac690da87b17c858bb8da357eb45e'),
+                  ('SmbusI801.bin', 'a0f7d066e7efda28c0e754c1f52dbd8dc280d388ba8575b514a80cb67490530c'),
+                  ('SmbusPIIX4.bin', '91f9b4b1c39e3d399ce48477a89d8f6bd3e58a2241064a4daec3a1513dff56e5'),
                   ('COPYING-modules.txt', '1e7e6bae5a5bde32f1ae5a7c37a082d1ab03cf89354f7f936ac40be9e39a6531')):
     source = suite / 'resources' / 'pawnio' / name
     if public and not source.is_file() and name != 'COPYING-modules.txt':
@@ -75,6 +102,13 @@ for platform in ('X64', 'X86'):
             raise ValueError(source)
         validate_layout(PE(source))
         added[f'Apps/Support/{platform}/{name}'] = source
+# Waymark PE (0.9.8.5): the PE Builder and the PE hub ship inside Waymark (x64 only); release.ps1 builds both before staging.
+for name in ('WaymarkPEBuilder.exe', 'WaymarkPE.exe'):
+    source = work / name
+    if not source.is_file():
+        raise ValueError(source)
+    validate_layout(PE(source))
+    added[f'Apps/Support/X64/{name}'] = source
 # Renamed in 0.9.8: Windows Fixes -> WayFix, Temp Cleaner -> WayClean, Startup Manager -> WayStart (built from source by
 # build-startup.cmd). The new names are added here; the old files are retired below.
 for platform in ('X64', 'X86'):
@@ -257,7 +291,11 @@ subprocess.run([sys.executable, str(Path(__file__).with_name('legacy-scan.py')),
 for name, expected_digest in replacement_digests.items():
     if digest(runtime / name) != expected_digest:
         raise ValueError(name)
+# Put the manifest pin into the Builder before the shared launch catalog hashes it.
+pe_list = stage_pe_payload(runtime, version)
 modified.update(seal(runtime, required=windows_targets(), launchers=windows_launchers()))
+created.add(pe_list)
+modified.add(pe_list)
 records = []
 for file in sorted(runtime.rglob('*')):
     if not file.is_file():

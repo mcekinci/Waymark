@@ -1,8 +1,8 @@
 """The public seed: the few redistributable inputs a clean public build cannot make from source.
 
-make   (maintainer only) builds Waymark-Public-Seed-<n>.zip from the pinned inputs and records it in
-       public-seed-manifest.json. Upload the zip as a GitHub release asset; changing the manifest needs maintainer review.
-verify checks a downloaded seed zip against public-seed-manifest.json offline and extracts it to build/PublicSeed-<n>.
+make   builds build/Waymark-Public-Seed-<n>.zip from the pinned upstream inputs (see tools/release/README.md) and
+       records it in public-seed-manifest.json. The seed is not published; each builder makes their own.
+verify checks the seed zip against public-seed-manifest.json offline and extracts it to build/PublicSeed-<n>.
 """
 import argparse
 import hashlib
@@ -57,7 +57,10 @@ def inputs():
             engine['runtime'][arch]['sha256'], engine['official_download_page'], seven)
     for name, notice in (('PawnIO_setup.exe', 'resources/pawnio/COPYING-driver.txt'),
                          ('IntelMSR.bin', 'resources/pawnio/COPYING-modules.txt'),
-                         ('AMDFamily17.bin', 'resources/pawnio/COPYING-modules.txt')):
+                         ('AMDFamily17.bin', 'resources/pawnio/COPYING-modules.txt'),
+                         ('LpcIO.bin', 'resources/pawnio/COPYING-modules.txt'),
+                         ('SmbusI801.bin', 'resources/pawnio/COPYING-modules.txt'),
+                         ('SmbusPIIX4.bin', 'resources/pawnio/COPYING-modules.txt')):
         source = ROOT / 'resources/pawnio' / name
         if not source.is_file():
             source = ROOT / 'build/PawnIO' / name
@@ -70,7 +73,7 @@ def make(seed):
     manifest = {'schema': SCHEMA, 'seed': seed, 'files': []}
     target = ROOT / 'build' / asset(manifest)
     if target.exists():
-        raise ValueError(f'{target} already exists; a published seed never changes, choose a new seed number')
+        raise ValueError(f'{target} already exists; verify it, or delete it to make it again')
     payloads = {}
     for path, (source, expected, origin, notice) in sorted(inputs().items()):
         payloads[path] = source.read_bytes()
@@ -142,7 +145,7 @@ if __name__ == '__main__':
     options = parser.parse_args()
     try:
         if options.command == 'make':
-            print('Wrote', make(options.seed), '- review public-seed-manifest.json, then upload the zip.')
+            print('Wrote', make(options.seed))
         else:
             pinned = load()
             target = verify(options.zip or ROOT / 'build' / asset(pinned), pinned, folder(pinned))

@@ -376,6 +376,6 @@ int main(int argc,char**argv){
    made(L"newgpu.sys",-1);made(L"chipset.sys",-3);made(L"old.sys",-30);made(L"later.sys",2);const auto found=offline_windows::driversBefore((base/L"Drv"/L"Windows").wstring(),crash);
    check(found==std::vector<std::wstring>{L"newgpu.sys",L"chipset.sys"},"drivers added in the week before a crash are named, newest first");}
   check(offline_windows::lockedByBitLocker(0x80310000u)&&!offline_windows::lockedByBitLocker(ERROR_ACCESS_DENIED)&&!offline_windows::lockedByBitLocker(ERROR_NOT_READY),"only the BitLocker locked-volume error marks a drive as locked");
-  bench_log::key()=L"Software\\Waymark\\OfflineWindowsTests";
+  bench_log::key()=L"Software\\Waymark\\OfflineWindowsTests";bench_log::settingsFile()=(base/L"settings.ini").wstring();
   const auto folder=(base/L"Bench").wstring();CreateDirectoryW(folder.c_str(),nullptr);check(bench_log::append(folder,{L"1",L"x"})&&bench_log::append(folder+L"\\",{L"2",L"y"})&&bytes(base/L"Bench"/L"Waymark-activity-log.csv")=="Date,Operation,Image,Source serial,Disk size,SHA-256,Result\r\n1,x\r\n2,y\r\n","the bench log gets its header once, then one line per operation");check(bench_log::lastLog()==folder+L"\\Waymark-activity-log.csv","the last bench log is remembered for Support Tools");RegDeleteTreeW(HKEY_CURRENT_USER,bench_log::key().c_str());}
  std::error_code e;fs::remove_all(base,e);if(failures)return 1;std::cout<<"PASS offline Windows: facts from private hive copies, start-up files, hives, pending updates, dumps, boot repair files, BCD parsing and judging\n";return 0;}

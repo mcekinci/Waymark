@@ -66,13 +66,13 @@ int main() {
  need(responseState(404)==State::NoReleases,"HTTP 404 means no published releases");
  need(responseState(503)==State::Error,"failed HTTP response");
  need(dot(true,false,false,false,State::Newer)==Dot::Hidden,"PE hides the update control");
- need(dot(false,false,false,false,State::Newer)==Dot::Grey,"never checked");
- need(dot(false,false,false,true,State::Newer)==Dot::Grey,"automatic switch off");
+ need(dot(false,false,false,false,State::Newer)==Dot::Hidden,"never checked");
+ need(dot(false,false,false,true,State::Newer)==Dot::Hidden,"automatic switch off");
  need(dot(false,false,true,true,State::Newer)==Dot::Green,"newer release");
- need(dot(false,false,true,true,State::Current)==Dot::Grey,"same version");
- need(dot(false,false,true,true,State::NoReleases)==Dot::Grey,"no releases");
- need(dot(false,false,true,true,State::Offline)==Dot::Amber,"offline");
- need(dot(false,false,true,true,State::Error)==Dot::Amber,"failed check");
+ need(dot(false,false,true,true,State::Current)==Dot::Hidden,"same version");
+ need(dot(false,false,true,true,State::NoReleases)==Dot::Hidden,"no releases");
+ need(dot(false,false,true,true,State::Offline)==Dot::Hidden,"offline");
+ need(dot(false,false,true,true,State::Error)==Dot::Hidden,"failed check");
  need(dot(false,true,true,true,State::Current)==Dot::Spinner,"checking");
 
  std::int64_t now=5*day;
@@ -128,7 +128,7 @@ int main() {
  need(!checkWithReservation(fixturePath,false,clock,fetch),"offline retry waits for the backoff");
  now+=retryInterval;
  need(checkWithReservation(fixturePath,false,clock,fetch).has_value()&&readPreferences(fixturePath,reopened)&&
-      reopened.successfulMs==now&&automaticDelay(reopened,now)==day,"connection returns within the daily window");
+      reopened.successfulMs==now&&automaticDelay(reopened,now)==0,"a completed check never delays the next start");
  need(WritePrivateProfileStringW(L"HomeUpdates",L"State",L"1 123 1",fixturePath)&&readPreferences(fixturePath,reopened)&&
       reopened.successfulMs==0&&automaticDelay(reopened,now)==0,"legacy offline checks never receive the daily throttle");
  const bool removed=DeleteFileW(fixturePath)!=FALSE;

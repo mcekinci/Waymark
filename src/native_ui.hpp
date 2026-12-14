@@ -53,11 +53,12 @@ struct Gdip {bool tried=false,ok=false;
  int(WINAPI*Startup)(ULONG_PTR*,const void*,void*)=nullptr;int(WINAPI*FromHDC)(HDC,void**)=nullptr;int(WINAPI*DeleteGraphics)(void*)=nullptr;int(WINAPI*Smoothing)(void*,int)=nullptr;
  int(WINAPI*CreatePath)(int,void**)=nullptr;int(WINAPI*DeletePath)(void*)=nullptr;int(WINAPI*AddArc)(void*,float,float,float,float,float,float)=nullptr;int(WINAPI*ClosePath)(void*)=nullptr;
  int(WINAPI*SolidFill)(DWORD,void**)=nullptr;int(WINAPI*DeleteBrush)(void*)=nullptr;int(WINAPI*Pen)(DWORD,float,int,void**)=nullptr;int(WINAPI*DeletePen)(void*)=nullptr;int(WINAPI*FillPath)(void*,void*,void*)=nullptr;int(WINAPI*DrawPath)(void*,void*,void*)=nullptr;
- int(WINAPI*DrawLinesI)(void*,void*,const POINT*,int)=nullptr;int(WINAPI*FillPolygonI)(void*,void*,const POINT*,int,int)=nullptr;int(WINAPI*DashStyle)(void*,int)=nullptr;}; // optional: smooth (dashed) graph lines; callers check them before use
+ int(WINAPI*DrawLinesI)(void*,void*,const POINT*,int)=nullptr;int(WINAPI*FillPolygonI)(void*,void*,const POINT*,int,int)=nullptr;int(WINAPI*DashStyle)(void*,int)=nullptr;
+ int(WINAPI*DrawCurve2I)(void*,void*,const POINT*,int,float)=nullptr;int(WINAPI*LineJoin)(void*,int)=nullptr;}; // optional: smooth (dashed) graph lines; callers check them before use
 inline Gdip&gdip(){static Gdip g;if(g.tried)return g;g.tried=true;HMODULE m=LoadLibraryExW(L"gdiplus.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);if(!m)return g;
  auto get=[m](auto&f,const char*name){f=reinterpret_cast<std::remove_reference_t<decltype(f)>>(reinterpret_cast<void*>(GetProcAddress(m,name)));return f!=nullptr;};
  bool all=get(g.Startup,"GdiplusStartup")&&get(g.FromHDC,"GdipCreateFromHDC")&&get(g.DeleteGraphics,"GdipDeleteGraphics")&&get(g.Smoothing,"GdipSetSmoothingMode")&&get(g.CreatePath,"GdipCreatePath")&&get(g.DeletePath,"GdipDeletePath")&&get(g.AddArc,"GdipAddPathArc")&&get(g.ClosePath,"GdipClosePathFigure")&&get(g.SolidFill,"GdipCreateSolidFill")&&get(g.DeleteBrush,"GdipDeleteBrush")&&get(g.Pen,"GdipCreatePen1")&&get(g.DeletePen,"GdipDeletePen")&&get(g.FillPath,"GdipFillPath")&&get(g.DrawPath,"GdipDrawPath");
- if(all){get(g.DrawLinesI,"GdipDrawLinesI");get(g.FillPolygonI,"GdipFillPolygonI");get(g.DashStyle,"GdipSetPenDashStyle");}
+ if(all){get(g.DrawLinesI,"GdipDrawLinesI");get(g.FillPolygonI,"GdipFillPolygonI");get(g.DashStyle,"GdipSetPenDashStyle");get(g.DrawCurve2I,"GdipDrawCurve2I");get(g.LineJoin,"GdipSetPenLineJoin");}
  struct Input{UINT32 version=1;void*callback=nullptr;BOOL noThread=FALSE,noCodecs=FALSE;}input;ULONG_PTR token=0;g.ok=all&&g.Startup(&token,&input,nullptr)==0;return g;}
 inline DWORD argb(COLORREF c){return 0xff000000u|(DWORD(GetRValue(c))<<16)|(DWORD(GetGValue(c))<<8)|GetBValue(c);}
 // edge==CLR_NONE draws no outline.
@@ -466,10 +467,10 @@ inline void initialSize(HWND w,int width,int height){initialSize(w,width,height,
 // Test seam: a fixture assigns its own function here instead of showing real dialogs.
 inline HRESULT (WINAPI*taskDialog)(const TASKDIALOGCONFIG*,int*,int*,BOOL*)=TaskDialogIndirect;
 // A ring (anti-aliased through GDI+ when it is there): the track, then `share` of it from the top, clockwise.
-inline void ring(HDC dc,RECT box,double share,COLORREF track,COLORREF fill,float width){auto&g=gdip();void*gr=nullptr;if(!g.ok||g.FromHDC(dc,&gr)!=0)return;g.Smoothing(gr,4);
+inline void ring(HDC dc,RECT box,double share,COLORREF track,COLORREF fill,float width,float start=-90.f){auto&g=gdip();void*gr=nullptr;if(!g.ok||g.FromHDC(dc,&gr)!=0)return;g.Smoothing(gr,4);
  const float x=box.left+width/2,y=box.top+width/2,w=float(box.right-box.left)-width,h=float(box.bottom-box.top)-width;
  const auto arc=[&](float start,float sweep,COLORREF c){void*path=nullptr;void*pen=nullptr;g.CreatePath(0,&path);g.AddArc(path,x,y,w,h,start,sweep);g.Pen(argb(c),width,2,&pen);g.DrawPath(gr,pen,path);g.DeletePen(pen);g.DeletePath(path);};
- arc(0,360,track);if(share>0)arc(-90,float(360*std::min(share,1.0)),fill);g.DeleteGraphics(gr);}
+ arc(0,360,track);if(share>0)arc(start,float(360*std::min(share,1.0)),fill);g.DeleteGraphics(gr);}
 // Shows a prepared TaskDialog and returns the pressed button; IDCANCEL when the dialog could not be shown.
 inline int askConfig(const TASKDIALOGCONFIG& c){int pressed=IDCANCEL;return SUCCEEDED(taskDialog(&c,&pressed,nullptr,nullptr))?pressed:IDCANCEL;}
 // Question with one action button and a safe Cancel: Cancel is the default and Esc. `yes` is {id,text}; `no` is the Cancel caption; `expanded` (optional) is the details text.

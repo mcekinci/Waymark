@@ -42,8 +42,64 @@ static void reviewSafety() {
     check(fs::remove(command.executable) && fs::remove(folder), "review pin releases the test file");
 }
 
+// Store apps: the Get-AppxPackage line, names, safe commands, what is hidden or never offered, and no leftover scan.
+static void storeApps() {
+    StoreLine line;
+    check(parseStoreLine(L"Contoso.Notes_2.1.0.0_x64__abc123|0|0|Store|2.1.0.0|C:\\Program Files\\WindowsApps\\Contoso.Notes_2.1.0.0_x64__abc123|CN=Contoso Ltd, O=Contoso Ltd, C=US\r", line), "a Store line parses");
+    check(line.full == L"Contoso.Notes_2.1.0.0_x64__abc123" && line.version == L"2.1.0.0" && !line.framework && line.publisher == L"CN=Contoso Ltd, O=Contoso Ltd, C=US", "Store line fields");
+    check(!parseStoreLine(L"only|three|fields", line) && !parseStoreLine(L"", line), "a short line is ignored");
+    Program app;
+    check(storeProgram(line, L"", L"", L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", app), "a removable Store app is offered");
+    check(app.store && app.name == L"Contoso.Notes" && app.publisher == L"Contoso Ltd" && !app.systemComponent && app.source == Source::HKCU, "names fall back to the package and certificate");
+    check(app.quietUninstall == L"\"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -Command \"Remove-AppxPackage -Package 'Contoso.Notes_2.1.0.0_x64__abc123'\"", "removal is Remove-AppxPackage for the package");
+    check(storeProgram(line, L" Notes ", L"Contoso", L"", app) && app.name == L"Notes" && app.publisher == L"Contoso" && app.quietUninstall.empty(), "display names win; no PowerShell, no command");
+    line.framework = true;
+    check(storeProgram(line, L"", L"", L"ps.exe", app) && app.systemComponent && hidden(app), "frameworks show only with system entries");
+    line.framework = false; line.signature = L"System";
+    check(storeProgram(line, L"", L"", L"ps.exe", app) && app.systemComponent, "system-signed packages are system entries");
+    line.signature = L"Store"; line.nonRemovable = true;
+    check(!storeProgram(line, L"", L"", L"ps.exe", app), "non-removable packages are not offered");
+    line.nonRemovable = false; line.full = L"Bad';Remove-Item C:\\ -Recurse;'";
+    check(!storeProgram(line, L"", L"", L"ps.exe", app), "an unsafe package name never reaches a command line");
+    check(certificateName(L"O=Only") == L"O=Only" && certificateName(L"CN=Solo") == L"Solo", "certificate names");
+    Program target;
+    target.name = L"Notes"; target.store = true; target.location = L"C:\\Program Files\\WindowsApps\\X";
+    Program desktop;
+    desktop.name = L"Notes";
+    const auto targets = leftoverTargets({target, desktop});
+    check(targets.size() == 1 && !targets[0].store, "a Store app gets no leftover scan");
+}
+
 int main() {
     reviewSafety();
+    Command store;
+    store.store = true;
+    static int launchCalls = 0;
+    const auto launch = +[](const Command&, bool& completed, wayremove_live::LaunchPin) -> std::wstring {
+        ++launchCalls;
+        completed = true;
+        return L"fixture launcher reached";
+    };
+    const auto different = +[]() -> wayremove_live::StoreAccount {
+        return {L"S-1-5-21-100-200-300-1002", L"S-1-5-21-100-200-300-1001", L"PC\\Administrator"};
+    };
+    const auto unavailable = +[]() -> wayremove_live::StoreAccount {
+        return {L"S-1-5-21-100-200-300-1002", {}, L"PC\\Administrator"};
+    };
+    for (auto account : {different, unavailable}) {
+        bool completed = true;
+        const auto result = wayremove_live::runUninstaller(store, completed, {}, account, launch);
+        check(launchCalls == 0 && !completed && result == account().blockedReason(),
+              "the Store launch entry point blocks a different or unavailable desktop SID");
+    }
+    const auto matching = +[]() -> wayremove_live::StoreAccount {
+        return {L"S-1-5-21-100-200-300-1001", L"S-1-5-21-100-200-300-1001", L"PC\\Technician"};
+    };
+    bool completed = false;
+    check(wayremove_live::runUninstaller(store, completed, {}, matching, launch) == L"fixture launcher reached" &&
+          completed && launchCalls == 1,
+          "the Store launch entry point reaches the launcher for a verified matching desktop SID");
+    storeApps();
     const std::wstring usersDirectory = L"C:\\Users";
     Program atlas;
     atlas.name = L"Atlas";

@@ -1,10 +1,9 @@
 #pragma once
-#include "app_preferences.hpp"
+#include "portable_settings.hpp"
+#include "waymark_local.hpp"
 #include "home_updates.hpp"
-#include <shlobj.h>
 #include <algorithm>
 #include <sstream>
-#pragma comment(lib,"shell32.lib")
 
 namespace home_updates {
 // The completed result and the in-flight reservation have separate INI keys.
@@ -17,18 +16,6 @@ struct Preferences {
  std::int64_t successfulMs=0;
  std::string published;
 };
-struct PreferenceLock {
- HANDLE handle=nullptr;
- const DWORD error=app_preferences::backend::lock(handle);
- ~PreferenceLock(){if(handle)app_preferences::backend::unlock(handle);}
-};
-inline std::wstring preferencesPath() {
- wchar_t path[MAX_PATH]{};
- if(FAILED(SHGetFolderPathW(nullptr,CSIDL_LOCAL_APPDATA,nullptr,SHGFP_TYPE_CURRENT,path)))return {};
- const auto folder=std::wstring(path)+L"\\Waymark";
- if(!CreateDirectoryW(folder.c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)return {};
- return folder+L"\\settings.ini";
-}
 inline bool onlineSuccess(State state){
  return state==State::Current||state==State::Newer||state==State::NoReleases;
 }
@@ -40,8 +27,10 @@ inline std::int64_t delayFrom(std::int64_t stamp,std::int64_t now,std::int64_t i
 }
 inline std::int64_t automaticDelay(const Preferences& preferences,std::int64_t now){
  if(preferences.legacyResult)return 0;
- if(!onlineSuccess(preferences.result))return delayFrom(preferences.checkedMs,now,retryInterval);
- return delayFrom(preferences.successfulMs,now,day);
+ // A completed check never delays the next start: every Waymark start asks GitHub again, because the shared
+ // result may come from another Waymark version. Copies started together share one request (the reservation).
+ if(onlineSuccess(preferences.result))return 0;
+ return delayFrom(preferences.checkedMs,now,retryInterval);
 }
 inline bool decodeNotes(std::string_view hex,std::string& notes){
  if(hex.size()%2)return false;
@@ -138,9 +127,9 @@ inline void dismissVersion(const std::wstring& path,const std::string& version) 
      std::wstring(version.begin(),version.end()).c_str(),path.c_str());
 }
 inline bool setAutomatic(bool enabled) {
- PreferenceLock lock;
+ portable_settings::Lock lock;
  if(lock.error)return false;
- const auto path=preferencesPath();
+ const auto path=waymark_local::settingsFile();
  Preferences preferences;
  if(!readPreferences(path,preferences))return false;
  preferences.automatic=enabled;

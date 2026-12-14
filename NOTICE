@@ -13,7 +13,7 @@ Source and licence information: https://www.7-zip.org/download.html
 PawnIO
 PawnIO Setup 2.2.0 permits redistribution of the unmodified installer.
 The PawnIO driver source is available under GPL-2.0. The signed MSR modules
-use LGPL-2.1.
+and the LpcIO, SmbusI801 and SmbusPIIX4 modules use LGPL-2.1.
 The repository includes the terms in resources/pawnio/COPYING-driver.txt and
 resources/pawnio/COPYING-modules.txt. The staged runtime includes copies
 beside the installer and modules in Apps/Legacy/X64/PawnIO.

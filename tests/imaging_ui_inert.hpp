@@ -14,7 +14,7 @@ inline LSTATUS WINAPI noRegCreate(HKEY,LPCWSTR,DWORD,LPWSTR,DWORD,REGSAM,const L
 inline LSTATUS WINAPI noRegDelete(HKEY,LPCWSTR){return ERROR_FILE_NOT_FOUND;}
 inline EXECUTION_STATE WINAPI noAwake(EXECUTION_STATE){return 0;}
 inline BOOL WINAPI noFlash(PFLASHWINFO){return TRUE;}
-inline std::filesystem::path prepare(){wchar_t temp[32768]{};GetTempPathW(32768,temp);auto base=std::filesystem::path(temp)/(L"Waymark-inert-imaging-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));std::filesystem::create_directories(base/L"Images");SetEnvironmentVariableW(L"WAYMARK_RUNTIME_ROOT",(base/L"Runtime").c_str());return base;}
+inline std::filesystem::path prepare(){wchar_t temp[32768]{};GetTempPathW(32768,temp);auto base=std::filesystem::path(temp)/(L"Waymark-inert-imaging-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));std::filesystem::create_directories(base/L"Images");std::filesystem::create_directories(base/L"Local");SetEnvironmentVariableW(L"WAYMARK_RUNTIME_ROOT",(base/L"Runtime").c_str());SetEnvironmentVariableW(L"LOCALAPPDATA",(base/L"Local").c_str());return base;}
 }
 #define CoCreateInstance image_ui_inert::noCom
 #define RegGetValueW image_ui_inert::noRegGet

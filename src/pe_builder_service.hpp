@@ -1,6 +1,6 @@
 #pragma once
 // Waymark PE Builder: service a working copy of the image with %SystemRoot%\System32\dism.exe (the ADK's DISM for the
-// ADK source). Step order, 3010 handling, discard retry and the recovery command follow tools/pe/build_waymark_pe.py.
+// ADK source). Step order, 3010 handling, discard retry and the recovery command follow the retired Python builder (0.9.8).
 // Cancel is honoured between steps; a running DISM step is never killed.
 #include "pe_builder_core.hpp"
 #include <atomic>
@@ -47,6 +47,7 @@ inline std::string prepareScript(bool pawnio,bool wlan){
               "echo PawnIO setup exit code %ERRORLEVEL%>>\"%~dp0pawnio-start.log\"\r\n";
  return s+"exit /b 0\r\n";}
 inline bool writeBytes(const fs::path& p,const std::string& bytes){std::ofstream out(p,std::ios::binary|std::ios::trunc);out.write(bytes.data(),std::streamsize(bytes.size()));return bool(out.flush());}
+inline void rememberDrivers(const fs::path& folder){std::wstring e;const auto dir=localFolder({L"PEBuilder"},e);if(dir.empty())return;const auto file=dir/L"driver-folder.txt";if(folder.empty())DeleteFileW(file.c_str());else writeBytes(file,narrow(folder.wstring()));}
 inline void appendLog(const fs::path& log,const std::string& text){std::ofstream out(log,std::ios::binary|std::ios::app);out<<text<<"\r\n";}
 inline std::wstring quoted(const fs::path& p){return L"\""+p.wstring()+L"\"";}
 inline void removeTree(const fs::path& root){
@@ -69,14 +70,25 @@ inline bool ownedByAdministrators(const fs::path& p){
  if(GetNamedSecurityInfoW(p.c_str(),SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION,&owner,nullptr,nullptr,nullptr,&sd)!=ERROR_SUCCESS)return false;
  const bool ok=IsWellKnownSid(owner,WinBuiltinAdministratorsSid)||IsWellKnownSid(owner,WinLocalSystemSid);LocalFree(sd);return ok;}
 inline bool processAlive(DWORD pid){HANDLE h=OpenProcess(SYNCHRONIZE,FALSE,pid);if(!h)return GetLastError()==ERROR_ACCESS_DENIED;const bool alive=WaitForSingleObject(h,0)==WAIT_TIMEOUT;CloseHandle(h);return alive;}
+struct RemoveEmptyWorkRoot {
+ fs::path path;
+ secure_launch::Handle pin;
+ ~RemoveEmptyWorkRoot(){pin.reset();if(!path.empty())RemoveDirectoryW(path.c_str());}
+};
+
 // A standard user can create folders at a drive root: a link there, or a folder not owned by Administrators or SYSTEM, is
 // refused (OW: the owner, which is Administrators when elevated). Folders an interrupted build left (work-<stamp>-<pid>) are cleared: a still-mounted image is discarded first, and
 // a folder is kept when its image cannot be discarded, when DISM cannot say, or when its builder is still running.
-inline fs::path workRoot(const fs::path& root,const fs::path& dism,const Run& run,std::wstring& error,const std::function<bool(const fs::path&)>& trusted=ownedByAdministrators){
+inline fs::path workRoot(const fs::path& root,const fs::path& dism,const Run& run,std::wstring& error,
+ const std::function<bool(const fs::path&)>& trusted=ownedByAdministrators,secure_launch::Handle* pin=nullptr){
  if(root.empty()){error=L"Local AppData is not available.";return {};}
  SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,FALSE};
  if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",SDDL_REVISION_1,&sa.lpSecurityDescriptor,nullptr)){error=L"Waymark could not prepare "+root.wstring()+L".";return {};}
  const bool made=CreateDirectoryW(root.c_str(),&sa)!=FALSE;LocalFree(sa.lpSecurityDescriptor);
+ // Another build may try to remove this root before we have populated it.
+ secure_launch::Handle held(CreateFileW(root.c_str(),FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,
+  OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+ if(!held){error=L"Waymark could not open "+root.wstring()+L". Try building again.";return {};}
  const DWORD a=attributes(root);
  if(a==INVALID_FILE_ATTRIBUTES||!(a&FILE_ATTRIBUTE_DIRECTORY)||(a&FILE_ATTRIBUTE_REPARSE_POINT)||!trusted(root)){
   error=L"The folder "+root.wstring()+L" exists but was not made by Waymark. Delete it, then build again.";return {};}
@@ -89,6 +101,7 @@ inline fs::path workRoot(const fs::path& root,const fs::path& dism,const Run& ru
   if(stillMounted(mounts,mount,known)){std::string out;if(run(quoted(dism)+L" /English /Unmount-Image /MountDir:"+quoted(mount)+L" /Discard",out))continue;}
   else if(!queried||!known)continue;
   removeTree(it->path());}
+ if(pin)*pin=std::move(held);
  return root;}
 
 inline Outcome service(const Job& job,const Platform& p,const std::atomic<bool>& cancel,const Report& report){
@@ -133,7 +146,7 @@ inline Outcome service(const Job& job,const Platform& p,const std::atomic<bool>&
   report(Service,L"Copying Waymark into the image");
   bool pawnio=false;
   for(auto& f:job.payload.files){const auto to=mount/L"Waymark"/f.name;copy(f.path,to);
-   if(fileSha256(to)!=f.sha256)throw Stop{L"A Waymark file changed while it was copied: "+f.name};
+   if(payloadSha256(to,f.catalogOffset)!=f.sha256)throw Stop{L"A Waymark file changed while it was copied: "+f.name};
    pawnio|=lower(f.name).rfind(L"apps\\legacy\\x64\\pawnio\\",0)==0;}
   if((pawnio||o.wlan)&&!writeBytes(mount/L"Waymark"/L"prepare-pe.cmd",prepareScript(pawnio,o.wlan)))throw Stop{L"Could not write the PE start script."};
   if(!writeBytes(mount/L"Windows"/L"System32"/L"winpeshl.ini",startupIni(pawnio||o.wlan)))throw Stop{L"Could not write winpeshl.ini."};

@@ -14,6 +14,9 @@ DIGESTS = {
     'release_0_2_12.zip': '09698897ce19b92f1043a2e322cfcf0b1fe823e0b576971b178a65244fb0af9d',
     'IntelMSR.bin': '30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12',
     'AMDFamily17.bin': 'dae74615761b78bdf064dfb3e136252ddcc6fc727d88f14738d0e5800d427a91',
+    'LpcIO.bin': 'b3896a1cab0d808fca31fe2ebcae045d59dac690da87b17c858bb8da357eb45e',
+    'SmbusI801.bin': 'a0f7d066e7efda28c0e754c1f52dbd8dc280d388ba8575b514a80cb67490530c',
+    'SmbusPIIX4.bin': '91f9b4b1c39e3d399ce48477a89d8f6bd3e58a2241064a4daec3a1513dff56e5',
 }
 
 
@@ -39,7 +42,7 @@ def main():
             urlretrieve(BASE + url, path)
             verify(path)
         with ZipFile(modules) as archive:
-            for name in ('IntelMSR.bin', 'AMDFamily17.bin'):
+            for name in ('IntelMSR.bin', 'AMDFamily17.bin', 'LpcIO.bin', 'SmbusI801.bin', 'SmbusPIIX4.bin'):
                 member, = (entry for entry in archive.namelist() if Path(entry).name == name)
                 path = ready / name
                 path.write_bytes(archive.read(member))

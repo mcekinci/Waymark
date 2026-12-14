@@ -162,7 +162,7 @@ void createPreferences(HWND w){auto box=[&](const wchar_t* label,int id){auto c=
  prefsIcons=box(L"Larger Home icons",PrefsIcons);ui::toggle(prefsIcons);
  prefsUpdates=box(L"Check for updates automatically",PrefsUpdates);
  home_updates::Preferences updates;
- const bool updatesLoaded=!autoSavePreferences||home_updates::readPreferences(home_updates::preferencesPath(),updates);
+ const bool updatesLoaded=!autoSavePreferences||home_updates::readPreferences(waymark_local::settingsFile(),updates);
  checkControl(prefsUpdates,updates.automatic);EnableWindow(prefsUpdates,updatesLoaded);
  generalLabels[1]=ui::text(w,L"Workspace CPU priority",0,ui::strong);
  prefsPriority=CreateWindowExW(0,L"COMBOBOX",L"",WS_CHILD|WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,0,0,1,1,w,(HMENU)PrefsPriority,nullptr,nullptr);ui::dropdown(prefsPriority);for(auto name:{L"Idle",L"Normal",L"High"})SendMessageW(prefsPriority,CB_ADDSTRING,0,LPARAM(name));
@@ -196,7 +196,8 @@ void openEventTool(win_events::Action action,const win_events::Event* event){
        win_events::has(event->provider,L"DNS Client")?9015u:
        win_events::has(event->provider,L"Service Control Manager")?3391u:0u;
    const auto* entry=win_events::knowledgeEntry(*event);
-   args=tool_links::encode(Kind::Repair,entry&&entry->repair?entry->repair:repair);
+   // The run links back to the selected WayLog finding (findings board).
+   args=tool_links::withFrom(tool_links::encode(Kind::Repair,entry&&entry->repair?entry->repair:repair),job_events::selectedFindingId());
   }
   break;
  case win_events::Action::Diagnostics:group=L"Legacy";name=L"WaymarkWdiag.exe";break;
@@ -273,10 +274,8 @@ void layout(){RECT r{};GetClientRect(window,&r);const int w=MulDiv(r.right,96,in
   y+=44;
   // Two panes that fill the window: the grouped list on the left, the selected event's card on the right. Nothing above them
   // changes height with the selection, so the list keeps its place.
-  const int top=y,bottom=std::max(top+300,h-18),paneH=bottom-top;
+  const int top=y;
   const int listW=std::max(360,(w-60)*56/100),cardX=24+listW+12,cardW=std::max(280,w-24-cardX);
-  at(list,24,top,listW,paneH);
-  ui::card(window,cardX,top-scroll,cardW,paneH);
   const int ix=cardX+16,iw=cardW-32;int dy=top+12;
   at(detailTitle,ix,dy,iw,25);dy+=28;
   at(detailChips,ix,dy,iw,24);dy+=34;
@@ -287,7 +286,11 @@ void layout(){RECT r{};GetClientRect(window,&r);const int w=MulDiv(r.right,96,in
   at(detailAction,ix,dy,std::min(iw,240),30);at(searchButton,ix,dy,std::min(iw,240),30);
   if(actionRow)dy+=42;
   at(messageTitle,ix,dy,iw,20);dy+=24;
-  at(detail,ix,dy,iw,std::max(60,bottom-12-dy));
+  constexpr int messageMin=60,padding=12;
+  const int bottom=std::max({top+300,h-18,dy+messageMin+padding}),paneH=bottom-top;
+  at(list,24,top,listW,paneH);
+  ui::card(window,cardX,top-scroll,cardW,paneH);
+  at(detail,ix,dy,iw,bottom-padding-dy);
   y=bottom;
   RECT inside{};GetClientRect(job_events::list,&inside);const int cw=inside.right-ui::scrollbarWidth(job_events::list),lv=ui::fitColumn(job_events::list,L"Level",{L"Warning",L"Information"}),tm=ui::fitColumn(job_events::list,L"Times",{L"999"}),ls=ui::fitColumn(job_events::list,L"Last seen",{L"Wed 30 Nov 23:59",L"Yesterday 23:59"}),src=cw*18/100;const int widths[]={std::max(ui::d(120),cw-lv-tm-ls-src),lv,tm,ls,src};for(int c=0;c<5;++c)ListView_SetColumnWidth(job_events::list,c,widths[c]);}
  else if(prefsPage){int top=y; // the report folder comes first
@@ -417,11 +420,8 @@ LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::
    return 0;
   }
   if(id==job_events::Save||id==job_events::SaveTab){saveEvents(id==job_events::SaveTab);return 0;}
-  if(id==job_events::FindingAction){const auto* event=job_events::selected();
-   if(const auto* timeline=job_events::timelineSelection();timeline&&!timeline->members.empty())
-    event=&job_events::events[timeline->members.front()];
-   openEventTool(job_events::actionForFinding(),event);return 0;}
-  if(id==job_events::DetailAction){openEventTool(job_events::actionForSelection(),job_events::selected());return 0;}
+  if(id==job_events::FindingAction){openEventTool(job_events::actionForFinding(),job_events::actionEvent());return 0;}
+  if(id==job_events::DetailAction){openEventTool(job_events::actionForSelection(),job_events::actionEvent());return 0;}
   if(id==job_events::SearchOnline){job_events::openSearch(w);return 0;}
   if(id>=NavFirst&&id<NavFirst+3){setPage(Page(id-NavFirst));return 0;}
   switch(id){

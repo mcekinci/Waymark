@@ -8,6 +8,7 @@
 #include "desktop_info_core.hpp"
 #include "bench_log.hpp"
 #include "drive_health.hpp"
+#include "home_findings.hpp"
 #include <array>
 #include <cwctype>
 #include <string>
@@ -15,7 +16,16 @@
 
 namespace home_status {
 struct Recent {std::wstring when,operation,image,result;int count=1;};
-struct Figures {bool ready=false;std::wstring windows,version,model,serial,storageDisk;ULONGLONG freeBytes=0,totalBytes=0;wchar_t drive=L'C';int crashes=-1,storage=-1,problems=-1,warnings=0,health=-1;std::vector<Recent> recent;}; // health: Drive Health's level for the system drive (-1 unread); storageDisk: "Disk 2" when every disk error names that disk
+struct Figures {bool ready=false;std::wstring windows,version,model,serial,storageDisk;ULONGLONG freeBytes=0,totalBytes=0;wchar_t drive=L'C';int crashes=-1,storage=-1,problems=-1,warnings=0,health=-1;std::vector<Recent> recent;home_findings::Board board;}; // health: Drive Health's level for the system drive (-1 unread); storageDisk: "Disk 2" when every disk error names that disk
+inline void countWayFix(Figures& f){
+ f.problems=0;f.warnings=0;
+ for(const auto& fix:fixes::catalog()){
+  if(!fixes::offered(fix))continue;
+  const auto check=fixes::checkFix(fix);
+  if(check.health==fixes::Health::Problem)++f.problems;
+  else if(check.health==fixes::Health::Warning)++f.warnings;
+ }
+}
 inline Figures now; // the UI thread's copy; the worker fills its own and posts it
 
 inline std::wstring regText(const wchar_t* name){wchar_t b[256]{};DWORD n=sizeof(b);return RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",name,RRF_RT_REG_SZ,nullptr,b,&n)==ERROR_SUCCESS?b:L"";}
@@ -42,12 +52,13 @@ inline void collect(Figures& f){
   const auto at=e.message.find(L"Harddisk");if(g==win_events::Storage&&at!=std::wstring::npos&&iswdigit(e.message[at+8])){const int n=_wtoi(e.message.c_str()+at+8);if(disk<0)disk=n;else if(disk!=n)oneDisk=false;}else oneDisk=false;}} // \Device\Harddisk2\DR12 names Disk 2; an event naming no disk means the count is not one disk's
   if(disk>=0&&oneDisk)f.storageDisk=L"Disk "+std::to_wstring(disk);}
  if(GetWindowsDirectoryW(dir,MAX_PATH))f.health=systemDriveHealth(dir[0]);
- f.problems=0;for(auto& fix:fixes::catalog()){if(fix.steps.empty()&&fix.id!=9006)continue;const auto c=fixes::checkFix(fix);if(c.health==fixes::Health::Problem)++f.problems;else if(c.health==fixes::Health::Warning)++f.warnings;}
+ countWayFix(f);
  constexpr DWORD smbios=(DWORD('R')<<24)|(DWORD('S')<<16)|(DWORD('M')<<8)|DWORD('B');
  if(const UINT size=GetSystemFirmwareTable(smbios,0,nullptr,0);size&&size<=(1u<<20)){std::vector<BYTE> bytes(size);desktop_info::Identity id;
   if(GetSystemFirmwareTable(smbios,0,bytes.data(),size)==size&&desktop_info::parseSmbios(bytes,id)==ERROR_SUCCESS){
    if(!filler(id.model))f.model=(!filler(id.manufacturer)&&id.model.find(id.manufacturer)==std::wstring::npos?id.manufacturer+L" ":L"")+id.model;if(!filler(id.serial))f.serial=id.serial;}}
  if(const auto log=bench_log::lastLog();!log.empty())f.recent=recentRows(readLog(log));
+ home_findings::collect(f.board);
  f.ready=true;}
 // The system drive's own verdict, read as Drive Health reads it (it needs administrator; without it there is none).
 inline int systemDriveHealth(wchar_t drive){const wchar_t volume[]={L'\\',L'\\',L'.',L'\\',drive,L':',0};HANDLE v=CreateFileW(volume,0,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);if(v==INVALID_HANDLE_VALUE)return -1;

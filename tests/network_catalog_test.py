@@ -1,6 +1,5 @@
 import importlib.util
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,9 +9,6 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("catalog", ROOT / "tools/prepare_network_driver_catalog.py")
 catalog = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(catalog)
-pe_spec = importlib.util.spec_from_file_location("pe_builder", ROOT / "tools/pe/build_waymark_pe.py")
-pe_builder = importlib.util.module_from_spec(pe_spec)
-pe_spec.loader.exec_module(pe_builder)
 
 
 class CatalogTests(unittest.TestCase):
@@ -94,24 +90,6 @@ class CatalogTests(unittest.TestCase):
                 catalog.build_catalog([update], current, version="1.0", cancel=lambda: False,
                                       other_roots=(fallback,))
             resolve.assert_not_called()
-
-    def test_pe_discovers_completed_x64_catalog_packages(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            owner = root / "portable" / "Waymark.exe"
-            local = root / "local"
-            accepted = (
-                owner.parent / "Waymark-Data/Drivers/Network/X64/Catalog-portable",
-                local / "Waymark/Drivers/Network/X64/Catalog-local",
-            )
-            for folder in (*accepted, local / "Waymark/Drivers/Network/X86/Catalog-32"):
-                folder.mkdir(parents=True)
-                (folder / "PROVENANCE.json").write_text('{"origin":"catalog"}')
-            (accepted[1].parent / "Catalog-incomplete").mkdir()
-            with patch.dict(os.environ, {"WAYMARK_OWNER_EXE": str(owner), "LOCALAPPDATA": str(local)}):
-                sources = list(pe_builder.catalog_sources(owner.parent))
-            self.assertEqual(set(map(Path, sources)), set(accepted))
-            self.assertEqual(len(sources), 2)
 
     def test_extracted_network_class_and_models_are_required(self):
         with tempfile.TemporaryDirectory() as directory:

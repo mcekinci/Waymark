@@ -15,6 +15,7 @@ int wmain(){
  DeleteFileW((folder+L"\\Waymark-activity-log.csv").c_str());RemoveDirectoryW(folder.c_str());
  {// the log folder comes from HKCU: a plain folder is written, a folder that is a junction is never followed (no row, no file created behind the link)
   bench_log::key()=L"Software\\WaymarkTest-benchlog-"+std::to_wstring(GetCurrentProcessId());
+  bench_log::settingsFile()=folder+L"-settings.ini";DeleteFileW(bench_log::settingsFile().c_str());
   const std::wstring real=folder+L"-real",link=folder+L"-link",csv=real+L"\\Waymark-activity-log.csv";CreateDirectoryW(real.c_str(),nullptr);
   assert(bench_log::append(real,{L"2026-11-05 09:00:00",L"Windows Fixes",L"Fix",L"",L"",L"",L"done"})&&GetFileAttributesW(csv.c_str())!=INVALID_FILE_ATTRIBUTES&&"a plain folder is written");
   DeleteFileW(csv.c_str());std::wstring cmd=L"cmd.exe /c mklink /J \""+link+L"\" \""+real+L"\" >nul";STARTUPINFOW si{};si.cb=sizeof(si);PROCESS_INFORMATION pi{};
@@ -22,5 +23,11 @@ int wmain(){
   assert(GetFileAttributesW(link.c_str())!=INVALID_FILE_ATTRIBUTES&&"the junction was made");
   assert(!bench_log::append(link,{L"2026-11-05 09:00:00",L"Windows Fixes",L"Fix",L"",L"",L"",L"done"})&&GetFileAttributesW(csv.c_str())==INVALID_FILE_ATTRIBUTES&&"a junction folder is skipped and nothing is created behind it");
   bench_log::appendToLast({L"a",L"b",L"c",L"",L"",L"",L"d"}); // no folder remembered: a quiet no-op
-  RemoveDirectoryW(link.c_str());RemoveDirectoryW(real.c_str());RegDeleteTreeW(HKEY_CURRENT_USER,bench_log::key().c_str());}
+  assert(bench_log::lastFolder()==real&&"the folder of the last row is kept in the settings file");
+  // An HKCU folder from 0.9.8 or earlier moves to the settings file once and leaves the registry.
+  DeleteFileW(bench_log::settingsFile().c_str());const auto old=bench_log::key()+L"\\BenchLog";
+  assert(RegSetKeyValueW(HKEY_CURRENT_USER,old.c_str(),L"Folder",REG_SZ,real.c_str(),DWORD((real.size()+1)*sizeof(wchar_t)))==ERROR_SUCCESS);
+  assert(bench_log::lastFolder()==real&&bench_log::savedFolder()==real&&"the old folder is moved to the settings file");
+  HKEY gone=nullptr;assert(RegOpenKeyExW(HKEY_CURRENT_USER,bench_log::key().c_str(),0,KEY_READ,&gone)==ERROR_FILE_NOT_FOUND&&"the emptied registry key is removed");
+  RemoveDirectoryW(link.c_str());RemoveDirectoryW(real.c_str());RegDeleteTreeW(HKEY_CURRENT_USER,bench_log::key().c_str());DeleteFileW(bench_log::settingsFile().c_str());}
  puts("PASS bench log rows parse newest first with quotes, commas, line breaks and ragged rows");return 0;}

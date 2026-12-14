@@ -87,14 +87,19 @@ void reportTests(){
   check(text.find(line)!=std::wstring::npos,"report has the exact lines for each drive");
  check(text.find(L"Disk 3")<text.size()&&text.substr(text.find(L"Disk 3")).find(L"Temperature")==std::wstring::npos,"a drive without health data lists no figures");
  {const auto empty=reportText({},false,L"x");check(empty.find(L"  Administrator:      no\r\n")!=std::wstring::npos&&empty.size()>19&&empty.compare(empty.size()-19,19,L"\r\nNo disks found.\r\n")==0,"empty report says so");}}
+std::vector<job_findings::Finding> saved;
 void pump(){MSG m;while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}}
 template<class F> bool until(F f){for(int i=0;i<3000;++i){pump();if(f())return true;Sleep(1);}return false;}
 std::wstring text(HWND h){std::wstring s(size_t(GetWindowTextLengthW(h))+1,L'\0');s.resize(size_t(GetWindowTextW(h,s.data(),int(s.size()))));return s;}
 void windowTests(){
  using namespace drive_health_ui;std::atomic<bool> hold{false},inside{false};std::vector<Drive> drives=fixture();
  collect=[&]{inside=true;while(hold)Sleep(1);inside=false;return drives;};
- for(bool admin:{true,false}){elevated=admin?+[]{return true;}:+[]{return false;};State s;HWND w=create(GetModuleHandleW(nullptr),s);check(w!=nullptr,"Drive Health window opens");
+ for(bool admin:{true,false}){elevated=admin?+[]{return true;}:+[]{return false;};State s;saved.clear();HWND w=create(GetModuleHandleW(nullptr),s);check(w!=nullptr,"Drive Health window opens");
   check(!IsWindowEnabled(s.copy)&&!IsWindowEnabled(s.save),"nothing to copy or save before the first read");check(until([&]{return s.read;}),"the first read runs on open");
+  {size_t judged=0;for(const auto& d:drives)judged+=d.health.level>=0;check(saved.size()==judged,"one finding per drive with a verdict");
+   for(size_t i=0,k=0;i<drives.size();++i){if(drives[i].health.level<0)continue;const auto& f=saved[k++];
+    check(f.tool==L"Drive Health"&&f.severity==job_findings::severityOf(drives[i].health.level)&&f.summary.find(drives[i].name)==0,"finding names the drive and its severity");
+    check(drives[i].serial.empty()||f.summary.find(drives[i].serial)==std::wstring::npos,"no serial number in a finding");}}
   check(s.cards.size()==4,"one card per disk");for(size_t i=0;i<4;++i){const auto t=text(s.cards[i]);check((GetWindowLongW(s.cards[i],GWL_STYLE)&SS_TYPEMASK)==SS_OWNERDRAW&&t.find(std::wstring(L"Verdict:            ")+word(drives[i].health.level))!=std::wstring::npos,"each card names its verdict for Narrator");}
   check(admin?s.bannerLevel==3&&s.bannerText==L"Disk 2 should be replaced. Image it before any repair.":s.bannerLevel==2&&s.bannerText==L"Health needs administrator. Model, serial and size are shown.","banner names the most urgent finding");
   check(IsWindowEnabled(s.copy)&&IsWindowEnabled(s.save)&&IsWindowEnabled(s.refresh),"report buttons ready after the read");
@@ -130,7 +135,17 @@ void windowTests(){
  collect=[]()->std::vector<Drive>{throw std::runtime_error("Cannot enumerate disk device interfaces.");};{State s;HWND w=create(GetModuleHandleW(nullptr),s);check(until([&]{return s.read;}),"failed read ends");check(s.bannerText==L"Could not read the disk list. Cannot enumerate disk device interfaces.","a failed disk list keeps its reason in the banner");DestroyWindow(w);}
  collect=nullptr;}
 }
+// WayLog opens WayFix with its repair route plus the finding that led there; the route still reads with it.
+static void routeWithFrom(){
+ const std::wstring id(32,L'a');
+ check(tool_links::withFrom(tool_links::encode(tool_links::Kind::Repair,9002),id)==L"--route-repair 9002 --from "+id,"a route carries its finding");
+ check(tool_links::withFrom(L"",id).empty()&&tool_links::withFrom(L"--route-repair 9002",L"not-an-id")==L"--route-repair 9002","no route, or no id: nothing added");
+ check(tool_links::route(tool_links::Kind::Repair,(L"x.exe --route-repair 9002 --from "+id).c_str())==9002&&tool_links::from((L"x.exe --route-repair 9002 --from "+id).c_str())==id,"route and finding read back");
+ check(tool_links::route(tool_links::Kind::Repair,L"x.exe --route-repair 9002 --other x")==0&&tool_links::from(L"x.exe --route-repair 9002 --from ABC").empty()&&tool_links::from(L"x.exe --route-repair 9002").empty(),"anything else is refused");
+}
 int wmain(int argc,wchar_t**argv){
+ routeWithFrom();
+ job_findings::recorder=[](job_findings::Finding& f){saved.push_back(f);return job_findings::Saved::Stored;}; // never the technician's store
  const auto volume=tool_links::route(tool_links::Kind::Volume);
  if(volume||(argc==2&&!wcscmp(argv[1],L"--show"))){
   drive_health_ui::collect=fixture;

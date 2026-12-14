@@ -565,6 +565,7 @@ int main(){try{diagnosisGate=CreateEventW(nullptr,TRUE,FALSE,nullptr);WNDCLASSW 
    DestroyWindow(host);}
  }
  const auto oldBenchKey=bench_log::key();bench_log::key()=L"Software\\Waymark\\RecoveryAsyncTests";
+ const auto oldBenchFile=bench_log::settingsFile();bench_log::settingsFile()=(std::filesystem::temp_directory_path()/(L"waymark-recovery-async-"+std::to_wstring(GetCurrentProcessId())+L".ini")).wstring();
  for(int scenario:{0,1,2}){
   auto host=CreateWindowW(c.lpszClassName,L"Fixture",WS_POPUP,0,0,980,780,nullptr,nullptr,c.hInstance,nullptr);
   MSG posted{};while(PeekMessageW(&posted,host,WM_APP+5,WM_APP+5,PM_REMOVE)){}
@@ -590,6 +591,6 @@ int main(){try{diagnosisGate=CreateEventW(nullptr,TRUE,FALSE,nullptr);WNDCLASSW 
   must(!IsWindow(host)&&freshFiles,"close is allowed after the child exits with a pending journal");
   freshFiles.reset();freshStore.clear();
  }
- RegDeleteTreeW(HKEY_CURRENT_USER,bench_log::key().c_str());bench_log::key()=oldBenchKey;
+ RegDeleteTreeW(HKEY_CURRENT_USER,bench_log::key().c_str());bench_log::key()=oldBenchKey;DeleteFileW(bench_log::settingsFile().c_str());bench_log::settingsFile()=oldBenchFile;
  CloseHandle(diagnosisGate);std::cout<<"PASS asynchronous Recovery diagnosis, BCD edits and registry restore, stale review, partial rollback and guarded close\n";return 0;
  }catch(const std::exception&e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

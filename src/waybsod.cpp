@@ -12,6 +12,7 @@
 #pragma comment(lib,"shell32.lib")
 #include "bench_log.hpp"
 #include "atomic_text_save.hpp"
+#include "job_findings.hpp"
 #include <winevt.h>
 #include <memory>
 #include <thread>
@@ -402,7 +403,16 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   }
   refresh();
   if(!app.scan->crashes.empty())ListView_EnsureVisible(app.crashes,static_cast<int>(app.current),FALSE);
-  if(!app.preview)bench_log::appendToLast({bench_log::now(),L"WayBSOD",L"Crash review",app.scan->found.front(),L"",L"",std::to_wstring(blueScreens())+L" blue screens"});return 0;}
+  if(!app.preview){
+   bench_log::appendToLast({bench_log::now(),L"WayBSOD",L"Crash review",app.scan->found.front(),L"",L"",std::to_wstring(blueScreens())+L" blue screens"});
+   // The findings board: the headline pattern. The same crashes reviewed again are saved once (newest crash in the key).
+   const auto blue=blueScreens();
+   const auto newest=app.scan->crashes.empty()?0:app.scan->crashes.front().time;
+   job_findings::record(L"WayBSOD",L"crash-review",job_findings::severityOf(blue>=2?2:int(blue)),
+                        std::to_wstring(blue)+(blue==1?L" blue screen":L" blue screens"),app.scan->found.front(),
+                        app.scan->found.front()+L"|"+std::to_wstring(blue)+L"|"+std::to_wstring(newest));
+  }
+  return 0;}
  case WM_SIZE:layout();return 0;
  case WM_DPICHANGED:ui::changeDpi(w,a,b);ui::symbolSize(ui::brandControl,28);layout();return 0;
  case WM_SETTINGCHANGE:if(!ui::settingsChanged(a,b))return 0;[[fallthrough]];case WM_THEMECHANGED:case WM_SYSCOLORCHANGE:ui::changeDpi(w,MAKELONG(ui::dpi,ui::dpi),0);layout();return 0;

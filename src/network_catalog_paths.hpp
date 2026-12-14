@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include <cstdint>
 #include "portable_settings.hpp"
+#include "waymark_local.hpp"
 #include <windows.h>
 #include <shlobj.h>
 #include <filesystem>
@@ -75,8 +76,7 @@ inline bool savePreference(const fs::path& path,const wchar_t* value) {
  return !lock.error&&portable_settings::write(path,section,firstStart,value);
 }
 inline fs::path settings() {
- const auto local=localData();
- return local.empty()?fs::path{}:local/L"settings.ini";
+ return waymark_local::settingsFile();
 }
 struct FirstStartChoice {std::wstring value;bool saveFailed=false;};
 inline FirstStartChoice firstStartChoice(const fs::path& target) {

@@ -23,11 +23,8 @@ setup_name = f'Waymark-Setup-{version}.exe'
 suite_zip = f'Waymark-Suite-{version}.zip'
 files_zip = f'Waymark-File-Manager-{version}.zip'
 plain_zip = f'Waymark-Portable-Plain-{version}.zip'
-pe_zip = f'Waymark-PE-Builder-{version}.zip'
 
 
 def shipped_files():
-    names = {setup_name, suite_zip, files_zip, plain_zip, 'CHANGES.txt', 'SHA256SUMS.txt'}
-    if public_release():
-        names.add(pe_zip)
-    return names
+    # The PE Builder ships inside Waymark since 0.9.8.5 (Home > Waymark PE), so there is no separate PE Builder ZIP.
+    return {setup_name, suite_zip, files_zip, plain_zip, 'CHANGES.txt', 'SHA256SUMS.txt'}

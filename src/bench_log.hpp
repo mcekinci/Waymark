@@ -7,8 +7,13 @@
 #include <initializer_list>
 #include <string>
 #include <vector>
+#include "legacy_registry.hpp"
+#include "portable_settings.hpp"
+#include "waymark_local.hpp"
 namespace bench_log {
-// Shared bench state under HKCU: the folder of the last bench log, which Preferences shows as Report folder. Tests use their own key.
+// Shared bench state: the folder of the last bench log, which Preferences shows as Report folder. Since 0.9.8.5 it is in
+// %LOCALAPPDATA%\Waymark\settings.ini ([BenchLog] Folder); until 0.9.8 it was under HKCU\<key()>\BenchLog. Tests use their own file and key.
+inline std::wstring&settingsFile(){static std::wstring f=waymark_local::settingsFile();return f;}
 inline std::wstring&key(){static std::wstring k=L"Software\\Waymark";return k;}
 inline bool readText(const wchar_t*sub,const wchar_t*name,std::wstring&out){wchar_t v[512]{};DWORD n=sizeof(v);if(RegGetValueW(HKEY_CURRENT_USER,(key()+L"\\"+sub).c_str(),name,RRF_RT_REG_SZ,nullptr,v,&n)!=ERROR_SUCCESS)return false;out=v;return true;}
 inline std::wstring readText(const wchar_t*sub,const wchar_t*name){std::wstring out;readText(sub,name,out);return out;}
@@ -16,21 +21,29 @@ inline std::wstring readText(const wchar_t*sub,const wchar_t*name){std::wstring 
 inline void adoptOldLog(const std::wstring&folder){if(folder.empty())return;const auto base=folder+(folder.back()==L'\\'?L"":L"\\");const auto now=base+L"Waymark-activity-log.csv",old=base+L"Waymark-bench-log.csv";
  if(GetFileAttributesW(now.c_str())==INVALID_FILE_ATTRIBUTES&&GetFileAttributesW(old.c_str())!=INVALID_FILE_ATTRIBUTES)MoveFileExW(old.c_str(),now.c_str(),MOVEFILE_WRITE_THROUGH);}
 // Reading never renames: the old name is read as it is and adopted only when a tool next appends a row.
-inline std::wstring lastLog(){const auto folder=readText(L"BenchLog",L"Folder");if(folder.empty())return L"";const auto base=folder+(folder.back()==L'\\'?L"":L"\\");
+inline std::wstring lastFolder();
+inline std::wstring lastLog(){const auto folder=lastFolder();if(folder.empty())return L"";const auto base=folder+(folder.back()==L'\\'?L"":L"\\");
  for(auto name:{L"Waymark-activity-log.csv",L"Waymark-bench-log.csv"}){const auto path=base+name;if(GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES)return path;}return L"";}
 constexpr const wchar_t*header=L"Date,Operation,Image,Source serial,Disk size,SHA-256,Result";
 template<class Fields> inline std::wstring csvLine(const Fields&fields){std::wstring out;bool first=true;for(auto v:fields){if(!first)out+=L',';first=false;const bool quote=v.find_first_of(L",\"\r\n\t")!=std::wstring::npos;for(size_t at=0;(at=v.find(L'"',at))!=std::wstring::npos;at+=2)v.insert(at,1,L'"');out+=quote?L"\""+v+L"\"":v;}return out;}
 inline std::wstring line(std::initializer_list<std::wstring> fields){return csvLine(fields);}
 inline std::wstring line(const std::vector<std::wstring>&fields){return csvLine(fields);}
 inline std::wstring now(){SYSTEMTIME t{};GetLocalTime(&t);wchar_t b[32];swprintf_s(b,L"%04u-%02u-%02u %02u:%02u:%02u",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);return b;}
-inline std::wstring lastFolder(){return readText(L"BenchLog",L"Folder");}
 enum class FolderSave { Saved, Unchanged, Unverified };
+inline std::wstring savedFolder(){return portable_settings::read(settingsFile(),L"BenchLog",L"Folder").value_or(L"");}
 inline FolderSave writeFolder(std::wstring f){
  while(f.size()>3&&f.back()==L'\\')f.pop_back();
- if(RegSetKeyValueW(HKEY_CURRENT_USER,(key()+L"\\BenchLog").c_str(),L"Folder",REG_SZ,f.c_str(),DWORD((f.size()+1)*sizeof(wchar_t)))!=ERROR_SUCCESS)
-  return FolderSave::Unchanged;
- std::wstring saved;
- return readText(L"BenchLog",L"Folder",saved)&&saved==f?FolderSave::Saved:FolderSave::Unverified;
+ portable_settings::Lock lock;
+ if(lock.error||!portable_settings::write(settingsFile(),L"BenchLog",L"Folder",f.c_str()))return FolderSave::Unchanged;
+ return portable_settings::read(settingsFile(),L"BenchLog",L"Folder")==f?FolderSave::Saved:FolderSave::Unverified;
+}
+// The file wins; an old HKCU folder is moved there once, then deleted from the registry.
+inline std::wstring lastFolder(){
+ if(auto folder=savedFolder();!folder.empty())return folder;
+ std::wstring old;
+ if(!readText(L"BenchLog",L"Folder",old)||old.empty())return L"";
+ if(writeFolder(old)==FolderSave::Saved)legacy_registry::forget(key()+L"\\BenchLog",L"Folder");
+ return old;
 }
 inline bool rememberFolder(const std::wstring& f){return writeFolder(f)==FolderSave::Saved;}
 // The log folder comes from HKCU (a user can edit it, and the tools may run elevated), so the folder and the log file are checked before anything is written: neither may be a link

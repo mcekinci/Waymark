@@ -252,20 +252,24 @@ inline bool trustedFile(HANDLE file) {
     return valid && protectedAccess;
 }
 
-inline std::wstring currentUserSid() {
-    HANDLE opened = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &opened)) return {};
-    const Handle token(opened);
+inline std::wstring tokenUserSid(HANDLE token) {
     DWORD length = 0;
-    GetTokenInformation(token.value, TokenUser, nullptr, 0, &length);
+    GetTokenInformation(token, TokenUser, nullptr, 0, &length);
     if (!length) return {};
     std::vector<BYTE> data(length);
-    if (!GetTokenInformation(token.value, TokenUser, data.data(), length, &length)) return {};
+    if (!GetTokenInformation(token, TokenUser, data.data(), length, &length)) return {};
     LPWSTR text = nullptr;
     if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(data.data())->User.Sid, &text)) return {};
     const std::wstring sid(text);
     LocalFree(text);
     return sid;
+}
+
+inline std::wstring currentUserSid() {
+    HANDLE opened = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &opened)) return {};
+    const Handle token(opened);
+    return tokenUserSid(token.value);
 }
 
 inline bool writeFile(const std::wstring& path, const void* data, DWORD size) {

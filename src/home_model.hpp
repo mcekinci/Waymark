@@ -7,11 +7,11 @@
 namespace home {
 struct Tool {const wchar_t* name;const wchar_t* about;const wchar_t* x64;const wchar_t* x86;int icon;unsigned command;const wchar_t* args=nullptr;};
 // Start here (WayFile, WayDisk, Windows Recovery); System maintenance (WayStart, WayClean, WayRemove, WayPrivacy); Diagnostics (WDIAG, Drive Health,
-// WaySense, WayMon); Troubleshoot and repair (WayFix, WayLate, WayBSOD, WayNet); Workspace (All tools, WayLog, Preferences).
-inline constexpr std::array<int,18> cardOrder={0,10,6,1,2,3,15,4,11,14,17,5,16,13,12,7,8,9};
-inline constexpr std::array<int,4> groupCounts={4,4,4,3};
-// Tools that carry a "New" chip on their Home row for one release: WayRemove, WayNet, WayBSOD, WaySense.
-inline constexpr std::array<int,4> newTools={3,12,13,14};
+// WaySense, WayMon); Troubleshoot and repair (WayFix, WayLate, WayBSOD, WayNet, Waymark PE); Workspace (All tools, WayLog, Preferences).
+inline constexpr std::array<int,19> cardOrder={0,10,6,1,2,3,15,4,11,14,17,5,16,13,12,18,7,8,9};
+inline constexpr std::array<int,4> groupCounts={4,4,5,3};
+// Tools that carry a "New" chip on their Home row for one release: Waymark PE (the PE Builder, 0.9.8.5).
+inline constexpr std::array<int,1> newTools={18};
 inline constexpr unsigned Catalog=0xffff;
 inline constexpr const wchar_t* arm64ToolPath(int index){
  switch(index){
@@ -26,7 +26,7 @@ inline constexpr const wchar_t* arm64ToolPath(int index){
  default:return nullptr;
  }
 }
-inline constexpr std::array<Tool,18> tools={{
+inline constexpr std::array<Tool,19> tools={{
  {L"WayFile",L"Copy and compare files.",L"..\\..\\Files\\X64\\WaymarkFileManager.exe",L"..\\..\\Files\\X86\\WaymarkFileManager.exe",102,0},
  {L"WayStart",L"Review programs and services that start with Windows.",L"WaymarkWayStart.exe",L"WaymarkWayStart.exe",113,0},
  {L"WayClean",L"Review temporary files before cleaning.",L"..\\..\\Support\\X64\\WaymarkWayClean.exe",L"..\\..\\Support\\X86\\WaymarkWayClean.exe",115,0},
@@ -44,7 +44,9 @@ inline constexpr std::array<Tool,18> tools={{
  {L"WaySense",L"Watch temperatures, clocks, load, power and battery wear live.",L"..\\..\\Support\\X64\\WaymarkWaySense.exe",L"..\\..\\Support\\X86\\WaymarkWaySense.exe",132,0},
  {L"WayPrivacy",L"Turn off ads and suggestions in Windows.",L"..\\..\\Support\\X64\\WaymarkWayPrivacy.exe",L"..\\..\\Support\\X86\\WaymarkWayPrivacy.exe",135,0},
  {L"WayLate",L"Find the driver behind dropouts, lag and micro-freezes.",L"..\\..\\Support\\X64\\WaymarkWayLate.exe",L"..\\..\\Support\\X86\\WaymarkWayLate.exe",136,0},
- {L"WayMon",L"See what slows this PC: processes, services, handles and network.",L"Processes\\WaymarkProcesses.exe",L"Processes\\WaymarkProcesses.exe",114,0}
+ {L"WayMon",L"See what slows this PC: processes, services, handles and network.",L"Processes\\WaymarkProcesses.exe",L"Processes\\WaymarkProcesses.exe",114,0},
+ // The PE Builder is x64 only: no 32-bit path, so the tile says why on 32-bit Windows.
+ {L"Waymark PE",L"Make a Waymark recovery USB stick or ISO from this PC's own Windows.",L"..\\..\\Support\\X64\\WaymarkPEBuilder.exe",nullptr,121,0}
 }};
 // Leave the retired button IDs unused so a stale notification cannot run another tool.
 inline constexpr int controlId(int index){return 100+index+(index>=13?2:0);}
@@ -67,13 +69,14 @@ inline int linkWidth(const wchar_t* label,bool glyph){return glyph?40+8*int(wcsl
 struct Wheel {int remainder=0;int distance(int delta,unsigned lines,int page){if(!lines){remainder=0;return 0;}const int scale=lines==~0u?std::max(1,page):int(std::min(lines,100u))*18;const auto units=int64_t(remainder)+int64_t(delta)*scale;remainder=int(units%120);return int(units/120);}};
 // strip: the This PC figures; recent: the bench log card (h 0 when hidden); cards: the three Start here cards (body.tiles holds
 // the open button inside each); links: the direct links under a card's hairline; the other fifteen tools are 56 DIP rows.
-struct Layout {layout::Box strip,notice,recent;layout::Tiles body;std::array<layout::Box,groupCounts.size()+1> groups;std::array<layout::Box,3> cards;std::array<layout::Box,links.size()> links;bool linkGlyphs=false;};
+struct Layout {layout::Box strip,notice,findings,recent;layout::Tiles body;std::array<layout::Box,groupCounts.size()+1> groups;std::array<layout::Box,3> cards;std::array<layout::Box,links.size()> links;bool linkGlyphs=false;};
 inline constexpr int TileHeight=100,RowHeight=60,MaxRowHeight=88,LinkHeight=28;
-inline Layout geometry(int width,bool notice=false,int recentRows=0,int viewHeight=0,int noticeHeight=44){
+inline Layout geometry(int width,bool notice=false,int recentRows=0,int viewHeight=0,int noticeHeight=44,int findingsHeight=0){
  Layout result;constexpr int gap=14,rowGap=8;
  result.strip={24,76,width-48,80};
  int y=result.strip.y+result.strip.h+14;
  result.notice={24,y,width-48,noticeHeight};if(notice)y+=noticeHeight+12;
+ result.findings={24,y,width-48,findingsHeight};if(findingsHeight>0)y+=findingsHeight+14;
  result.recent={24,y,width-48,recentRows>0?44+recentRows*28:0};if(recentRows>0)y+=result.recent.h+14;
  result.groups[0]={28,y,width-56,24};result.body.labels.push_back(y);result.body.tiles.resize(tools.size());
  const bool stacked=width<760,wide=width>=1000;

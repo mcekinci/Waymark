@@ -19,8 +19,8 @@ inline bool bootOptions(const fs::path& file,PlatformId platform,IBootOptions** 
  if(SUCCEEDED(hr))hr=options->put_Emulation(EmulationNone);
  if(FAILED(hr)){error=L"Windows could not use the boot image "+file.wstring()+L" ("+hresult(hr)+L").";return false;}
  *out=options.p;options.p=nullptr;return true;}
-// Writes to `partial`, which the caller deletes on failure. COM must be initialised on this thread.
-inline bool writeIso(const fs::path& media,const Boot& boot,const fs::path& partial,const std::atomic<bool>& cancel,std::wstring& error,const std::function<void(int)>& permille={}){
+// Writes to the caller's new temporary file. COM must be initialised on this thread.
+inline bool writeIso(const fs::path& media,const Boot& boot,HANDLE out,const std::atomic<bool>& cancel,std::wstring& error,const std::function<void(int)>& permille){
  Com<IFileSystemImage> image;Com<IFileSystemImage2> image2;Com<IFsiDirectoryItem> root;Com<IBootOptions> bios,uefi;Com<IFileSystemImageResult> result;Com<IStream> stream;
  HRESULT hr=CoCreateInstance(__uuidof(MsftFileSystemImage),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&image));
  if(SUCCEEDED(hr))hr=image->ChooseImageDefaultsForMediaType(IMAPI_MEDIA_TYPE_DVDPLUSR_DUALLAYER);
@@ -41,17 +41,15 @@ inline bool writeIso(const fs::path& media,const Boot& boot,const fs::path& part
  if(SUCCEEDED(hr))hr=result->get_ImageStream(&stream);
  LONG blocks=0,blockSize=2048;if(SUCCEEDED(hr)){result->get_TotalBlocks(&blocks);result->get_BlockSize(&blockSize);}
  if(FAILED(hr)){error=L"Windows could not build the ISO ("+hresult(hr)+L").";return false;}
- secure_launch::Handle out(CreateFileW(partial.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr));
- if(!out){error=L"Could not create "+partial.wstring()+L" (Windows error "+std::to_wstring(GetLastError())+L").";return false;}
  const ULONGLONG total=ULONGLONG(blocks)*ULONGLONG(blockSize);ULONGLONG done=0;std::vector<BYTE> buffer(1<<20);
  for(;;){
   if(cancel){error=L"The build was cancelled. Nothing was written.";return false;}
   ULONG got=0;hr=stream->Read(buffer.data(),ULONG(buffer.size()),&got);
   if(FAILED(hr)){error=L"Reading the ISO from Windows failed ("+hresult(hr)+L").";return false;}
   if(!got)break;
-  DWORD wrote=0;if(!WriteFile(out.value,buffer.data(),got,&wrote,nullptr)||wrote!=got){error=L"Writing the ISO failed (Windows error "+std::to_wstring(GetLastError())+L"). Check free space on the output drive.";return false;}
+  DWORD wrote=0;if(!WriteFile(out,buffer.data(),got,&wrote,nullptr)||wrote!=got){error=L"Writing the ISO failed (Windows error "+std::to_wstring(GetLastError())+L"). Check free space on the output drive.";return false;}
   done+=got;if(permille&&total)permille(int(std::min<ULONGLONG>(1000,done*1000/total)));}
- if(!FlushFileBuffers(out.value)){error=L"Writing the ISO failed (Windows error "+std::to_wstring(GetLastError())+L").";return false;}
+ if(!FlushFileBuffers(out)){error=L"Writing the ISO failed (Windows error "+std::to_wstring(GetLastError())+L").";return false;}
  return true;}
 
 // Independent read-back: ISO 9660 descriptors, UDF recognition, the El Torito catalog with a BIOS and a UEFI
@@ -63,10 +61,10 @@ inline WORD le16(const BYTE* p){return WORD(p[0]|p[1]<<8);}
 inline bool sameBytes(const Reader& iso,DWORD sector,const fs::path& file){
  const auto bytes=network_catalog::readBounded(file,64*1024*1024);if(bytes.empty())return false;
  std::string image(bytes.size(),'\0');return iso.read(ULONGLONG(sector)*2048,image.data(),DWORD(image.size()))&&image==bytes;}
-inline bool checkIso(const fs::path& path,const Boot& boot,std::wstring& error){
- secure_launch::Handle h(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));LARGE_INTEGER size{};
- if(!h||!GetFileSizeEx(h.value,&size)){error=L"The ISO could not be opened to check it.";return false;}
- const Reader iso{h.value,ULONGLONG(size.QuadPart)};BYTE s[2048];bool primary=false,udf=false;DWORD catalog=0;int terminator=-1;
+inline bool checkIso(HANDLE file,const Boot& boot,std::wstring& error){
+ LARGE_INTEGER size{};
+ if(!GetFileSizeEx(file,&size)){error=L"The ISO could not be opened to check it.";return false;}
+ const Reader iso{file,ULONGLONG(size.QuadPart)};BYTE s[2048];bool primary=false,udf=false;DWORD catalog=0;int terminator=-1;
  for(int n=16;n<64;++n){
   if(!iso.read(ULONGLONG(n)*2048,s,2048))break;
   if(terminator<0&&!memcmp(s+1,"CD001",5)){
@@ -89,17 +87,47 @@ inline bool checkIso(const fs::path& path,const Boot& boot,std::wstring& error){
  if(!bios||!uefi){error=std::wstring(L"The ISO is missing its ")+(bios?L"UEFI":L"BIOS")+L" boot entry.";return false;}
  if(!sameBytes(iso,biosRba,boot.etfsboot)||!sameBytes(iso,uefiRba,boot.efisys)){error=L"The ISO boot images do not match the boot files.";return false;}
  return true;}
+inline bool checkIso(const fs::path& path,const Boot& boot,std::wstring& error){
+ secure_launch::Handle file(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
+ return checkIso(file.value,boot,error);}
+
+struct IsoTemporary {
+ secure_launch::Handle file;
+ bool published=false;
+ ~IsoTemporary(){if(file&&!published){FILE_DISPOSITION_INFO remove{TRUE};SetFileInformationByHandle(file.value,FileDispositionInfo,&remove,sizeof(remove));}}
+};
 
 // Write, check, hash and publish. The ISO name never replaces an existing file.
 inline Outcome makeIso(const fs::path& media,const Boot& boot,const fs::path& target,const std::atomic<bool>& cancel,const Report& report,const std::function<void(int)>& permille={}){
  Outcome o;if(isFile(target)||attributes(target)!=INVALID_FILE_ATTRIBUTES){o.error=L"The ISO already exists: "+target.wstring()+L". Choose another folder.";return o;}
- const auto partial=target.parent_path()/(target.filename().wstring()+L".partial");DeleteFileW(partial.c_str());
+ const auto cancelled=[](){Outcome stopped;stopped.cancelled=true;stopped.error=L"The build was cancelled. Nothing was written.";return stopped;};
+ if(cancel)return cancelled();
+ std::error_code ec;const auto destination=fs::absolute(target,ec);
+ if(ec){o.error=L"Could not locate the output folder for "+target.wstring()+L".";return o;}
+ GUID id{};wchar_t name[40]{};
+ if(FAILED(CoCreateGuid(&id))||!StringFromGUID2(id,name,_countof(name))){o.error=L"Could not name the temporary ISO file.";return o;}
+ const auto partial=destination.parent_path()/(std::wstring(L"Waymark-PE-")+name+L".partial");
  report(Write,L"Writing the ISO");
- if(!writeIso(media,boot,partial,cancel,o.error,permille)){o.cancelled=cancel.load();DeleteFileW(partial.c_str());return o;}
+ // Keep the same handle through writing, checking, publishing, and any cleanup.
+ IsoTemporary temporary{secure_launch::Handle(CreateFileW(partial.c_str(),GENERIC_READ|GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,
+  FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr))};
+ if(!temporary.file){o.error=L"Could not create "+partial.wstring()+L" (Windows error "+std::to_wstring(GetLastError())+L").";return o;}
+ const HANDLE file=temporary.file.value;
+ if(!writeIso(media,boot,file,cancel,o.error,permille)){o.cancelled=cancel.load();return o;}
  report(Verify,L"Checking the ISO");
- if(!checkIso(partial,boot,o.error)){DeleteFileW(partial.c_str());return o;}
- o.sha256=fileSha256(partial);
- if(o.sha256.empty()||!MoveFileExW(partial.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH)){
-  o.error=L"The ISO could not be saved as "+target.wstring()+L" (Windows error "+std::to_wstring(GetLastError())+L").";DeleteFileW(partial.c_str());return o;}
+ if(cancel)return cancelled();
+ if(!checkIso(file,boot,o.error))return o;
+ o.sha256=narrow(secure_launch::sha256(file));
+ if(o.sha256.empty()){o.error=L"Could not calculate the ISO's SHA-256.";return o;}
+ const auto nameBytes=destination.native().size()*sizeof(wchar_t);
+ std::vector<BYTE> rename(sizeof(FILE_RENAME_INFO)+nameBytes);
+ auto* info=reinterpret_cast<FILE_RENAME_INFO*>(rename.data());
+ info->ReplaceIfExists=FALSE;
+ info->FileNameLength=DWORD(nameBytes);
+ memcpy(info->FileName,destination.c_str(),nameBytes);
+ if(cancel)return cancelled();
+ if(!SetFileInformationByHandle(file,FileRenameInfo,info,DWORD(rename.size()))){
+  o.error=L"The ISO could not be saved as "+target.wstring()+L" (Windows error "+std::to_wstring(GetLastError())+L").";return o;}
+ temporary.published=true;
  o.ok=true;o.iso=target;return o;}
 }

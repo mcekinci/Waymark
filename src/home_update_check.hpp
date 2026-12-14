@@ -128,7 +128,7 @@ template<class Clock,class Fetch>
 std::optional<Result> checkWithReservation(const std::wstring& path,bool manual,Clock clock,Fetch fetch) {
  std::int64_t attempt=0;
  {
-  PreferenceLock lock;
+  portable_settings::Lock lock;
   Preferences preferences;
   if(!lock.error&&readPreferences(path,preferences)){
    const auto time=clock();
@@ -144,7 +144,7 @@ std::optional<Result> checkWithReservation(const std::wstring& path,bool manual,
  Result checked=fetch();
  checked.checkedMs=clock();
  if(!attempt)return checked;
- PreferenceLock lock;
+ portable_settings::Lock lock;
  Preferences preferences;
  if(!lock.error&&reservation(path)==attempt&&readPreferences(path,preferences)){
   preferences.checkedMs=checked.checkedMs;
@@ -164,7 +164,7 @@ std::optional<Result> checkWithReservation(const std::wstring& path,bool manual,
 }
 inline std::optional<Result> checkWindows(bool manual,bool pe) {
  if(pe)return {};
- return checkWithReservation(preferencesPath(),manual,nowMs,[]{
+ return checkWithReservation(waymark_local::settingsFile(),manual,nowMs,[]{
   return windowsOnline()?latestRelease():Result{State::Offline};
  });
 }

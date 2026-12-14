@@ -14,6 +14,7 @@
 #include <cstdio>
 #include "architecture.hpp"
 #include "runtime_home.hpp"
+#include "waymark_local.hpp"
 #include "install_plan.hpp"
 #include "bootstrap_ui.hpp"
 #include "packed_runtime.hpp"
@@ -194,17 +195,24 @@ static bool Start(const std::wstring&path,const std::wstring&args,const wchar_t*
 #endif
 }
 // "Remove Waymark from this PC" (Preferences, portable edition): waits for WaymarkSupport.exe, which started it, to end,
-// confirms (and asks to close any Waymark window still open), then deletes the active cache and Waymark's registry settings. Reports and images saved
+// confirms (and asks to close any Waymark window still open), then deletes the active cache, Waymark's settings file and its old registry settings. Reports and images saved
 // in the technician's own folders are never touched. Files still in use are left and reported.
 static int RemoveFromPc(const std::wstring&home,DWORD waitFor){if(waitFor){HANDLE p=OpenProcess(SYNCHRONIZE,FALSE,waitFor);if(p){WaitForSingleObject(p,30000);CloseHandle(p);}}
-bool ask=true;const wchar_t*key=L"Software\\Waymark";
+bool ask=true;
 #ifdef COMPACT_TEST
- ask=false;key=L"Software\\Waymark\\RemoveTest"; // the payload check never touches the real settings
+ // The payload check never touches the real settings.
+ ask=false;
 #endif
- if(ask&&!bootui::confirm(L"Remove Waymark's copy from this PC?",(L"This deletes "+home+L" (the unpacked tools, logs, WDIAG results and settings) and Waymark's settings in the registry.\n\nReports and images you saved in your own folders are kept.").c_str(),L"Remove"))return 6;
+ if(ask&&!bootui::confirm(L"Remove Waymark's copy from this PC?",(L"This deletes "+home+L" (the unpacked tools, logs, WDIAG results and settings) and Waymark's settings.\n\nReports and images you saved in your own folders are kept.").c_str(),L"Remove"))return 6;
  while(runtime_home::inUse(home))if(!ask||!bootui::confirm(L"Close every Waymark window first",L"Waymark Home or another Waymark tool is still open. Close them, then choose Try again. Nothing has been removed yet.",L"Try again"))return 7;
  const size_t failed=runtime_home::removeTree(home);
- if(!failed)RegDeleteTreeW(HKEY_CURRENT_USER,key);
+ if(!failed){
+#ifdef COMPACT_TEST
+  RegDeleteTreeW(HKEY_CURRENT_USER,L"Software\\Waymark\\RemoveTest");
+#else
+  waymark_local::removeSettings();
+#endif
+ }
  if(ask){if(failed)bootui::notice(L"Some Waymark files are still in use",L"They were not removed. Close every Waymark tool, then choose Remove from this PC again.");else bootui::notice(L"Waymark was removed from this PC",L"Reports and images saved in your own folders are kept.",TD_INFORMATION_ICON);}
  return failed?7:0;}
 #if !defined(FAST_FILES) && !defined(COMPACT_EXTERNAL_PAYLOAD) && !defined(FAST_SETUP) && !defined(FAST_UNINSTALL) && !defined(FAST_UI_TEST) && !defined(FAST_UI_PREVIEW)

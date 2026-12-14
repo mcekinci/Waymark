@@ -25,10 +25,12 @@ inline std::uint64_t number(std::wstring_view text){
  }
  return result;
 }
+// A route may be followed by "--from <finding id>": the saved finding that led here (WayLog to WayFix).
 inline std::uint64_t route(Kind kind,const wchar_t* command=GetCommandLineW()){
  int count=0;
  auto args=CommandLineToArgvW(command,&count);
- const auto value=args&&count==3&&!wcscmp(args[1],argument(kind))?number(args[2]):0;
+ const bool shape=args&&(count==3||(count==5&&!wcscmp(args[3],L"--from")));
+ const auto value=shape&&!wcscmp(args[1],argument(kind))?number(args[2]):0;
  if(args)LocalFree(args);
  if(kind==Kind::Volume)return value>=1&&value<=26?value:0;
  if(kind==Kind::Temperatures)return value==1?value:0;
@@ -37,6 +39,18 @@ inline std::uint64_t route(Kind kind,const wchar_t* command=GetCommandLineW()){
 }
 inline std::wstring encode(Kind kind,std::uint64_t value){
  return value?std::wstring(argument(kind))+L" "+std::to_wstring(value):L"";
+}
+inline bool findingId(std::wstring_view s){return s.size()==32&&s.find_first_not_of(L"0123456789abcdef")==s.npos;}
+// encode() plus the finding that led here; a route that is empty, or an id that is not one, is passed on unchanged.
+inline std::wstring withFrom(const std::wstring& args,const std::wstring& finding){
+ return args.empty()||!findingId(finding)?args:args+L" --from "+finding;
+}
+inline std::wstring from(const wchar_t* command=GetCommandLineW()){
+ int count=0;
+ auto args=CommandLineToArgvW(command,&count);
+ std::wstring id=args&&count==5&&!wcsncmp(args[1],L"--route-",8)&&!wcscmp(args[3],L"--from")&&findingId(args[4])?args[4]:L"";
+ if(args)LocalFree(args);
+ return id;
 }
 inline std::uint64_t identity(std::wstring name){
  const auto slash=name.find_last_of(L"\\/");

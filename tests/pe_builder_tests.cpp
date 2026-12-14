@@ -11,10 +11,10 @@ static bool contains(const std::wstring& s,const wchar_t* part){return s.find(pa
 // A kit with every required file; the manifest is built from the real hashes.
 static fs::path makeKit(bool pawnio){
  auto kit=temp(pawnio?L"kit-pawnio":L"kit");std::string json="{\n  \"version\": \"0.9.8\",\n  \"files\": {";bool first=true;
- auto add=[&](const std::wstring& name){auto rel=name;std::replace(rel.begin(),rel.end(),L'/',L'\\');const auto p=kit/L"payload"/rel;put(p,"content of "+narrow(name));
+ auto add=[&](const std::wstring& name){auto rel=name;std::replace(rel.begin(),rel.end(),L'/',L'\\');const auto p=kit/sourceOf(rel);put(p,"content of "+narrow(sourceOf(rel)));
   json+=std::string(first?"":",")+"\n    \""+narrow(name)+"\": \""+fileSha256(p)+"\"";first=false;};
  for(auto& n:requiredFiles())add(n);if(pawnio)for(auto& p:pawnioPins())add(p.first);
- put(kit/L"payload.json",json+"\n  }\n}\n");return kit;}
+ put(kit/manifestName(),json+"\n  }\n}\n");return kit;}
 
 struct FakeDism {std::vector<std::wstring> calls;std::function<DWORD(const std::wstring&,std::string&)> answer;fs::path mount;
  Platform platform(){Platform p;p.run=[this](const std::wstring& c,std::string& out){calls.push_back(c);
@@ -33,7 +33,83 @@ static Job makeJob(const wchar_t* name,Kind kind=Kind::Recovery){
  job.payload.version="0.9.8";job.payload.files.push_back({L"WaymarkPE.exe",root/L"hub.exe",""});put(root/L"hub.exe","hub");job.payload.files[0].sha256=fileSha256(root/L"hub.exe");
  return job;}
 
+static void manifestPinRegression(){
+ Payload payload;std::wstring e;
+  auto replaced=makeKit(false);const auto hub=replaced/sourceOf(L"WaymarkPE.exe"),list=replaced/manifestName();
+  const auto pin=fileSha256(list),oldHash=fileSha256(hub);auto edited=network_catalog::readBounded(list,1024*1024);
+  put(hub,"replacement hub");
+  for(size_t at=0;(at=edited.find(oldHash,at))!=std::string::npos;at+=64)edited.replace(at,64,fileSha256(hub));
+  put(list,edited);
+  check(!verifyPayload(replaced,false,payload,e,pin)&&contains(e,L"manifest"),"a substituted hub and matching manifest are refused");
+  removeTree(replaced);
+}
+
+struct FakeUsbTarget final:UsbTarget {
+ fs::path root;
+ DWORD layoutError=ERROR_SUCCESS;
+ int layouts=0;
+ bool attached() override{return true;}
+ DWORD prepare(ULONGLONG,bool& erased) override{++layouts;erased=true;return layoutError;}
+ fs::path volume() override{return fs::exists(root)?root:fs::path{};}
+ bool ownsVolume(const fs::path& path) override{return path==root&&fs::exists(path);}
+};
+
+static void stickIdentityRegression(){
+ const auto root=temp(L"stick-identity");
+ const Stick first{2,L"Fixture",L"1234",32000000000ull,true};
+ auto second=first;second.number=3;
+ std::vector<Stick> attached{first,second};
+ const bool duplicateHidden=!refusal(first,{},attached).empty()&&!refusal(second,{},attached).empty();
+ UsbPlatform platform;
+ platform.list=[&]{return attached;};
+ platform.busy=[]{return std::vector<DWORD>{};};
+ int eraseCalls=0;
+ platform.run=[&](const std::wstring&,std::string&){++eraseCalls;return DWORD(1);};
+ const std::atomic<bool> cancel{false};
+ const Report quiet=[](int,const std::wstring&){};
+ FakeUsbTarget target;
+ const auto duplicate=writeUsb(root,first,root,platform,target,cancel,quiet);
+ attached[0].serial.clear();attached.pop_back();
+ const bool blankHidden=!refusal(attached[0],{},attached).empty();
+ const auto blank=writeUsb(root,attached[0],root,platform,target,cancel,quiet);
+ check(duplicateHidden&&blankHidden&&!duplicate.ok&&contains(duplicate.error,L"same identity")&&
+  !blank.ok&&contains(blank.error,L"serial number")&&eraseCalls==0&&target.layouts==0,
+  "USB sticks with duplicate identities or blank serial numbers are never offered or erased");
+ removeTree(root);
+}
+
+static void workRootCleanupRegression(){
+ auto job=makeJob(L"work-root-cleanup");
+ const auto base=job.work.parent_path(),root=base/L"Waymark-PE-work";
+ job.work=root/L"work-fixture";
+ const std::atomic<bool> cancel{false};
+ const Report quiet=[](int,const std::wstring&){};
+ bool correct=true;
+ Outcome outcome;
+ const auto attempt=[&](bool earlyExit,bool discardFails){
+  FakeDism dism;dism.mount=job.work/L"mount";
+  dism.answer=[&](const std::wstring& command,std::string&){
+   return DWORD(contains(command,L"/Mount-Image")||(discardFails&&contains(command,L"/Discard")));
+  };
+  std::wstring error;
+  RemoveEmptyWorkRoot cleanup;
+  cleanup.path=workRoot(root,job.source.dism,dism.platform().run,error,[](const fs::path&){return true;},&cleanup.pin);
+  if(cleanup.path.empty()){correct=false;return;}
+  correct=correct&&!RemoveDirectoryW(root.c_str());
+  if(earlyExit)return;
+  outcome=service(job,dism.platform(),cancel,quiet);
+ };
+ attempt(true,false);correct=correct&&!fs::exists(root);
+ attempt(false,false);correct=correct&&!outcome.ok&&!outcome.workKept&&!fs::exists(root);
+ attempt(false,true);correct=correct&&!outcome.ok&&outcome.workKept&&fs::exists(job.work/L"mount");
+ check(correct,"early exits and discarded mounts remove the empty work root, and a retained mount stays");
+ removeTree(base);
+}
+
 int main(){
+ stickIdentityRegression();
+ workRootCleanupRegression();
+ manifestPinRegression();
  // ---- Manifest ----
  Manifest m;std::wstring e;
  std::string good="{\"version\":\"0.9.8\",\"files\":{";for(auto& n:requiredFiles())good+="\""+narrow(n)+"\":\""+std::string(64,'a')+"\",";good.back()='}';good+="}";
@@ -46,15 +122,15 @@ int main(){
  check(!parseManifest("not json",m,e),"damaged JSON is refused");
 
  // ---- Payload hashes ----
- Payload payload;auto kit=makeKit(false);
- check(verifyPayload(kit,false,payload,e)&&payload.version=="0.9.8"&&payload.files.size()==requiredFiles().size()&&payload.files[2].name==L"Apps\\Files\\X64\\WaymarkFileManager.exe","a matching kit verifies");
- check(!verifyPayload(kit,true,payload,e)&&contains(e,L"PawnIO"),"PawnIO is refused when the kit lacks it");
- put(kit/L"payload"/L"LICENSE","changed");check(!verifyPayload(kit,false,payload,e)&&contains(e,L"LICENSE"),"a changed payload file is refused");
- DeleteFileW((kit/L"payload"/L"LICENSE").c_str());check(!verifyPayload(kit,false,payload,e)&&contains(e,L"Missing"),"a missing payload file is refused");
- auto pawnKit=makeKit(true);Manifest pm;check(readManifest(pawnKit,pm,e)&&hasPawnio(pm),"a kit with PawnIO files offers temperatures");
- check(verifyPayload(pawnKit,false,payload,e)&&payload.files.size()==requiredFiles().size(),"PawnIO files are left out unless asked for");
- check(!verifyPayload(pawnKit,true,payload,e)&&contains(e,L"SHA-256"),"PawnIO files must also match the release pins");
- check(!verifyPayload(temp(L"empty"),false,payload,e)&&contains(e,L"payload.json"),"a builder without its payload explains what to do");
+ Payload payload;auto kit=makeKit(false);const auto kitPin=fileSha256(kit/manifestName());
+ check(verifyPayload(kit,false,payload,e,kitPin)&&payload.version=="0.9.8"&&payload.files.size()==requiredFiles().size()&&payload.files[2].name==L"Apps\\Files\\X64\\WaymarkFileManager.exe","a matching kit verifies");
+ check(!verifyPayload(kit,true,payload,e,kitPin)&&contains(e,L"PawnIO"),"PawnIO is refused when the kit lacks it");
+ put(kit/L"LICENSE","changed");check(!verifyPayload(kit,false,payload,e,kitPin)&&contains(e,L"LICENSE"),"a changed payload file is refused");
+ DeleteFileW((kit/L"LICENSE").c_str());check(!verifyPayload(kit,false,payload,e,kitPin)&&contains(e,L"Missing"),"a missing payload file is refused");
+ auto pawnKit=makeKit(true);const auto pawnPin=fileSha256(pawnKit/manifestName());Manifest pm;check(readManifest(pawnKit,pm,e,pawnPin)&&hasPawnio(pm),"a kit with PawnIO files offers temperatures");
+ check(verifyPayload(pawnKit,false,payload,e,pawnPin)&&payload.files.size()==requiredFiles().size(),"PawnIO files are left out unless asked for");
+ check(!verifyPayload(pawnKit,true,payload,e,pawnPin)&&contains(e,L"SHA-256"),"PawnIO files must also match the release pins");
+ check(!verifyPayload(temp(L"empty"),false,payload,e)&&contains(e,L"Start the PE Builder from Waymark"),"a builder outside Waymark explains what to do");
 
  // ---- WIM metadata and recovery discovery ----
  WimInfo info;const std::wstring xml=L"\xFEFF<WIM><IMAGE INDEX=\"1\"><WINDOWS><ARCH>9</ARCH><INSTALLATIONTYPE>WindowsPE</INSTALLATIONTYPE><VERSION><MAJOR>10</MAJOR><BUILD>26100</BUILD></VERSION></WINDOWS></IMAGE>"
@@ -82,7 +158,19 @@ int main(){
   put(folder/L"c"/L"c.inf",narrow(L"[Manufacturer]\n%M%=M,NTarm64\n"));auto arm=inspectDrivers(folder,[](const fs::path&){return true;});check(arm.infs==3&&arm.accepted==2&&arm.inputs.size()==2,"an ARM64 INF is skipped");}
  {const auto local=temp(L"catalog");SetEnvironmentVariableW(L"LOCALAPPDATA",local.c_str());SetEnvironmentVariableW(L"WAYMARK_OWNER_EXE",nullptr);
   const auto x64=local/L"Waymark"/L"Drivers"/L"Network"/L"X64";put(x64/L"Catalog-1"/L"PROVENANCE.json","{\"origin\":\"catalog\"}");put(x64/L"Catalog-2"/L"PROVENANCE.json","{\"origin\":\"imported\"}");put(x64/L"Imported-3"/L"PROVENANCE.json","{\"origin\":\"catalog\"}");
-  const auto found=catalogPackages({});check(found.size()==1&&found[0].filename()==L"Catalog-1","only completed WayNet Catalog packs are offered");}
+  const auto found=catalogPackages();check(found.size()==1&&found[0].filename()==L"Catalog-1","only completed WayNet Catalog packs are offered");
+  // The pack WayNet saved next to a portable Waymark is found through the Waymark that started the builder.
+  const auto usb=temp(L"usb");put(usb/L"Waymark-Data"/L"Drivers"/L"Network"/L"X64"/L"Catalog-9"/L"PROVENANCE.json","{\"origin\":\"catalog\"}");
+  SetEnvironmentVariableW(L"WAYMARK_OWNER_EXE",(usb/L"Waymark.exe").c_str());
+  const auto both=catalogPackages();SetEnvironmentVariableW(L"WAYMARK_OWNER_EXE",nullptr);
+  check(both.size()==2&&both[0].filename()==L"Catalog-9","a pack next to the portable Waymark is found first");
+  // A folder picked by hand: the same signed x64 checks; an empty folder is refused; a removed remembered folder is not used.
+  const auto own=temp(L"own");put(own/L"nic"/L"nic.inf",narrow(L"[Manufacturer]\n%M%=M,NTamd64\n"));DriverFolder picks;
+  check(pickedDrivers(own,picks,e,[](const fs::path&){return true;})&&picks.accepted==1,"a picked folder with a signed x64 driver is used");
+  check(!pickedDrivers(own,picks,e,[](const fs::path&){return false;})&&contains(e,L"No signed x64"),"a picked folder without signed drivers is refused");
+  check(!pickedDrivers(own/L"missing",picks,e)&&contains(e,L"not available"),"a missing picked folder is refused");
+  rememberDrivers(own);check(rememberedDrivers()==own,"the picked folder is remembered in Local AppData");
+  rememberDrivers({});check(rememberedDrivers().empty(),"using the found pack forgets the picked folder");}
 
  // ---- Boot files on this PC ----
  const auto boot=localBoot(windowsFolder());
@@ -146,6 +234,29 @@ int main(){
   Boot other=boot;other.efisys=boot.etfsboot;check(!checkIso(target,other,why)&&contains(why,L"boot images"),"a boot image that differs is caught");
   {auto bytes=network_catalog::readBounded(target,64*1024*1024);const auto at=bytes.find("EL TORITO SPECIFICATION");check(at!=std::string::npos,"the ISO carries an El Torito record");if(at!=std::string::npos)bytes[at]='X';const auto broken=root/L"broken.iso";put(broken,bytes);check(!checkIso(broken,boot,why),"a damaged El Torito record is caught");}
   {std::atomic<bool> stop{true};const auto t2=root/L"out"/L"cancelled.iso";const auto c=makeIso(media,boot,t2,stop,quiet);check(!c.ok&&c.cancelled&&!isFile(t2)&&!isFile(root/L"out"/L"cancelled.iso.partial"),"a cancelled ISO leaves no file");}
+  {
+   const auto shared=target.parent_path()/L"shared.iso",legacy=target.parent_path()/L"shared.iso.partial";
+   put(legacy,"technician's file");
+   Outcome inner;size_t partials=0;
+   const auto outer=makeIso(media,boot,shared,cancel,[&](int phase,const std::wstring&){
+    if(phase==Verify)inner=makeIso(media,boot,shared,cancel,[&](int nestedPhase,const std::wstring&){
+     if(nestedPhase==Verify)for(const auto& entry:fs::directory_iterator(shared.parent_path()))
+      if(entry.path()!=legacy&&entry.path().extension()==L".partial")++partials;
+    });
+   });
+   check(inner.ok&&!outer.ok&&partials==2&&fileSha256(shared)==inner.sha256&&
+    network_catalog::readBounded(legacy,4096)=="technician's file"&&
+    std::distance(fs::directory_iterator(shared.parent_path()),fs::directory_iterator{})==3,
+    "overlapping ISO builds own separate temporary files, preserve an existing partial, and publish only once");
+  }
+  {
+   std::atomic<bool> stop{false};const auto cancelled=target.parent_path()/L"cancel-at-verify.iso";
+   const auto before=std::distance(fs::directory_iterator(cancelled.parent_path()),fs::directory_iterator{});
+   const auto o=makeIso(media,boot,cancelled,stop,[&](int phase,const std::wstring&){if(phase==Verify)stop=true;});
+   check(o.cancelled&&!o.ok&&!isFile(cancelled)&&
+    std::distance(fs::directory_iterator(cancelled.parent_path()),fs::directory_iterator{})==before,
+    "cancelling on entry to Verify leaves no ISO or temporary file");
+  }
   removeTree(root);}
  CoUninitialize();
  // ---- Work folder at the drive root ----
@@ -173,35 +284,43 @@ int main(){
   for(size_t size:{size_t(0),size_t(1),size_t(4097),size_t((1<<20)+3),size_t(3<<20)}){const auto p=dir/(L"f"+std::to_wstring(size));put(p,std::string(size,'u'));same=same&&uncachedSha256(p)==fileSha256(p);}
   check(same&&uncachedSha256(dir/L"missing").empty(),"the stick read-back hashes past the cache, for any file size");removeTree(dir);}
  {const Stick ok{2,L"SanDisk Ultra",L"4C53",32000000000ull,true};
-  check(refusal(ok,{}).empty()&&!refusal({2,L"",L"",32000000000ull,false},{}).empty()&&contains(refusal(ok,{0,2}),L"Windows")&&contains(refusal({2,L"",L"",2000000000ull,true},{}),L"4 GB"),"only free USB sticks of 4 GB or more are offered");
+  check(refusal(ok,{},{ok}).empty()&&!refusal({2,L"",L"",32000000000ull,false},{},{}).empty()&&contains(refusal(ok,{0,2},{ok}),L"Windows")&&contains(refusal({2,L"",L"",2000000000ull,true},{},{}),L"4 GB"),"only free USB sticks of 4 GB or more are offered");
   check(describe(ok)==L"SanDisk Ultra (32.0 GB, disk 2)","a stick is named by model, size and disk number");
-  const auto script=diskpartScript(2,64000000000ull);
-  check(script.find("select disk 2\r\nclean\r\nconvert mbr\r\ncreate partition primary size=30509\r\nformat fs=fat32 quick label=WAYMARKPE\r\nactive")==0,"diskpart makes one active FAT32 partition of at most 32 GB");
   check(!disksOf(windowsFolder()).empty(),"the Windows disk is found from its folder");
-  const auto root=temp(L"usb");const auto media=root/L"media";put(media/L"bootmgr","boot manager");put(media/L"efi"/L"boot"/L"bootx64.efi","uefi");put(media/L"sources"/L"boot.wim",std::string(1<<20,'w'));
+  const auto root=temp(L"usb");const auto work=root/L"work",media=work/L"media";put(media/L"bootmgr","boot manager");put(media/L"efi"/L"boot"/L"bootx64.efi","uefi");put(media/L"sources"/L"boot.wim",std::string(1<<20,'w'));
   fs::create_directories(root/L"logs");
   wchar_t volume[MAX_PATH]{};GetVolumeNameForVolumeMountPointW((root.root_path()).c_str(),volume,MAX_PATH);
   const auto stickRoot=fs::path(volume)/fs::relative(root/L"stick",root.root_path()); // the copy goes through a \\?\Volume{...}\ path, as on a real stick
-  struct FakeUsb {std::vector<Stick> disks;std::vector<DWORD> busy;DWORD code=0;fs::path volume;std::vector<std::wstring> calls;std::function<void(const fs::path&)> flush;
-   UsbPlatform platform(){UsbPlatform p;p.list=[this]{return disks;};p.busy=[this]{return busy;};p.run=[this](const std::wstring& c,std::string&){calls.push_back(c);if(!code)fs::create_directories(volume);return code;};
-    p.volume=[this](DWORD){return fs::exists(volume)?volume:fs::path{};};p.flush=[this](const fs::path& r){if(flush)flush(r);};p.sleep=[](DWORD){};return p;}};
-  auto fresh=[&]{removeTree(root/L"stick");FakeUsb f;f.disks={ok};f.volume=stickRoot;return f;};
-  {auto f=fresh();int last=-1;const auto o=writeUsb(media,ok,root/L"logs",f.platform(),cancel,quiet,[&](int p){last=p;});
-   check(o.ok&&f.calls.size()==1&&contains(f.calls[0],L"diskpart.exe")&&last==1000,"a stick is erased once, written and read back");
-   check(fileSha256(root/L"stick"/L"sources"/L"boot.wim")==fileSha256(media/L"sources"/L"boot.wim")&&isFile(root/L"stick"/L"efi"/L"boot"/L"bootx64.efi"),"every staged file reaches the stick");
-   check(network_catalog::readBounded(root/L"logs"/L"diskpart.txt",4096).find("select disk 2")==0,"the diskpart script is kept with the logs");}
-  {auto f=fresh();f.disks[0].serial=L"OTHER";const auto o=writeUsb(media,ok,root/L"logs",f.platform(),cancel,quiet);
-   check(!o.ok&&f.calls.empty()&&contains(o.error,L"replaced")&&!contains(o.error,L"incomplete"),"a different stick on the same number is never erased");}
-  {auto f=fresh();f.disks.clear();const auto o=writeUsb(media,ok,root/L"logs",f.platform(),cancel,quiet);check(!o.ok&&f.calls.empty()&&contains(o.error,L"unplugged"),"an unplugged stick is reported before erasing");}
-  {auto f=fresh();f.busy={2};const auto o=writeUsb(media,ok,root/L"logs",f.platform(),cancel,quiet);check(!o.ok&&f.calls.empty()&&contains(o.error,L"Nothing was erased"),"a stick that now holds the builder or Windows is refused at the recheck");}
-  {auto f=fresh();std::atomic<bool> stop{true};const auto o=writeUsb(media,ok,root/L"logs",f.platform(),stop,quiet);check(!o.ok&&o.cancelled&&f.calls.empty()&&contains(o.error,L"not touched"),"cancel before erasing leaves the stick untouched");}
-  {auto f=fresh();f.code=1;const auto o=writeUsb(media,ok,root/L"logs",f.platform(),cancel,quiet);check(!o.ok&&contains(o.error,L"exit code 1")&&contains(o.error,L"incomplete"),"a diskpart failure says the stick is incomplete");}
-  {auto f=fresh();f.volume=root/L"never";f.code=0;UsbPlatform p=f.platform();p.run=[](const std::wstring&,std::string&){return DWORD(0);};const auto o=writeUsb(media,ok,root/L"logs",p,cancel,quiet);check(!o.ok&&contains(o.error,L"did not mount")&&contains(o.error,L"incomplete"),"a partition Windows never mounts is reported");}
-  {auto f=fresh();f.flush=[](const fs::path& r){put(r/L"bootmgr","damaged");};const auto o=writeUsb(media,ok,root/L"logs",f.platform(),cancel,quiet);check(!o.ok&&contains(o.error,L"read back")&&contains(o.error,L"incomplete"),"a stick that reads back wrong is caught");}
-  {auto f=fresh();Stick tiny=ok;tiny.bytes=40ull<<20;f.disks={tiny};const auto o=writeUsb(media,tiny,root/L"logs",f.platform(),cancel,quiet);check(!o.ok&&f.calls.empty()&&contains(o.error,L"too small"),"a stick too small for the image is refused first");}
-  {const auto big=root/L"big";put(big/L"sources"/L"boot.wim","");secure_launch::Handle h(CreateFileW((big/L"sources"/L"boot.wim").c_str(),GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr));DWORD got=0;
+  struct FakeUsb {
+   std::vector<Stick> disks;std::vector<DWORD> busy;FakeUsbTarget target;
+   std::vector<std::wstring> calls;std::function<void(const fs::path&)> flush;
+   UsbPlatform platform(){
+    UsbPlatform p;p.list=[this]{return disks;};p.busy=[this]{return busy;};
+    p.run=[this](const std::wstring& c,std::string& out){calls.push_back(c);out="fake format output";return DWORD(0);};
+    p.flush=[this](const fs::path& r){if(flush)flush(r);};p.sleep=[](DWORD){};return p;
+   }
+  };
+  auto fresh=[&]{
+   removeTree(root/L"stick");fs::create_directories(root/L"stick");
+   FakeUsb f;f.disks={ok};f.target.root=stickRoot;return f;
+  };
+  {auto f=fresh();int last=-1;const auto o=writeUsb(work,ok,root/L"logs",f.platform(),f.target,cancel,quiet,[&](int p){last=p;});
+   check(o.ok&&f.target.layouts==1&&f.calls.size()==1&&contains(f.calls[0],L"format.com")&&
+     contains(f.calls[0],stickRoot.c_str())&&contains(f.calls[0],L"/FS:FAT32")&&last==1000,"the confirmed stick is partitioned, formatted by its volume path, written and read back");
+   check(network_catalog::readBounded(root/L"logs"/L"build.log",4096).find("fake format output")!=std::string::npos,"format output is logged");
+   check(fileSha256(root/L"stick"/L"sources"/L"boot.wim")==fileSha256(media/L"sources"/L"boot.wim")&&isFile(root/L"stick"/L"efi"/L"boot"/L"bootx64.efi"),"every staged file reaches the stick");}
+  {auto f=fresh();f.disks[0].serial=L"OTHER";const auto o=writeUsb(work,ok,root/L"logs",f.platform(),f.target,cancel,quiet);
+   check(!o.ok&&!f.target.layouts&&contains(o.error,L"replaced")&&!contains(o.error,L"incomplete"),"a different stick on the same number is never erased");}
+  {auto f=fresh();f.disks.clear();const auto o=writeUsb(work,ok,root/L"logs",f.platform(),f.target,cancel,quiet);check(!o.ok&&!f.target.layouts&&contains(o.error,L"unplugged"),"an unplugged stick is reported before erasing");}
+  {auto f=fresh();f.busy={2};const auto o=writeUsb(work,ok,root/L"logs",f.platform(),f.target,cancel,quiet);check(!o.ok&&!f.target.layouts&&contains(o.error,L"Nothing was erased"),"a stick that now holds the builder or Windows is refused at the recheck");}
+  {auto f=fresh();std::atomic<bool> stop{true};const auto o=writeUsb(work,ok,root/L"logs",f.platform(),f.target,stop,quiet);check(!o.ok&&o.cancelled&&!f.target.layouts&&contains(o.error,L"not touched"),"cancel before erasing leaves the stick untouched");}
+  {auto f=fresh();f.target.layoutError=ERROR_ACCESS_DENIED;const auto o=writeUsb(work,ok,root/L"logs",f.platform(),f.target,cancel,quiet);check(!o.ok&&f.calls.empty()&&contains(o.error,L"Windows error 5")&&contains(o.error,L"incomplete"),"a partitioning failure stops before format and says the stick is incomplete");}
+  {auto f=fresh();f.target.root=root/L"never";const auto o=writeUsb(work,ok,root/L"logs",f.platform(),f.target,cancel,quiet);check(!o.ok&&f.calls.empty()&&contains(o.error,L"did not mount")&&contains(o.error,L"incomplete"),"a partition Windows never mounts is reported");}
+  {auto f=fresh();f.flush=[](const fs::path& r){put(r/L"bootmgr","damaged");};const auto o=writeUsb(work,ok,root/L"logs",f.platform(),f.target,cancel,quiet);check(!o.ok&&contains(o.error,L"read back")&&contains(o.error,L"incomplete"),"a stick that reads back wrong is caught");}
+  {auto f=fresh();Stick tiny=ok;tiny.bytes=40ull<<20;f.disks={tiny};const auto o=writeUsb(work,tiny,root/L"logs",f.platform(),f.target,cancel,quiet);check(!o.ok&&!f.target.layouts&&contains(o.error,L"too small"),"a stick too small for the image is refused first");}
+  {const auto big=root/L"big";put(big/L"media"/L"sources"/L"boot.wim","");secure_launch::Handle h(CreateFileW((big/L"media"/L"sources"/L"boot.wim").c_str(),GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr));DWORD got=0;
    DeviceIoControl(h.value,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&got,nullptr);LARGE_INTEGER at{};at.QuadPart=LONGLONG(4ull<<30);SetFilePointerEx(h.value,at,nullptr,FILE_BEGIN);SetEndOfFile(h.value);h.reset();
-   auto f=fresh();const auto o=writeUsb(big,ok,root/L"logs",f.platform(),cancel,quiet);check(!o.ok&&f.calls.empty()&&contains(o.error,L"4 GB"),"a 4 GB image is refused before erasing (FAT32 limit)");}
+   auto f=fresh();const auto o=writeUsb(big,ok,root/L"logs",f.platform(),f.target,cancel,quiet);check(!o.ok&&!f.target.layouts&&contains(o.error,L"4 GB"),"a 4 GB image is refused before erasing (FAT32 limit)");}
   removeTree(root);}
  std::printf(failures?"\n%d FAILED\n":"\nALL PASS\n",failures);
  return failures?1:0;}

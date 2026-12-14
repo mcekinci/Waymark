@@ -93,6 +93,38 @@ int main(){
   const auto temps=viewRows(cpu,all,true,{L"CPU"});
   check(temps.size()==4&&temps[1].type==RowType::Sensor&&cpu.rows()[temps[1].index].name==L"Core 2 temperature","the temperatures-only view keeps plain rows");
   check(viewRows(cpu,[](const std::wstring& g){return g==L"Drive 0";},false,{}).size()==2,"a device filter keeps only its sections");
+  const auto shut=viewRows(cpu,all,false,{L"CPU"},{L"CPU"});
+  check(shut.size()==3&&shut[0].type==RowType::Header&&shut[1].type==RowType::Header&&shut[2].type==RowType::Sensor,"a folded device keeps only its header");
+
+  // Families: one colour per kind of reading, whatever the device.
+  const auto fam=[&](const wchar_t* g,const wchar_t* n){const auto* s=cpu.find(g,n);return s?family(*s):Family::Other;};
+  check(fam(L"CPU",L"Load (total)")==Family::Load&&fam(L"CPU",L"Core 1 clock")==Family::Clock&&fam(L"CPU",L"Core 2 temperature")==Family::Temperature&&
+        fam(L"Drive 0",L"Temperature")==Family::Temperature,"families by kind");
+  Board more;
+  more.update({r(L"Battery",L"Charge",Kind::Percent,80),r(L"Drive 0",L"Life used",Kind::Percent,3,LifeUsed),r(L"System",L"Memory in use",Kind::Bytes,8e9),
+               r(L"GPU · X",L"Power (of its limit)",Kind::Percent,40),r(L"CPU",L"Package power",Kind::Power,20),r(L"Drive 0",L"Read",Kind::Throughput,1e6),
+               r(L"Battery",L"Battery health",Kind::Percent,55,BatteryHealth),r(L"CPU",L"Package",Kind::Temperature,90,cpuLimit(100)),
+               r(L"CPU",L"Throttling for heat",Kind::Flag,1,Throttle),r(L"CPU",L"Load (total)",Kind::Load,30)});
+  const auto mf=[&](const wchar_t* g,const wchar_t* n){return family(*more.find(g,n));};
+  check(mf(L"Battery",L"Charge")==Family::Battery&&mf(L"Drive 0",L"Life used")==Family::Storage&&mf(L"System",L"Memory in use")==Family::Memory&&
+        mf(L"GPU · X",L"Power (of its limit)")==Family::Power&&mf(L"CPU",L"Package power")==Family::Power&&mf(L"Drive 0",L"Read")==Family::Storage,"families by device and name");
+
+  // Status words go with every colour past a limit.
+  const auto word=[&](const wchar_t* g,const wchar_t* n){return std::wstring(statusWord(*more.find(g,n)));};
+  check(word(L"Battery",L"Battery health")==L"Low"&&word(L"CPU",L"Package")==L"Warm"&&word(L"CPU",L"Throttling for heat")==L"Active"&&
+        word(L"CPU",L"Load (total)").empty(),"status words");
+
+  // Hybrid core labels.
+  const std::vector<unsigned char> hybrid{1,1,0,0,0},same{0,0};
+  check(coreType(hybrid,1)==L"P"&&coreType(hybrid,3)==L"E"&&coreType(hybrid,6).empty()&&coreType(hybrid,0).empty()&&coreType(same,1).empty()&&coreType({},1).empty(),
+        "P and E only on hybrid processors");
+
+  // Timeline series: three at most, no duplicates, the oldest gives way.
+  std::vector<SeriesKey> picked;
+  check(addSeries(picked,{L"CPU",L"A"})&&!addSeries(picked,{L"CPU",L"A"})&&addSeries(picked,{L"CPU",L"B"})&&addSeries(picked,{L"CPU",L"C"})&&
+        addSeries(picked,{L"CPU",L"D"})&&picked.size()==3&&picked.front().second==L"B"&&picked.back().second==L"D","timeline keeps three series");
+  check(scaleSlots({Kind::Load,Kind::Temperature,Kind::Load})==std::vector<int>({0,1,0})&&scaleSlots({Kind::Clock,Kind::Load,Kind::Power})==std::vector<int>({0,1,2}),
+        "one scale per kind: left, right, then the chip");
  }
  if(failures){std::printf("%d failure(s)\n",failures);return 1;}
  std::printf("waysense core: all passed\n");return 0;

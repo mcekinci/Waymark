@@ -113,8 +113,56 @@ public:
  int worst()const{int w=0;for(const auto& s:rows_)w=std::max(w,s.level());return w;}
 };
 
+// The colour family of a reading: the same family keeps one colour on tiles, rows and the timeline.
+enum class Family {Load,Clock,Temperature,Power,Memory,Battery,Storage,Other};
+inline Family family(const Series& s){
+ if(s.kind==Kind::Temperature)return Family::Temperature;
+ if(s.group.rfind(L"Battery",0)==0)return Family::Battery;
+ if(s.group.rfind(L"Drive",0)==0||s.kind==Kind::Throughput)return Family::Storage;
+ switch(s.kind){
+  case Kind::Clock:return Family::Clock;
+  case Kind::Load:return Family::Load;
+  case Kind::Power:case Kind::Rate:case Kind::Energy:case Kind::Voltage:return Family::Power;
+  case Kind::Bytes:return Family::Memory;
+  case Kind::Percent:return s.name.find(L"Power")!=std::wstring::npos?Family::Power:Family::Load;
+  default:return Family::Other;
+ }
+}
+// One word beside a reading past its limit, so the state is never shown by colour alone.
+inline const wchar_t* statusWord(const Series& s){
+ const int l=s.level();
+ if(l<2)return L"";
+ if(s.kind==Kind::Flag)return L"Active";
+ if(s.limit.low)return l==3?L"Low":L"Getting low";
+ if(s.kind==Kind::Temperature)return l==3?L"Hot":L"Warm";
+ return l==3?L"Over limit":L"High";
+}
+// "P" or "E" for core n (from 1) on a hybrid processor; empty when every core has the same efficiency class.
+// classes: one EfficiencyClass per physical core, in WaySense's core order (higher is faster).
+inline std::wstring coreType(const std::vector<unsigned char>& classes,int core){
+ if(classes.empty()||core<1||static_cast<std::size_t>(core)>classes.size())return {};
+ const auto [low,high]=std::minmax_element(classes.begin(),classes.end());
+ if(*low==*high)return {};
+ return classes[static_cast<std::size_t>(core-1)]==*high?L"P":L"E";
+}
+// The timeline's series: at most three, no duplicates; a fourth replaces the oldest.
+using SeriesKey=std::pair<std::wstring,std::wstring>;
+inline constexpr std::size_t TimelineSeries=3;
+inline bool addSeries(std::vector<SeriesKey>& picked,const SeriesKey& k){
+ if(std::find(picked.begin(),picked.end(),k)!=picked.end())return false;
+ if(picked.size()>=TimelineSeries)picked.erase(picked.begin());
+ picked.push_back(k);return true;
+}
+// Series of one kind share a scale. Each series gets its scale's place: 0 is labelled on the left, 1 on the right,
+// 2 in its legend chip.
+inline std::vector<int> scaleSlots(const std::vector<Kind>& kinds){
+ std::vector<Kind> seen;std::vector<int> slots;
+ for(auto k:kinds){auto it=std::find(seen.begin(),seen.end(),k);if(it==seen.end()){seen.push_back(k);it=seen.end()-1;}slots.push_back(static_cast<int>(it-seen.begin()));}
+ return slots;
+}
+
 // The list under the device tabs: a header per device, its sensors, then each core's load, clock and temperature combined
-// into one row, folded under "Cores (n)" unless that device's cores are open.
+// into one row, folded under "Cores (n)" unless that device's cores are open. A folded device shows only its header.
 enum class RowType {Header,Sensor,Cores,Core};
 inline constexpr std::size_t NoSeries=static_cast<std::size_t>(-1);
 struct ViewRow {RowType type=RowType::Sensor;std::size_t index=0;int core=0;std::size_t load=NoSeries,clock=NoSeries,temperature=NoSeries,cores=0;};
@@ -128,7 +176,7 @@ inline bool corePart(const std::wstring& name,int& core,int& part){
  part=rest==L" load"?0:rest==L" clock"?1:rest==L" temperature"?2:-1;
  return part>=0;
 }
-template<class Pick> std::vector<ViewRow> viewRows(const Board& b,Pick pickGroup,bool temperaturesOnly,const std::set<std::wstring>& openCores){
+template<class Pick> std::vector<ViewRow> viewRows(const Board& b,Pick pickGroup,bool temperaturesOnly,const std::set<std::wstring>& openCores,const std::set<std::wstring>& folded={}){
  std::vector<ViewRow> v;const auto& rows=b.rows();const auto& groups=b.groups();
  for(std::size_t g=0;g<groups.size();++g){
   if(!pickGroup(groups[g]))continue;
@@ -147,6 +195,7 @@ template<class Pick> std::vector<ViewRow> viewRows(const Board& b,Pick pickGroup
    if(openCores.count(groups[g]))for(const auto& c:cores)v.push_back(c.second);
   }
   if(v.size()==header+1)v.pop_back();
+  else if(folded.count(groups[g]))v.resize(header+1);
  }
  return v;
 }

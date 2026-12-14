@@ -18,12 +18,15 @@ struct Profile {
  std::vector<std::wstring> expectedNativeNames;
  std::wstring key;  // XML profile id
 };
+// One Burn-in sample for the run graph; values of 0 or less were not read.
+struct Point {float second=0,cpu=0,mhz=0,watts=0;bool held=false,loaded=false;};
 enum class RunState { Completed, Canceled, TimedOut, Unavailable, Failed };
 struct RunOutput {
  RunState state=RunState::Unavailable;
  DWORD processExit=ERROR_NOT_SUPPORTED;
  std::wstring detail,resultPath,logDirectory;
  std::vector<unsigned char> rawXml;
+ std::vector<struct Point> timeline; // Burn-in only: one point per sample
 };
 using Progress=std::function<void(const std::wstring&)>;
 // Reads current runtime/evidence availability; does not start diagnostics.

@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 #include <algorithm>
+#include <regex>
 #include <vector>
 #include "bench_log.hpp"
 #pragma comment(lib,"shell32.lib")
@@ -107,6 +108,17 @@ inline std::wstring redact(std::wstring_view text,const ProfileRoots& roots=prof
  }
  result.append(text.substr(copied));
  return result;
+}
+
+// A free-form label can contain an account name in any language. Share only a recognizable ticket reference.
+inline std::wstring ticketReference(std::wstring_view label){
+ static const std::wregex ticket(
+     LR"((?:^|[ \t])((?:[Tt][Ii][Cc][Kk][Ee][Tt][ \t:#-]+#?(?:[A-Za-z]{1,12}-?)?[0-9]+|#[0-9]+|(?:INC|REQ|RITM|SR|CASE|WO)-?[0-9]+))(?=$|[ \t,:;)]))");
+ static const std::wregex number(LR"(^([0-9]+)(?=$|[ \t,;]))");
+ std::match_results<std::wstring_view::const_iterator> match;
+ if(std::regex_search(label.begin(),label.end(),match,ticket)||
+    std::regex_search(label.begin(),label.end(),match,number))return match[1].str();
+ return {};
 }
 
 inline bool isLocal(const std::wstring& file,const std::wstring& root){

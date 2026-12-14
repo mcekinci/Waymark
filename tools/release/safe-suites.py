@@ -36,6 +36,7 @@ required_fixtures = (
     'atomic_bytes-tests.exe',
     'bootstrap_ui-tests.exe',
     'checksum_list-test.exe',
+    'production_report-test.exe',
     'clone_discovery_lock-tests.exe',
     'compact-bootstrap-tests.exe',
     'computer_location-test.exe',
@@ -69,6 +70,7 @@ required_fixtures = (
     'imaging_scroll_paint-tests.exe',
     'imaging_small_screen-tests.exe',
     'inspection_filter-test.exe',
+    'job_findings-tests.exe',
     'name_patterns-test.exe',
     'native_diagnostics-tests.exe',
     'native_layout-tests.exe',
@@ -197,15 +199,15 @@ pe_env = env.copy()
 pe_env.update(TEMP=str(scratch), TMP=str(scratch))
 count += 1
 try:
-    pe_fixture = subprocess.run([sys.executable, '-B', str(root / 'tests/test_pe_builder.py')],
+    pe_fixture = subprocess.run([sys.executable, '-B', str(root / 'tests/test_pe_payload.py')],
                                 cwd=root, env=pe_env, encoding='utf-8', errors='replace',
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
     pe_result = pe_fixture.returncode
-    (scratch / 'pe-builder-fixture.log').write_text(pe_fixture.stdout, encoding='utf-8')
+    (scratch / 'pe-payload-fixture.log').write_text(pe_fixture.stdout, encoding='utf-8')
 except subprocess.TimeoutExpired:
     pe_result = 'timeout'
 failed += pe_result != 0
-print(f'{arch} {"PASS" if pe_result == 0 else "FAIL"} pe-builder-fixture exit={pe_result}, expected=0', flush=True)
+print(f'{arch} {"PASS" if pe_result == 0 else "FAIL"} pe-payload-fixture exit={pe_result}, expected=0', flush=True)
 print(f'{arch} {count-failed}/{count} fixture invocations met expectations', flush=True)
 sys.exit(bool(failed))
 

@@ -1,6 +1,6 @@
 #pragma once
-// Waymark PE Builder: inputs and their checks. Ported from tools/pe/build_waymark_pe.py; the kit layout
-// (payload.json and payload\ beside the builder) and the PawnIO pins are the same.
+// Waymark PE Builder: inputs and their checks. The builder ships inside Waymark (Apps\Support\X64) and takes the PE
+// files from the Waymark folder it runs in, checked against WaymarkPE-payload.json written at release staging.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -34,6 +34,9 @@ inline const std::vector<std::pair<std::wstring,std::string>>& pawnioPins(){stat
  {L"Apps/Legacy/X64/PawnIO/PawnIO_setup.exe","1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032"},
  {L"Apps/Legacy/X64/PawnIO/IntelMSR.bin","30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12"},
  {L"Apps/Legacy/X64/PawnIO/AMDFamily17.bin","dae74615761b78bdf064dfb3e136252ddcc6fc727d88f14738d0e5800d427a91"},
+ {L"Apps/Legacy/X64/PawnIO/LpcIO.bin","b3896a1cab0d808fca31fe2ebcae045d59dac690da87b17c858bb8da357eb45e"},
+ {L"Apps/Legacy/X64/PawnIO/SmbusI801.bin","a0f7d066e7efda28c0e754c1f52dbd8dc280d388ba8575b514a80cb67490530c"},
+ {L"Apps/Legacy/X64/PawnIO/SmbusPIIX4.bin","91f9b4b1c39e3d399ce48477a89d8f6bd3e58a2241064a4daec3a1513dff56e5"},
  {L"Apps/Legacy/X64/PawnIO/COPYING-modules.txt","1e7e6bae5a5bde32f1ae5a7c37a082d1ab03cf89354f7f936ac40be9e39a6531"},
  {L"Apps/Legacy/X64/PawnIO/COPYING-driver.txt","dd3ce02338c3a48abb6ba59b48809f7108a8bd242cb0cc8be90daafa30707c28"}};return v;}
 inline const std::string* pawnioPin(const std::wstring& name){for(auto& p:pawnioPins())if(p.first==name)return &p.second;return nullptr;}
@@ -47,7 +50,7 @@ inline bool isFolder(const fs::path& p){const DWORD a=attributes(p);return a!=IN
 inline std::string fileSha256(const fs::path& p){secure_launch::Handle h(CreateFileW(p.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr));return h?narrow(secure_launch::sha256(h.value)):std::string{};}
 inline bool validVersion(const std::string& v){return std::regex_match(v,std::regex("[0-9]+(\\.[0-9]+){2,3}"));}
 
-// ---- Payload: payload.json and payload\ beside the builder ----
+// ---- Payload: the PE files inside this Waymark, listed with their SHA-256 in WaymarkPE-payload.json ----
 struct Manifest {std::string version;std::vector<std::pair<std::wstring,std::string>> files;};
 inline bool parseManifest(const std::string& text,Manifest& m,std::wstring& error){
  m={};Json json(text);bool filesSeen=false;
@@ -65,25 +68,61 @@ inline bool parseManifest(const std::string& text,Manifest& m,std::wstring& erro
  for(auto& name:requiredFiles())if(std::none_of(m.files.begin(),m.files.end(),[&](auto& f){return f.first==name;})){error=L"The PE payload is missing a required file: "+name;return false;}
  return true;}
 inline bool hasPawnio(const Manifest& m){return std::all_of(pawnioPins().begin(),pawnioPins().end(),[&](auto& pin){return std::any_of(m.files.begin(),m.files.end(),[&](auto& f){return f.first==pin.first;});});}
-struct PayloadFile {std::wstring name;fs::path path;std::string sha256;};
+struct PayloadFile {std::wstring name;fs::path path;std::string sha256;ULONGLONG catalogOffset=0;};
 struct Payload {std::string version;std::vector<PayloadFile> files;};
-inline bool readManifest(const fs::path& kit,Manifest& m,std::wstring& error){
- const auto text=network_catalog::readBounded(kit/L"payload.json",1024*1024);
- if(text.empty()){error=L"payload.json was not found beside the PE Builder. Extract the whole PE Builder ZIP and keep its files together.";return false;}
+// kit is the Waymark folder that holds Apps\; the builder runs from kit\Apps\Support\X64.
+inline const wchar_t* manifestName(){return L"Apps\\Support\\X64\\WaymarkPE-payload.json";}
+inline fs::path kitFromBuilder(const fs::path& folder){return folder.parent_path().parent_path().parent_path();}
+// The PE starts the hub under two names; both are the one hub program in the runtime.
+inline std::wstring sourceOf(const std::wstring& name){return name==L"WaymarkPE.exe"||name==L"Waymark-PE-x64.exe"?L"Apps\\Support\\X64\\WaymarkPE.exe":name;}
+// Release staging sets this pin before the launch catalog hashes the Builder.
+inline const volatile char manifestPin[]="WAYMARK-PE-MANIFEST-SHA256\n"
+ "0000000000000000000000000000000000000000000000000000000000000000";
+inline std::string manifestSha256(){
+ std::string hash(64,'0');
+ for(size_t i=0;i<hash.size();++i)hash[i]=manifestPin[sizeof(manifestPin)-65+i];
+ return hash;}
+inline bool readManifest(const fs::path& kit,Manifest& m,std::wstring& error,const std::string& expected=manifestSha256()){
+ auto text=network_catalog::readBounded(kit/manifestName(),1024*1024);
+ if(text.empty()){error=L"The Waymark PE file list was not found. Start the PE Builder from Waymark, or reinstall Waymark.";return false;}
+ BCRYPT_ALG_HANDLE algorithm{};
+ BYTE digest[32];
+ const bool opened=BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0;
+ const bool hashed=opened&&BCryptHash(algorithm,nullptr,0,reinterpret_cast<BYTE*>(text.data()),static_cast<ULONG>(text.size()),digest,sizeof(digest))>=0;
+ if(opened)BCryptCloseAlgorithmProvider(algorithm,0);
+ std::string actual;
+ if(hashed)for(BYTE b:digest){actual+="0123456789abcdef"[b>>4];actual+="0123456789abcdef"[b&15];}
+ if(actual.empty()||actual!=expected){
+  error=L"The Waymark PE manifest could not be verified. Re-extract Waymark or reinstall it from a trusted copy.";return false;}
  return parseManifest(text,m,error);}
+// The launch catalog is sealed after the manifest. Check the reserved bytes against the Builder's own catalog.
+inline std::string payloadSha256(const fs::path& path,ULONGLONG offset){
+ if(!offset)return fileSha256(path);
+ secure_launch::Handle file(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr));
+ LARGE_INTEGER at{};at.QuadPart=static_cast<LONGLONG>(offset);
+ std::string actual(checked_tools::catalogSize,'\0');DWORD read=0;
+ if(!file||!SetFilePointerEx(file.value,at,nullptr,FILE_BEGIN)||
+    !ReadFile(file.value,actual.data(),checked_tools::catalogSize,&read,nullptr)||
+    read!=checked_tools::catalogSize||actual!=checked_tools::catalogBytes())return {};
+ return narrow(secure_launch::sha256(file.value,offset,checked_tools::catalogSize));}
 // Hash every payload file against the manifest; PawnIO files are included only when asked for and must also match the pins.
-inline bool verifyPayload(const fs::path& kit,bool pawnio,Payload& out,std::wstring& error){
- Manifest m;if(!readManifest(kit,m,error))return false;
- if(pawnio&&!hasPawnio(m)){error=L"This PE Builder kit has no PawnIO files. Turn off CPU temperatures or use a kit that includes them.";return false;}
+inline bool verifyPayload(const fs::path& kit,bool pawnio,Payload& out,std::wstring& error,const std::string& expected=manifestSha256()){
+ Manifest m;if(!readManifest(kit,m,error,expected))return false;
+ std::vector<checked_tools::Entry> entries;
+ checked_tools::readCatalog(checked_tools::catalogBytes(),entries);
+ if(pawnio&&!hasPawnio(m)){error=L"This Waymark has no PawnIO files. Turn off CPU temperatures.";return false;}
  out={m.version,{}};
  for(auto& f:m.files){
   const auto pin=pawnioPin(f.first);
   if(pin&&!pawnio)continue;
   auto relative=f.first;std::replace(relative.begin(),relative.end(),L'/',L'\\');
-  const auto path=kit/L"payload"/relative;
+  const auto source=sourceOf(relative);
+  const auto path=kit/source;
+  const auto entry=std::find_if(entries.begin(),entries.end(),[&](const auto& e){return e.name==source;});
+  const auto offset=entry==entries.end()?0:entry->offset;
   if(!isFile(path)){error=L"Missing PE payload file: "+f.first;return false;}
-  if(fileSha256(path)!=f.second||(pin&&*pin!=f.second)){error=L"SHA-256 does not match for PE payload file: "+f.first;return false;}
-  out.files.push_back({relative,path,f.second});}
+  if(payloadSha256(path,offset)!=f.second||(pin&&*pin!=f.second)){error=L"SHA-256 does not match for PE payload file: "+f.first;return false;}
+  out.files.push_back({relative,path,f.second,offset});}
  return true;}
 
 // ---- WIM metadata (Windows Imaging API, read only) ----
@@ -274,10 +313,10 @@ template<class Signed=decltype(&infSigned)> inline DriverFolder inspectDrivers(c
  if(!accepted.empty()&&recurse&&accepted.size()==out.infs)out.inputs.push_back({folder,true});
  else for(auto& p:accepted)out.inputs.push_back({p,false});
  return out;}
-// Completed WayNet Catalog packages: Local AppData, the portable copy that started the builder, and Waymark-Data beside the kit.
-inline std::vector<fs::path> catalogPackages(const fs::path& kit){
- std::vector<fs::path> roots{network_catalog::localData(),network_catalog::portableData()};
- if(!kit.empty()){roots.push_back(kit/L"Waymark-Data");roots.push_back(kit.parent_path()/L"Waymark-Data");}
+// Completed WayNet Catalog packages: where WayNet saves them, Local AppData and Waymark-Data beside the Waymark that started
+// the builder (WAYMARK_OWNER_EXE, set by the portable launchers).
+inline std::vector<fs::path> catalogPackages(){
+ const std::vector<fs::path> roots{network_catalog::portableData(),network_catalog::localData()};
  std::vector<fs::path> found;
  for(auto& data:roots){
   if(data.empty())continue;const auto folder=network_catalog::packRoot(data)/L"X64";
@@ -298,6 +337,14 @@ inline fs::path localFolder(std::initializer_list<const wchar_t*> parts,std::wst
  std::vector<fs::path> chain{folder};for(auto p:parts){folder/=p;chain.push_back(folder);}
  for(auto& p:chain){CreateDirectoryW(p.c_str(),nullptr);if(!isFolder(p)){error=L"Waymark could not use "+p.wstring()+L" (missing or redirected).";return {};}}
  return folder;}
+// A driver folder the technician picked: a WayNet pack elsewhere or their own drivers, with the same checks as a found pack.
+template<class Signed=decltype(&infSigned)> inline bool pickedDrivers(const fs::path& folder,DriverFolder& out,std::wstring& error,Signed isSigned=&infSigned){
+ out={folder};if(!isFolder(folder)){error=L"This folder is a link or is not available. Choose the real folder.";return false;}
+ out=inspectDrivers(folder,isSigned);if(out.inputs.empty()){error=L"No signed x64 network drivers in this folder.";return false;}
+ return true;}
+// The last picked folder, kept in %LOCALAPPDATA%\Waymark\PEBuilder (rememberDrivers).
+inline fs::path rememberedDrivers(){const auto local=network_catalog::localData();if(local.empty())return {};
+ const auto text=network_catalog::readBounded(local/L"PEBuilder"/L"driver-folder.txt",64*1024);return text.empty()?fs::path{}:fs::path(widen(text));}
 inline ULONGLONG freeBytes(const fs::path& p){ULARGE_INTEGER free{};return GetDiskFreeSpaceExW(p.c_str(),&free,nullptr,nullptr)?free.QuadPart:0;}
 inline constexpr ULONGLONG workSpace=8ull<<30;
 inline std::wstring isoName(const std::string& version){return L"Waymark-PE-"+widen(version)+L"-x64.iso";}

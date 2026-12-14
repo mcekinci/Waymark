@@ -12,13 +12,15 @@ static BOOL WINAPI fixtureSetFileInfo(HANDLE,FILE_INFO_BY_HANDLE_CLASS,LPVOID,DW
 #undef SetFileInformationByHandle
 #undef WriteFile
 #include <cstdio>
+#include <cstdlib>
 using namespace fixes;
 static int failures=0,checks=0;
 #define CHECK(c) do{++checks;if(!(c)){++failures;std::printf("FAIL line %d: %s\n",__LINE__,#c);}}while(0)
 static std::wstring captured;
 static void capture(std::initializer_list<std::wstring> f){captured+=bench_log::line(f)+L"\n";}
 static bool has(const std::wstring&text,const wchar_t*part){return text.find(part)!=std::wstring::npos;}
-static void fresh(){fake::reset();captured.clear();logLine=capture;accountName=[]{return std::wstring(L"Test User");};}
+static std::vector<job_findings::Finding> saved;
+static void fresh(){fake::reset();captured.clear();logLine=capture;saved.clear();job_findings::recorder=[](job_findings::Finding& f){saved.push_back(f);return job_findings::Saved::Stored;};accountName=[]{return std::wstring(L"Test User");};}
 static const Fix*find(unsigned id){for(auto&f:catalog())if(f.id==id)return &f;return nullptr;}
 static DWORD regDword(const wchar_t*key,const wchar_t*name){auto&v=fake::keys()[key][name];DWORD d=0;if(v.bytes.size()==4)memcpy(&d,v.bytes.data(),4);return d;}
 
@@ -42,13 +44,15 @@ static void runJournalsBeforeChange(){fresh();fake::keys()[L"HKCU\\T"][L"v"]=fak
  Fix f{9003,L"One",L"",{{StepKind::RegistrySet,L"HKCU\\T",L"v",1}}};std::vector<journal::Entry> session;
  const auto o=run(f,session);
  CHECK(o.ok&&o.stepsRun==1&&regDword(L"HKCU\\T",L"v")==1);CHECK(journal::undoable(session)==1);
+ CHECK(saved.size()==1&&saved[0].tool==L"WayFix"&&saved[0].outcome==L"done"&&saved[0].severity==L"info"&&saved[0].summary==L"One: done.");
  CHECK(journal::undo(session[0])==0);CHECK(regDword(L"HKCU\\T",L"v")==0);CHECK(journal::undoable(session)==0);}
 
 static void failureStopsAndUndoesOnlyRun(){fresh();
  fake::keys()[L"HKCU\\T"][L"a"]=fake::dword(7);fake::keys()[L"HKCU\\T"][L"b"]=fake::dword(5);fake::keys()[L"HKCU\\T"][L"c"]=fake::dword(3);
  Fix f{9004,L"Three",L"",{{StepKind::RegistrySet,L"HKCU\\T",L"a",1},{StepKind::RegistrySet,L"HKCU\\T",L"b",1},{StepKind::RegistrySet,L"HKCU\\T",L"c",1}}};
  fake::failAt()=2;std::vector<journal::Entry> session;const auto o=run(f,session);
- CHECK(!o.ok&&o.stepsRun==1&&o.error!=0&&has(o.failedStep,L"b"));CHECK(regDword(L"HKCU\\T",L"c")==3&&regDword(L"HKCU\\T",L"b")==5&&regDword(L"HKCU\\T",L"a")==1);CHECK(session.size()==1);
+ CHECK(!o.ok&&o.stepsRun==1&&o.error!=0&&has(o.failedStep,L"b"));
+ CHECK(saved.size()==1&&saved[0].outcome==L"failed"&&saved[0].severity==L"problem"&&has(saved[0].summary,L"Three: failed at "));CHECK(regDword(L"HKCU\\T",L"c")==3&&regDword(L"HKCU\\T",L"b")==5&&regDword(L"HKCU\\T",L"a")==1);CHECK(session.size()==1);
  for(auto it=session.rbegin();it!=session.rend();++it)journal::undo(*it);
  CHECK(regDword(L"HKCU\\T",L"a")==7&&regDword(L"HKCU\\T",L"b")==5&&regDword(L"HKCU\\T",L"c")==3);}
 
@@ -267,7 +271,7 @@ static void seedService(const wchar_t*name){fake::keys()[SVC+name][L"Start"]=fak
 static void filterScanFindsInvalid(){fresh();seedService(L"volsnap");seedService(L"fvevol");
  seedClass(L"{A}",L"UpperFilters",{L"fvevol",L"GoneDriver",L"volsnap"});seedClass(L"{B}",L"LowerFilters",{L"volsnap"});
  const auto steps=filterSteps();CHECK(steps.size()==1);if(steps.size()!=1)return;auto&s=steps[0];
- CHECK(s.kind==StepKind::RegistrySet&&s.target==CLS+L"{A}"&&s.value==L"UpperFilters"&&s.regType==REG_MULTI_SZ&&s.extra==L"fvevol|volsnap");
+ CHECK(s.kind==StepKind::RegistrySet&&s.target==CLS+L"{A}"&&s.value==L"UpperFilters"&&s.regType==REG_MULTI_SZ&&multiSzNames(stepVal(s))==std::vector<std::wstring>({L"fvevol",L"volsnap"}));
  const auto*f=findP(9006);CHECK(f&&f->steps.size()==1&&runnable(*f)&&has(review({f}),L"UpperFilters = fvevol, volsnap (now: fvevol, GoneDriver, volsnap)"));
  std::vector<journal::Entry> session;const auto o=run(*f,session);auto names=multiSzNames(fake::keys()[CLS+L"{A}"][L"UpperFilters"]);
  CHECK(o.ok&&names.size()==2&&names[0]==L"fvevol"&&names[1]==L"volsnap"&&journal::undo(session[0])==0);names=multiSzNames(fake::keys()[CLS+L"{A}"][L"UpperFilters"]);CHECK(names.size()==3&&names[1]==L"GoneDriver");
@@ -325,8 +329,9 @@ static void spoolerCleanupStopsDeletesStarts(){fresh();const auto dir=sysPath(L"
  fresh();fake::serviceStates()[L"Spooler"]=SERVICE_RUNNING;fake::hangingServices().insert(L"Spooler");fake::files()[dir+L"\\1.spl"]="x";session.clear();
  CHECK(!run(*f,session).ok&&fake::files().count(dir+L"\\1.spl")==1);}
 
-static void restartNeededFlagged(){fresh();for(unsigned id:{9014u,9015u,9016u}){auto f=findP(id);CHECK(f&&f->restartNeeded);}
- for(auto&f:catalog())if(f.id!=9014&&f.id!=9015&&f.id!=9016)CHECK(!f.restartNeeded);}
+static void restartNeededFlagged(){fresh();const std::set<unsigned> restart{9014u,9015u,9016u,kSafeModeFix,kCheckDiskFix,9027u,9037u,kProfileFix,9040u};
+ for(unsigned id:restart){auto f=findP(id);CHECK(f&&f->restartNeeded);}
+ for(auto&f:catalog())if(!restart.count(f.id))CHECK(!f.restartNeeded);}
 
 static void noLeaveOutItems(){fresh();seedService(L"x");seedClass(L"{A}",L"UpperFilters",{L"Gone"});
  const wchar_t*banned[]={L"regsvr32",L"everyoneincludesanonymous",L"remotecomputer\\namespace",L"senetworklogonright",L"{4d36e96a",L"{4d36e972",L".reg"};
@@ -532,8 +537,8 @@ static void startThatStaysStoppedFails(){fresh();ULONGLONG clock=0;DWORD state=S
 
 // Command steps name the executable by full path under the Windows folder (mapped to the real System32 on 32-bit builds), never a bare name.
 static void commandsUseFullPaths(){fresh();size_t n=0;
- for(auto&f:catalog())for(auto&s:f.steps)if(s.kind==StepKind::Command){++n;CHECK(s.target.rfind(L"\"%SystemRoot%\\System32\\",0)==0);}
- CHECK(n==10);const auto*f=findP(9014);std::vector<journal::Entry> ses;CHECK(run(*f,ses).ok&&fake::commands().size()==3);
+ for(auto&f:catalog())for(auto&s:f.steps)if(s.kind==StepKind::Command||s.kind==StepKind::StoreRegister){++n;CHECK(s.target.rfind(L"\"%SystemRoot%\\System32\\",0)==0);}
+ CHECK(n==20);const auto*f=findP(9014);std::vector<journal::Entry> ses;CHECK(run(*f,ses).ok&&fake::commands().size()==3);
  for(auto&c:fake::commands())CHECK(c.rfind(L"\"C:\\Windows\\",0)==0&&(c.find(L"\\System32\\")!=std::wstring::npos||c.find(L"\\Sysnative\\")!=std::wstring::npos)&&c.find(L"%")==std::wstring::npos);
  CHECK(has(review({f}),L"Run: \"C:\\Windows\\System32\\netsh.exe\" int ip reset"));}
 
@@ -594,7 +599,493 @@ static void undoRefusesChangedRegistryValue(){fresh();
  fake::keys()[key][name]=dwordVal(7);
  CHECK(journal::undo(session[0])==0&&regDword(key,name)==4);
 }
-int main(){successiveFileUndo();fileUndoOnScratch();guardedFilePublication();undoRefusesChangedRegistryValue();desktopFollowsKnownFolder();associationsKeepUserChoice();commandFailureKeepsOutput();attributeContainmentUsesNormalizedBoundaries();attributeParentSwapIsRefused();undoBackupLivesInMemory();expandIsStrict();attributeWalkRefusesRedirectedRoot();startThatStaysStoppedFails();commandsUseFullPaths();userFoldersIgnoreEnvironment();nativePathNeedsLeftBoundary();pendingServiceIsPolled();reviewWarnsOfRunningDependents();reviewSaysMissingHostsCopyIsSkipped();windowsFolderIgnoresEnvironment();ffsRowsMatchChecklist();combinationsConcatenate();filterScanFindsInvalid();filterScanIgnoresCaseAndAutocheck();noInvalidFiltersCannotRun();hostsResetBacksUpThenWrites();renameTwiceUsesNextFreeName();hostsBackupNeverOverwritten();hostsResetWithNoHostsFile();spoolerCleanupStopsDeletesStarts();restartNeededFlagged();noLeaveOutItems();
+
+// ---- Saved Undo (0.9.9 phase A): records, the store, Undo after closing, the job log ----
+using wayfix_undo::Run;using wayfix_undo::Change;using wayfix_undo::Kind;using wayfix_undo::State;
+static std::wstring scratchFolder(){
+ wchar_t temp[MAX_PATH]{};
+ const DWORD length=GetTempPathW(_countof(temp),temp);
+ const auto id=job_findings::detail::newId();
+ // Leave room for the run folder and the atomic-save suffix under workspace-local TEMP.
+ const std::wstring folder=std::wstring(temp)+L"wf-"+id;
+ if(!length||length>=_countof(temp)||id.empty()||!CreateDirectoryW(folder.c_str(),nullptr)){
+  std::fprintf(stderr,"FAIL: could not create WayFix Undo scratch directory\n");
+  std::exit(EXIT_FAILURE);
+ }
+ return folder;
+}
+static void removeTree(const std::wstring&d){WIN32_FIND_DATAW f{};HANDLE h=FindFirstFileW((d+L"\\*").c_str(),&f);if(h!=INVALID_HANDLE_VALUE){do{const std::wstring n=f.cFileName;if(n==L"."||n==L"..")continue;
+ const auto p=d+L"\\"+n;if(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)removeTree(p);else DeleteFileW(p.c_str());}while(FindNextFileW(h,&f));FindClose(h);}RemoveDirectoryW(d.c_str());}
+static std::shared_ptr<Run> newRunFor(std::uint64_t ms=job_findings::detail::nowMs()){auto r=std::make_shared<Run>();r->id=job_findings::detail::newId();r->createdMs=ms;return r;}
+static void recordsRoundTrip(){
+ auto r=newRunFor();r->pe=true;r->from=std::wstring(32,L'a');
+ wayfix_undo::FixRun f;f.id=9008;f.name=L"Hosts File Reset";f.check=L"Worth a look.\tTabs % and\r\nnew lines";f.ran=f.ok=f.restart=true;f.result=L"done, 2 steps";f.notes={L"skipped (protected): BFE"};r->fixes.push_back(f);
+ auto reg=std::make_shared<Change>();reg->fix=9008;reg->kind=Kind::Registry;reg->what=L"Set HKCU\\T\\v = 1";reg->target=L"HKCU\\T";reg->name=L"v%\t";reg->before={true,REG_DWORD,std::string("\0\1\2\3",4)};reg->after={true,REG_SZ,"x"};r->changes.push_back(reg);
+ auto del=std::make_shared<Change>();del->kind=Kind::RegistryDeleted;del->state=State::Pending;del->target=L"HKCU\\D";del->values={{L"a",{true,REG_DWORD,"1234"}},{L"",{true,REG_SZ,""}}};r->changes.push_back(del);
+ auto at=std::make_shared<Change>();at->kind=Kind::Attributes;at->other=L"C:\\Users";at->items={{L"C:" L"\\Users\\x",2},{L"C:" L"\\Users\\y",6}};at->state=State::Undone;at->note=L"left as it is";r->changes.push_back(at);
+ auto fc=std::make_shared<Change>();fc->kind=Kind::File;fc->target=L"C:\\hosts";fc->file=std::make_shared<FileChange>();fc->file->existed=true;fc->file->version.nFileIndexLow=7;fc->file->version.dwVolumeSerialNumber=99;fc->file->beforeVersion.nFileIndexHigh=3;
+ fc->file->metadata.LastWriteTime.QuadPart=123456789;fc->file->metadata.FileAttributes=0x20;r->changes.push_back(fc);
+ Run back;CHECK(wayfix_undo::parse(wayfix_undo::serialise(*r),back));
+ CHECK(back.id==r->id&&back.createdMs==r->createdMs&&back.pe&&back.from==r->from&&!back.damaged);
+ CHECK(back.fixes.size()==1&&back.fixes[0].check==f.check&&back.fixes[0].restart&&back.fixes[0].notes==f.notes&&back.fixes[0].result==f.result);
+ CHECK(back.changes.size()==4&&back.changes[0]->name==L"v%\t"&&back.changes[0]->before.bytes==reg->before.bytes&&back.changes[0]->after.type==REG_SZ&&back.changes[0]->fix==9008);
+ CHECK(back.changes[1]->state==State::Pending&&back.changes[1]->values.size()==2&&back.changes[1]->values[0].second.bytes=="1234"&&back.changes[1]->values[1].second.present);
+ CHECK(back.changes[2]->state==State::Undone&&back.changes[2]->items.size()==2&&back.changes[2]->items[1].second==6&&back.changes[2]->note==L"left as it is");
+ CHECK(back.changes[3]->file&&back.changes[3]->file->version.nFileIndexLow==7&&back.changes[3]->file->version.dwVolumeSerialNumber==99&&back.changes[3]->file->beforeVersion.nFileIndexHigh==3&&back.changes[3]->file->metadata.LastWriteTime.QuadPart==123456789&&back.changes[3]->file->existed);
+ // A line it does not understand: still listed, never undone. Not a WayFix run at all: refused.
+ Run bad;CHECK(wayfix_undo::parse(wayfix_undo::serialise(*r)+"change\tbroken\n",bad)&&bad.damaged&&!wayfix_undo::undoable(bad));
+ CHECK(!wayfix_undo::parse("something else\n",bad)&&!wayfix_undo::parse("",bad));
+ Run noFile;CHECK(wayfix_undo::parse("WayFix undo 1\nrun\t"+job_findings::detail::utf8(r->id)+"\t1\t0\t\nchange\t1\tfile\tdone\tw\tC:\\x\t\t\t0\t0\t-\t-\t\n",noFile)&&noFile.damaged);}
+// Apply with a Saver, close (the session is gone), read the run back and undo it: the value comes back.
+static void undoAfterClosing(){fresh();fake::keys()[L"HKCU\\T"][L"v"]=fake::dword(0);fake::services()[L"Spooler"]=4;
+ wayfix_undo::Store store;store.clear();auto r=newRunFor();r->from=std::wstring(32,L'b');Saver sv{r,store};
+ Fix f{9100,L"Saved",L"",{{StepKind::RegistrySet,L"HKCU\\T",L"v",1},{StepKind::ServiceStartType,L"Spooler",L"",2},{StepKind::Command,L"cmd /c ver"}}};sv.link=9100;
+ {std::vector<journal::Entry> session;CHECK(run(f,session,0,&sv).ok&&session.size()==3);}
+ CHECK(r->changes.size()==3&&r->changes[0]->state==State::Done&&r->changes[2]->kind==Kind::Permanent&&r->fixes.size()==1&&r->fixes[0].ran&&r->fixes[0].ok&&!sv.failed);
+ CHECK(saved.size()==1&&saved[0].related.size()==1&&saved[0].related[0]==r->from); // the repair finding links the WayLog finding
+ {Fix other{9105,L"Other",L"",{{StepKind::Command,L"cmd /c ver"}}};std::vector<journal::Entry> s;run(other,s,0,&sv);CHECK(saved.size()==2&&saved[1].related.empty());} // another fix in the same window does not
+ const auto runs=savedRuns(store);CHECK(runs.size()==1&&runs[0]==r&&wayfix_undo::open(*r)==2);
+ auto entries=entriesFor(runs[0],store);size_t failed=0;for(size_t i=entries.size();i-->0;)failed+=journal::undo(entries[i]);
+ CHECK(failed==0&&regDword(L"HKCU\\T",L"v")==0&&fake::services()[L"Spooler"]==4&&wayfix_undo::open(*r)==0&&r->changes[0]->state==State::Undone);
+ entries=entriesFor(r,store);CHECK(entries.empty());failed=0;for(size_t i=entries.size();i-->0;)failed+=journal::undo(entries[i]);CHECK(failed==0&&regDword(L"HKCU\\T",L"v")==0); // undone twice: nothing happens
+ const auto log=wayfix_undo::logText(*r);CHECK(has(log,L"Saved: done, 3 steps")&&has(log,L"(undone)")&&has(log,L"Run: cmd /c ver (cannot be undone)")&&has(log,L"Restart:     not needed"));
+ store.clear();}
+// A later Undo never writes over a value someone changed after WayFix: it is left, and the log says why.
+static void undoRefusesLaterChange(){fresh();fake::keys()[L"HKCU\\T"][L"v"]=fake::dword(0);fake::services()[L"Spooler"]=4;
+ wayfix_undo::Store store;store.clear();auto r=newRunFor();Saver sv{r,store};
+ Fix f{9101,L"Later",L"",{{StepKind::RegistrySet,L"HKCU\\T",L"v",1},{StepKind::ServiceStartType,L"Spooler",L"",2}}};
+ {std::vector<journal::Entry> session;CHECK(run(f,session,0,&sv).ok);}
+ fake::keys()[L"HKCU\\T"][L"v"]=fake::dword(5);fake::services()[L"Spooler"]=3;
+ auto entries=entriesFor(r,store);size_t failed=0;for(size_t i=entries.size();i-->0;)failed+=journal::undo(entries[i]);
+ CHECK(failed==2&&regDword(L"HKCU\\T",L"v")==5&&fake::services()[L"Spooler"]==3&&wayfix_undo::open(*r)==2);
+ CHECK(has(wayfix_undo::logText(*r),L"the value changed after WayFix set it")&&has(wayfix_undo::logText(*r),L"the start type changed after WayFix set it"));
+ store.clear();}
+// A value recreated after Apply must survive Undo, with the conflict saved in the log.
+static void undoRefusesRecreatedValue(){fresh();wayfix_undo::Store store;store.clear();
+ auto r=newRunFor();Saver sv{r,store};const std::wstring key=L"HKCU\\T";
+ fake::keys()[key][L"ProxyServer"]=fake::dword(1);
+ Fix f{9106,L"Delete proxy",L"",{{StepKind::RegistryDelete,key,L"ProxyServer"}}};
+ std::vector<journal::Entry> entries;CHECK(run(f,entries,0,&sv).ok&&fake::keys()[key].empty());
+ fake::keys()[key][L"ProxyServer"]=fake::dword(2);
+ CHECK(journal::undo(entries[0])==1&&regDword(key.c_str(),L"ProxyServer")==2);
+ CHECK(has(wayfix_undo::logText(*r),L"the value was recreated"));
+ store.clear();}
+// The record is written before the change. A change that failed leaves no record; one read back still pending is kept
+// only if the change is there.
+static void pendingRecords(){fresh();fake::keys()[L"HKCU\\T"][L"v"]=fake::dword(0);
+ wayfix_undo::Store store;store.clear();auto r=newRunFor();Saver sv{r,store};
+ Fix f{9102,L"Fails",L"",{{StepKind::RegistrySet,L"HKCU\\T",L"v",1}}};fake::failAt()=1;
+ {std::vector<journal::Entry> session;CHECK(!run(f,session,0,&sv).ok&&session.empty());}
+ CHECK(r->changes.empty()&&r->fixes.size()==1&&!r->fixes[0].ok&&has(r->fixes[0].result,L"stopped at"));
+ auto made=std::make_shared<Change>();made->kind=Kind::Registry;made->state=State::Pending;made->target=L"HKCU\\T";made->name=L"v";made->before=stored(fake::dword(0));made->after=stored(fake::dword(7));
+ auto lost=std::make_shared<Change>(*made);lost->after=stored(fake::dword(8));fake::keys()[L"HKCU\\T"][L"v"]=fake::dword(7);
+ r->changes={made,lost};store.save(r);
+ const auto runs=savedRuns(store);CHECK(runs.size()==1&&r->changes.size()==1&&r->changes[0]==made&&made->state==State::Done);
+ // The other kinds: kept when the change is there, dropped when it is not.
+ auto pending=[](Kind k){auto c=std::make_shared<Change>();c->kind=k;c->state=State::Pending;return c;};
+ fake::keys()[L"HKCU\\D"][L"kept"]=fake::dword(1);
+ auto delGone=pending(Kind::RegistryDeleted);delGone->target=L"HKCU\\D";delGone->values={{L"gone",stored(fake::dword(1))}};
+ auto delKept=pending(Kind::RegistryDeleted);delKept->target=L"HKCU\\D";delKept->values={{L"kept",stored(fake::dword(1))}};
+ fake::services()[L"Spooler"]=2;auto svcSet=pending(Kind::ServiceStart);svcSet->target=L"Spooler";svcSet->newNumber=2;auto svcNot=pending(Kind::ServiceStart);svcNot->target=L"Spooler";svcNot->newNumber=4;
+ fake::files()[L"C:\\Fake\\old\\data.txt"]="x";
+ auto moved=pending(Kind::Rename);moved->target=L"C:\\Fake\\a";moved->other=L"C:\\Fake\\old";
+ CHECK(!settle(*moved)); // a path alone cannot identify the saved directory
+ CHECK(fake::directoryVersion(moved->other,moved->directory)==0);
+ auto notMoved=*moved;notMoved.other=L"C:\\Fake\\b";
+ CHECK(settle(*delGone)&&!settle(*delKept)&&settle(*svcSet)&&!settle(*svcNot));
+ CHECK(settle(*moved)&&!settle(notMoved));
+ ++fake::fileIdentities()[moved->other];
+ CHECK(!settle(*moved));
+ store.clear();}
+// Two runs wrote the same file; after a restart each is read back from disk as a new object. Undoing the newer one
+// hands the restored file to the older record, so the older run can still put the original back.
+static void fileUndoAcrossSavedRuns(){fresh();const std::wstring hosts=L"C:\\Fake\\hosts"; // not under System32, which a 32-bit build redirects
+ wayfix_undo::adminOnly=false;fake::files()[hosts]="original";
+ const auto folder=scratchFolder();const wayfix_undo::Store store(folder+L"\\WayFix\\Undo");
+ Fix one{9103,L"First",L"",{{StepKind::FileOp,hosts,L"write",0,L"first"}}},two{9104,L"Second",L"",{{StepKind::FileOp,hosts,L"write",0,L"second"}}};
+ const auto now=job_findings::detail::nowMs();
+ {auto r=newRunFor(now-1000);Saver sv{r,store};std::vector<journal::Entry> s;CHECK(run(one,s,0,&sv).ok&&!sv.failed);}
+ {auto r=newRunFor(now);Saver sv{r,store};std::vector<journal::Entry> s;CHECK(run(two,s,0,&sv).ok&&!sv.failed);}
+ fileHistory().clear();CHECK(fake::files()[hosts]=="second");
+ size_t unreadable=9;auto runs=savedRuns(store,&unreadable);
+ const bool loaded=runs.size()==2&&unreadable==0&&runs[0]->createdMs==now&&!runs[0]->damaged&&
+                   runs[1]->changes.size()==1&&runs[1]->changes[0]->file&&runs[1]->changes[0]->file->installed=="first";
+ CHECK(loaded);
+ if(loaded)for(const auto& savedRun:runs){
+  auto e=entriesFor(savedRun,store);
+  CHECK(e.size()==1);
+  size_t failed=0;for(size_t i=e.size();i-->0;)failed+=journal::undo(e[i]);CHECK(failed==0);
+ }
+ CHECK(fake::files()[hosts]=="original");
+ runs=savedRuns(store);CHECK(runs.size()==2&&wayfix_undo::open(*runs[0])==0&&wayfix_undo::open(*runs[1])==0); // the undone state was saved
+ CHECK(store.clear()&&savedRuns(store).empty());removeTree(folder);wayfix_undo::adminOnly=true;}
+// Kept 30 days and 64 MB: older runs go, the newest always stays. Folders that are not runs are counted, not read.
+static void storeKeepsThirtyDays(){wayfix_undo::adminOnly=false;
+ const auto folder=scratchFolder();const wayfix_undo::Store store(folder+L"\\WayFix\\Undo");
+ auto old=newRunFor(1000);auto fresh1=newRunFor(2000);CHECK(store.save(old)&&store.save(fresh1));
+ auto age=[&](const std::shared_ptr<Run>&r,std::uint64_t daysAgo){const auto now=job_findings::detail::nowMs()-daysAgo*86400000ull;const auto t=(now+11644473600000ull)*10000;FILETIME ft{DWORD(t),DWORD(t>>32)};
+  HANDLE h=CreateFileW((store.root()+L"\\"+r->id+L"\\run.txt").c_str(),FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);SetFileTime(h,nullptr,nullptr,&ft);CloseHandle(h);};
+ age(old,41);age(fresh1,35); // the newest stays even past 30 days
+ CreateDirectoryW((store.root()+L"\\"+std::wstring(32,L'c')).c_str(),nullptr);
+ size_t unreadable=0;CHECK(store.runs(&unreadable).size()==2&&unreadable==1);
+ store.prune();const auto left=store.runs();CHECK(left.size()==1&&left[0]->id==fresh1->id);
+ // The elevated WayFix never reads or writes a folder that programs without admin rights can change.
+ wayfix_undo::adminOnly=true;CHECK(!wayfix_undo::detail::onlyAdminsWrite(store.root()));
+ size_t bad=0;CHECK(store.runs(&bad).empty()&&bad==1&&!store.save(newRunFor()));
+ removeTree(folder);}
+
+
+// ---- System File Repair (0.9.9 phase B): the text it reads, then DISM and SFC through the fake ----
+static void repairText(){
+ CHECK(sfr::lastPercent(L"[==========                 18.4%                          ]")==184&&sfr::lastPercent(L"Verification 45% complete.")==450);
+ CHECK(sfr::lastPercent(L"[=====100.0%=====]\r\nThe restore operation completed successfully.")==1000&&sfr::lastPercent(L"no progress yet")==-1&&sfr::lastPercent(L"%")==-1&&sfr::lastPercent(L"5.%")==50);
+ CHECK(sfr::lastPercent(L"\u00dcberpr\u00fcfung 45 % abgeschlossen.")==450&&sfr::lastPercent(L"V\u00e9rification 100\u00a0% termin\u00e9e.")==1000&&sfr::lastPercent(L"12,5\u202f%")==125&&sfr::lastPercent(L"a %")==-1);
+ const std::wstring wim=L"Deployment Image Servicing and Management tool\r\nVersion: 10.0.26100.1\r\n\r\nDetails for image : D:\\sources\\install.wim\r\n\r\nIndex : 6\r\nName : Windows 11 Pro\r\nEdition : Professional\r\nVersion : 10.0.22631\r\n";
+ CHECK(sfr::field(wim,L"Edition")==L"Professional"&&sfr::field(wim,L"Version")==L"10.0.22631"&&sfr::field(wim,L"Current Edition").empty()); // DISM's own Version: comes first; the image's is last
+ CHECK(sfr::build(L"10.0.22631.2861")==L"10.0.22631"&&sfr::build(L"10.0.22631")==L"10.0.22631");
+ CHECK(sfr::needsMedia(0x800F081F)&&sfr::needsMedia(0x800F0906)&&!sfr::needsMedia(0)&&!sfr::needsMedia(ERROR_ACCESS_DENIED));
+ CHECK(sfr::sourceSpec(L"D:\\sources\\install.wim",6)==L"WIM:D:\\sources\\install.wim:6"&&sfr::sourceSpec(L"E:\\sources\\install.ESD",1)==L"ESD:E:\\sources\\install.ESD:1");
+ const std::string wide("V\0e\0r\0i\0f\0y\0 \0004\0005\0%\0",20);CHECK(sfr::decode(wide)==L"Verify 45%"&&sfr::decode("12.5%")==L"12.5%");
+ const sfr::Target online{},offline{true,L"D:\\",L"D:\\Windows"};
+ CHECK(sfr::dismRepair(L"C:\\Windows\\System32",online,L"")==L"\"C:\\Windows\\System32\\Dism.exe\" /English /Online /Cleanup-Image /RestoreHealth /NoRestart");
+ CHECK(sfr::dismRepair(L"X:\\Windows\\System32",offline,L"WIM:E:\\sources\\install.wim:2")==L"\"X:\\Windows\\System32\\Dism.exe\" /English /Image:D:\\ /Cleanup-Image /RestoreHealth /Source:WIM:E:\\sources\\install.wim:2 /LimitAccess /NoRestart");
+ CHECK(sfr::sfcScan(L"C:\\Windows\\System32",online,L"x")==L"\"C:\\Windows\\System32\\sfc.exe\" /scannow");
+ CHECK(sfr::sfcScan(L"X:\\Windows\\System32",offline,L"X:\\Windows\\Temp\\s.log")==L"\"X:\\Windows\\System32\\sfc.exe\" /scannow /offbootdir=D:\\ /offwindir=D:\\Windows /offlogfile=X:\\Windows\\Temp\\s.log");
+ // CBS.log [SR] lines: a repaired driver, a manifest copied back, a file it could not repair, one found then repaired.
+ const std::wstring cbs=
+  L"2026-12-11 10:00:00, Info  CSI  00000a1c [SR] Beginning Verify and Repair transaction\r\n"
+  L"2026-12-11 10:00:01, Info  CSI  00000a1d [SR] Cannot repair member file [l:12]\"settings.ini\" of Microsoft-Windows-Foo, version 10.0.22621.1, arch amd64\r\n"
+  L"2026-12-11 10:00:02, Info  CSI  00000a1e [SR] Cannot repair member file [l:8]\"good.dll\" of Microsoft-Windows-Bar, version 10.0.22621.1\r\n"
+  L"2026-12-11 10:00:03, Info  CSI  00000a1f [SR] Repairing corrupted file [ml:520{260},l:66{33}]\"\\??\\C:\\Windows\\System32\\drivers\"\\[l:22{11}]\"xxx.sys\" from store\r\n"
+  L"2026-12-11 10:00:04, Info  CSI  00000a20 [SR] Repairing corrupted file [ml:520{260},l:66{33}]\"\\??\\C:\\Windows\\System32\"\\[l:16{8}]\"good.dll\" from store\r\n"
+  L"2026-12-11 10:00:05, Info  CSI  00000a21 [SR] Verify complete\r\n";
+ auto s=sfr::readCbs(cbs);
+ CHECK(s.verified&&s.failed.size()==1&&s.failed[0]==L"settings.ini"&&s.repaired.size()==2&&s.repaired[0]==L"C:\\Windows\\System32\\drivers\\xxx.sys"&&s.repaired[1]==L"C:\\Windows\\System32\\good.dll");
+ CHECK(sfr::summary(s)==L"Some files could not be repaired: settings.ini.");
+ s.failed.clear();CHECK(sfr::summary(s)==L"2 files repaired. Restart Windows to finish.");
+ s.repaired.clear();CHECK(sfr::summary(s)==L"No problems found."&&!sfr::readCbs(L"[SR] Repairing 1 components\r\n").verified);
+ for(int i=0;i<7;++i)s.failed.push_back(L"C:\\x\\f"+std::to_wstring(i)+L".dll");CHECK(sfr::summary(s)==L"Some files could not be repaired: f0.dll, f1.dll, f2.dll, f3.dll, f4.dll and 2 more.");
+ CHECK(sfr::cbsText("caf\xC3\xA9")==L"caf\u00e9"&&sfr::cbsText("caf\xE9").size()==4);}
+static Fix repairFix(){for(auto&f:catalog())if(f.id==kSystemFileRepair)return f;return {};}
+static void cleanRepair(){repair::target={};repair::useMedia=false;repair::progress=nullptr;repair::stop=nullptr;}
+static std::wstring cbsLog(){return L"C:\\Windows\\Logs\\CBS\\CBS.log";}
+static size_t ranWith(const wchar_t*part){size_t n=0;for(auto&c:fake::commands())if(has(c,part))++n;return n;}
+// On this Windows: DISM, then SFC; only the CBS.log lines SFC writes now count, and progress follows both.
+static void repairOnline(){fresh();cleanRepair();
+ const Fix f=repairFix();CHECK(f.id==kSystemFileRepair&&!undoable(f)&&has(describe(f.steps[0]),L"DISM RestoreHealth, then SFC"));
+ fake::files()[cbsLog()]="2026-12-10 09:00:00, Info  CSI  00000001 [SR] Cannot repair member file [l:7]\"old.dll\" of an earlier run\r\n";
+ fake::outputs().push_back({L"/RestoreHealth",{{L"[==   10.0%   ]",L"[==========100.0%==========]\r\nThe restore operation completed successfully."},0,nullptr}});
+ fake::outputs().push_back({L"/scannow",{{L"Verification 50% complete.",L"Verification 100% complete."},0,[]{
+  auto&log=fake::files()[cbsLog()];if(log.find("xxx.sys")==std::string::npos)log+="2026-12-11 10:00:03, Info  CSI  00000a1f [SR] Repairing corrupted file [ml:520{260},l:66{33}]\"\\??\\C:\\Windows\\System32\\drivers\"\\[l:22{11}]\"xxx.sys\" from store\r\n2026-12-11 10:00:05, Info  CSI  00000a21 [SR] Verify complete\r\n";}}});
+ static std::vector<std::pair<int,int>> seen;seen.clear();repair::progress=[](int p,int m){seen.push_back({p,m});};
+ std::vector<journal::Entry> session;const auto o=run(f,session);
+ CHECK(o.ok&&o.detail==L"1 file repaired. Restart Windows to finish."&&has(resultText(f,o),L"done, 1 step. 1 file repaired"));
+ CHECK(o.notes.size()==2&&has(o.notes[0],L"DISM: the component store")&&o.notes[1]==L"repaired: C:\\Windows\\System32\\drivers\\xxx.sys"); // old.dll was from an earlier run
+ CHECK(fake::commands().size()==2&&has(fake::commands()[0],L"/Online /Cleanup-Image /RestoreHealth /NoRestart")&&has(fake::commands()[1],L"sfc.exe\" /scannow")&&!has(fake::commands()[0],L"/Source"));
+ CHECK(seen.size()==6&&seen[0]==std::make_pair(0,0)&&seen[1]==std::make_pair(0,100)&&seen[2]==std::make_pair(0,1000)&&seen[3]==std::make_pair(1,0)&&seen[5]==std::make_pair(1,1000));
+ CHECK(session.size()==1&&session[0].kind==journal::Permanent&&journal::undoable(session)==0);
+ cleanRepair();}
+// DISM cannot download: SFC does not run, and the error says Windows media can help. With media: the matching image is used.
+static void repairNeedsMedia(){fresh();cleanRepair();const Fix f=repairFix();
+ fake::outputs().push_back({L"/RestoreHealth",{{L"Error: 0x800f081f\r\n\r\nThe source files could not be found."},0x800F081F,nullptr}});
+ std::vector<journal::Entry> session;auto o=run(f,session);
+ CHECK(!o.ok&&o.error==0x800F081F&&has(o.detail,L"could not download repair files (0x800F081F)")&&ranWith(L"/scannow")==0);
+ // With media: nothing found
+ fresh();repair::useMedia=true;fake::outputs().push_back({L"/Get-CurrentEdition",{{L"Image Version: 10.0.22631.2861\r\n\r\nCurrent Edition : Professional\r\n"},0,nullptr}});
+ o=run(f,session);CHECK(!o.ok&&o.error==ERROR_NOT_FOUND&&has(o.detail,L"No Windows media was found")&&ranWith(L"/RestoreHealth")==0);
+ // Media of another version: refused, never handed to DISM
+ fake::files()[L"E:\\sources\\install.wim"]="wim";
+ fake::outputs().push_back({L"/Index:1",{{L"Version: 10.0.26100.1\r\nEdition : Professional\r\nVersion : 10.0.26100\r\n"},0,nullptr}});
+ fake::outputs().push_back({L"/Index:2",{{L""},87,nullptr}});
+ o=run(f,session);CHECK(!o.ok&&has(o.detail,L"is not Professional 10.0.22631")&&ranWith(L"/RestoreHealth")==0&&ranWith(L"/Get-WimInfo")==2);
+ // The second image matches: DISM uses it, then SFC runs
+ fresh();repair::useMedia=true;fake::files()[L"E:\\sources\\install.wim"]="wim";
+ fake::outputs().push_back({L"/Get-CurrentEdition",{{L"Image Version: 10.0.22631.2861\r\nCurrent Edition : Professional\r\n"},0,nullptr}});
+ fake::outputs().push_back({L"/Index:1",{{L"Edition : Core\r\nVersion : 10.0.22631\r\n"},0,nullptr}});
+ fake::outputs().push_back({L"/Index:2",{{L"Version: 10.0.26100.1\r\nEdition : Professional\r\nVersion : 10.0.22631\r\n"},0,nullptr}});
+ fake::outputs().push_back({L"/scannow",{{L"Verification 100% complete."},0,[]{fake::files()[cbsLog()]+="x [SR] Verify complete\r\n";}}});
+ o=run(f,session);CHECK(o.ok&&o.detail==L"No problems found."&&ranWith(L"/Source:WIM:E:\\sources\\install.wim:2 /LimitAccess")==1&&has(o.notes[0],L"from E:\\sources\\install.wim, image 2."));
+ cleanRepair();}
+// Waymark PE: DISM and SFC work on the picked Windows, SFC writes a fresh log of its own.
+static void repairOffline(){fresh();cleanRepair();const Fix f=repairFix();
+ repair::target={true,L"D:\\",L"D:\\Windows"};fake::files()[L"E:\\sources\\install.wim"]="wim";
+ const std::wstring log=L"C:\\Windows\\Temp\\WayFix-sfc.log";fake::files()[log]="[SR] Cannot repair member file [l:5]\"stale\" of an older run\r\n[SR] Verify complete\r\n";
+ fake::outputs().push_back({L"/Get-CurrentEdition",{{L"Image Version: 10.0.19045.3803\r\nCurrent Edition : Enterprise\r\n"},0,nullptr}});
+ fake::outputs().push_back({L"/Index:1",{{L"Edition : Enterprise\r\nVersion : 10.0.19045\r\n"},0,nullptr}});
+ fake::outputs().push_back({L"/scannow",{{L"Verification 100% complete."},0,[]{fake::files()[L"C:\\Windows\\Temp\\WayFix-sfc.log"]="[SR] Verify complete\r\n";}}});
+ std::vector<journal::Entry> session;const auto o=run(f,session);
+ CHECK(o.ok&&o.detail==L"No problems found."&&has(o.notes[0],L"repaired from E:\\sources\\install.wim, image 1."));
+ CHECK(ranWith(L"/Image:D:\\ /Get-CurrentEdition")==1&&ranWith(L"/Image:D:\\ /Cleanup-Image /RestoreHealth /Source:WIM:E:\\sources\\install.wim:1")==1&&ranWith(L"/offbootdir=D:\\ /offwindir=D:\\Windows /offlogfile=C:\\Windows\\Temp\\WayFix-sfc.log")==1);
+ cleanRepair();}
+// Stop before SFC; a log SFC never finished; files it could not repair are named.
+static void repairStopsAndFailures(){fresh();cleanRepair();const Fix f=repairFix();
+ repair::stop=[]{return true;};std::vector<journal::Entry> session;auto o=run(f,session);
+ CHECK(!o.ok&&o.error==ERROR_CANCELLED&&has(o.detail,L"stopped before SFC started")&&ranWith(L"/scannow")==0&&ranWith(L"/RestoreHealth")==1);
+ fresh();cleanRepair();fake::outputs().push_back({L"/scannow",{{L"Windows Resource Protection could not perform the requested operation.\r\n"},0,nullptr}});
+ o=run(f,session);CHECK(!o.ok&&o.error==ERROR_GEN_FAILURE&&o.detail==L"SFC did not finish its check: Windows Resource Protection could not perform the requested operation.");
+ // SFC wrote "Verify complete" for its first batches, then stopped at 40%: not finished.
+ fresh();cleanRepair();fake::outputs().push_back({L"/scannow",{{L"Verification 40% complete."},0,[]{fake::files()[cbsLog()]="a [SR] Verify complete\r\n";}}});
+ o=run(f,session);CHECK(!o.ok&&has(o.detail,L"SFC did not finish its check"));
+ for(DWORD exitCode:{0ul,5ul}){
+  fresh();cleanRepair();fake::outputs().push_back({L"/scannow",{{L"Verification 100% complete."},exitCode,[]{fake::files()[cbsLog()]="a [SR] Cannot repair member file [l:7]\"bad.dll\" of X\r\nb [SR] Verify complete\r\n";}}});
+  o=run(f,session);CHECK(!o.ok&&o.error==(exitCode?exitCode:ERROR_GEN_FAILURE)&&o.detail==L"Some files could not be repaired: bad.dll."&&o.notes.back()==L"could not repair: bad.dll");
+  CHECK(saved.size()==1&&saved[0].severity==L"problem"&&saved[0].outcome==L"incomplete"&&has(saved[0].summary,L"bad.dll"));
+ }
+ fresh();cleanRepair();fake::outputs().push_back({L"/scannow",{{L"Verification 100% complete."},6,[]{fake::files()[cbsLog()]="a [SR] Verify complete\r\n";}}});
+ o=run(f,session);CHECK(!o.ok&&o.error==6&&!has(o.detail,L"No problems found"));
+ fresh();cleanRepair();fake::outputs().push_back({L"/RestoreHealth",{{L"Error: 1726"},1726,nullptr}});
+ o=run(f,session);CHECK(!o.ok&&o.detail==L"DISM stopped with 0x000006BE. SFC did not run."&&ranWith(L"/scannow")==0);
+ cleanRepair();}
+
+
+// ---- Phase C1 (0.9.9): startup and leftovers. Each fix: its check, its change, its Undo ----
+static Val sz(const wchar_t*text){return stepVal({StepKind::RegistrySet,L"",L"",0,text});}
+static size_t undoAll(std::vector<journal::Entry>&session){size_t failed=0;for(size_t i=session.size();i-->0;)failed+=journal::undo(session[i]);return failed;}
+// Waymark PE: registry fixes act on the installed Windows' loaded hives; other keys are refused; only offline-capable fixes are offered.
+static void offlineWindows(){fresh();const std::wstring power=L"\\Control\\Session Manager\\Power";
+ const auto live=L"HKLM\\SYSTEM\\CurrentControlSet"+power;
+ fake::keys()[live][L"HiberbootEnabled"]=fake::dword(1);
+ const auto config=L"D:\\Windows\\System32\\config\\";
+ fake::keys()[std::wstring(config)+L"SYSTEM\\Select"][L"Current"]=fake::dword(2);
+ fake::keys()[std::wstring(config)+L"SYSTEM\\ControlSet002"];
+ CHECK(offline::open(L"D:\\Windows")==0&&offline::state().on&&fake::hives().size()==2);
+ const auto& mounts=offline::state();const auto sys2=L"HKLM\\"+mounts.systemMount+L"\\ControlSet002";
+ fake::keys()[sys2+power][L"HiberbootEnabled"]=fake::dword(1);
+ CHECK(fake::hives()[0]==mounts.systemMount+L"="+config+L"SYSTEM"&&fake::hives()[1]==mounts.softwareMount+L"="+config+L"SOFTWARE");
+ CHECK(offline::map(L"HKLM\\SYSTEM\\CurrentControlSet"+power)==sys2+power&&offline::map(L"hklm\\software\\Policies")==L"HKLM\\"+mounts.softwareMount+L"\\Policies"&&offline::map(L"HKCU\\Software\\X").empty()&&offline::map(L"HKLM\\SYSTEMX\\Y").empty());
+ Val v;CHECK(FIX_SYS_REG_SET(L"HKCU\\Software\\X",L"v",fake::dword(1))==ERROR_INVALID_PARAMETER&&!fake::keys().count(L"HKCU\\Software\\X")&&FIX_SYS_REG_GET(L"HKCU\\Software\\X",L"v",v)==ERROR_INVALID_PARAMETER);
+ const auto*f=findP(9021);CHECK(checkFix(*f).health==Health::Warning);std::vector<journal::Entry> s;
+ CHECK(run(*f,s).ok&&regDword((sys2+power).c_str(),L"HiberbootEnabled")==0&&regDword((L"HKLM\\SYSTEM\\CurrentControlSet"+power).c_str(),L"HiberbootEnabled")==1); // Waymark PE's own value stays
+ CHECK(undoAll(s)==0&&regDword((sys2+power).c_str(),L"HiberbootEnabled")==1);
+ CHECK(offered(*f,true)&&offered(*findP(9025),true)&&offered(*findP(9040),true)&&offered(*findP(kHijackFix),true)&&offered(*findP(kFilterFix),true)&&offered(*findP(kSystemFileRepair),true));
+ CHECK(!offered(*findP(9024),true)&&!offered(*findP(9019),true)&&!offered(*findP(9014),true)&&!offered(*findP(kCheckDiskFix),true)&&!offered(*findP(9043),true)&&!offered(*findP(9045),true));
+ CHECK(offline::close()==0&&!offline::state().on&&fake::hives().empty()&&!offered(*f,true)&&offered(*f,false)&&offline::map(L"HKCU\\X")==L"HKCU\\X");
+ fake::calls()=0;fake::failAt()=1;CHECK(offline::open(L"E:\\Windows")!=0&&!offline::state().on);fake::failAt()=0;}
+// A run belongs to its underlying hive files, including when the installation is remounted.
+static void savedRunMatchesInstallation(){fresh();wayfix_undo::Store store;store.clear();
+ const std::wstring a=L"D:\\Windows",b=L"E:\\Windows",key=L"HKLM\\SOFTWARE\\Fixture";
+ CHECK(offline::open(a)==0);
+ auto disk=newRunFor();disk->pe=true;disk->hiveIdentity=offline::currentIdentity();
+ fake::keys()[offline::map(key)][L"v"]=fake::dword(1);
+ Fix f{9107,L"Offline test",L"",{{StepKind::RegistryDelete,key,L"v"}}};
+ {Saver sv{disk,store};std::vector<journal::Entry> ignored;CHECK(run(f,ignored,0,&sv).ok&&!sv.failed);}
+ disk->changes[0]->state=State::Pending; // a crash after the deletion, before saving it as done
+ auto r=std::make_shared<Run>();CHECK(wayfix_undo::parse(wayfix_undo::serialise(*disk),*r)&&r->hiveIdentity==disk->hiveIdentity);
+ store.clear();store.save(r);
+ auto legacy=std::make_shared<Run>();CHECK(wayfix_undo::parse("WayFix undo 1\nrun\t"+job_findings::detail::utf8(job_findings::detail::newId())+"\t"+std::to_string(r->createdMs)+"\t1\t\n",*legacy));
+ auto oldChange=std::make_shared<Change>(*r->changes[0]);oldChange->state=State::Done;legacy->changes.push_back(oldChange);store.save(legacy);
+ CHECK(offline::open(b)==0&&offline::currentIdentity()!=r->hiveIdentity);
+ CHECK(savedRuns(store).size()==2&&r->changes[0]->state==State::Pending&&entriesFor(r,store).empty()&&entriesFor(legacy,store).empty());
+ CHECK(!wayfix_undo::logText(*legacy).empty()&&fake::keys()[offline::map(key)].empty());
+ CHECK(offline::open(a)==0&&savedRuns(store).size()==2&&r->changes[0]->state==State::Done&&entriesFor(legacy,store).empty());
+ auto entries=entriesFor(r,store);CHECK(entries.size()==1);
+ CHECK(offline::open(b)==0);
+ CHECK(entries.size()==1&&journal::undo(entries[0])==1&&fake::keys()[offline::map(key)].empty());
+ CHECK(offline::open(a)==0&&entries.size()==1&&journal::undo(entries[0])==0&&regDword(offline::map(key).c_str(),L"v")==1);
+ CHECK(offline::close()==0);store.clear();}
+static void hiveMountsAreOwned(){fresh();
+ const std::wstring foreign=L"WaymarkOffline_from_another_process_Software=E:\\Windows\\System32\\config\\SOFTWARE";
+ fake::hives().push_back(foreign);
+ CHECK(offline::open(L"D:\\Windows")==0&&fake::hives().size()==3);
+ const auto before=offline::state().softwareMount;
+ fake::failAt()=fake::calls()+1;
+ CHECK(offline::close()==ERROR_BUSY&&!offline::state().on&&offline::state().softwareMount==before&&fake::hives().size()==2);
+ CHECK(offline::close()==0&&fake::hives()==std::vector<std::wstring>{foreign});
+ fake::failAt()=fake::calls()+2;
+ CHECK(offline::open(L"D:\\Windows")==ERROR_ACCESS_DENIED&&!offline::state().on&&fake::hives()==std::vector<std::wstring>{foreign});
+ CHECK(offline::open(L"D:\\Windows")==0&&offline::state().softwareMount!=before&&fake::hives().size()==3);
+ CHECK(offline::close()==0&&fake::hives()==std::vector<std::wstring>{foreign});}
+static void undoAgeLimit(){fresh();wayfix_undo::Store store;store.clear();
+ const auto now=job_findings::detail::nowMs();constexpr std::uint64_t day=86400000;
+ auto r=newRunFor(now-29*day);auto c=std::make_shared<Change>();c->kind=Kind::RegistryDeleted;
+ c->target=L"HKCU\\T";c->values={{L"v",stored(fake::dword(7))}};r->changes.push_back(c);store.save(r);
+ CHECK(wayfix_undo::undoable(*r,now)&&wayfix_undo::undoable(*r,r->createdMs+30*day)&&!wayfix_undo::undoable(*r,r->createdMs+30*day+1)&&!wayfix_undo::undoable(*r,r->createdMs+31*day));
+ auto entries=entriesFor(r,store);CHECK(entries.size()==1);
+ r->createdMs=now-31*day;CHECK(store.runs().size()==1&&entriesFor(r,store).empty());
+ CHECK(entries.size()==1&&journal::undo(entries[0])==1&&fake::keys()[c->target].empty());
+ store.clear();}
+static void c4Flags(){fresh();for(unsigned id:{kGhostFix,9043u,9044u,9045u}){auto f=findP(id);CHECK(f&&f->hideInPe&&!f->restartNeeded&&f->policy==(id==9045));}
+ CHECK(scanned(kGhostFix)&&!undoable(*findP(kGhostFix))&&undoable(*findP(9043))&&undoable(*findP(9045))&&perAccount(*findP(9045))&&!perAccount(*findP(9044)));}
+static void ghostScan(){fresh();const auto*f=findP(kGhostFix);
+ CHECK(checkFix(*f).health==Health::Unknown&&checkFix(*f).why.empty()&&scan(f->id).empty());
+ fake::ghostList()={{L"USB\\VID_1&PID_2\\A1",L"Old stick",L"USB"},{L"HID\\X\\1",L"Old mouse",L"HIDClass"}};
+ CHECK(has(checkFix(*f).why,L"remembers 2 devices")&&scan(f->id).empty()); // nothing ticked: nothing removed
+ ghostPicks()={L"usb\\vid_1&pid_2\\a1",L"PCI\\GONE"};const auto steps=scan(f->id);
+ CHECK(steps.size()==1&&has(steps[0].target,L"pnputil.exe\" /remove-device \"USB\\VID_1&PID_2\\A1\"")); // case ignored; a device no longer listed is skipped
+ Fix plan=*f;CHECK(has(review({&plan}),L"No disconnected device was ticked"));ghostPicks().clear();}
+static void bluetoothAndAudio(){fresh();fake::services()[L"bthserv"]=SERVICE_DISABLED;fake::services()[L"BTAGService"]=SERVICE_DEMAND_START;fake::serviceStates()[L"bthserv"]=SERVICE_STOPPED;
+ const auto*bt=findP(9043);CHECK(checkFix(*bt).health==Health::Problem&&has(checkFix(*bt).why,L"bthserv is disabled"));
+ std::vector<journal::Entry> s;CHECK(run(*bt,s).ok&&fake::services()[L"bthserv"]==SERVICE_DEMAND_START&&fake::serviceStates()[L"bthserv"]==SERVICE_RUNNING);
+ CHECK(undoAll(s)==0&&fake::services()[L"bthserv"]==SERVICE_DISABLED);
+ fake::services()[L"Audiosrv"]=SERVICE_AUTO_START;fake::services()[L"AudioEndpointBuilder"]=SERVICE_AUTO_START;fake::serviceStates()[L"Audiosrv"]=SERVICE_RUNNING;fake::serviceStates()[L"AudioEndpointBuilder"]=SERVICE_RUNNING;
+ s.clear();CHECK(run(*findP(9044),s).ok&&fake::serviceStates()[L"Audiosrv"]==SERVICE_RUNNING&&fake::serviceStates()[L"AudioEndpointBuilder"]==SERVICE_RUNNING);}
+static void cameraMicPrivacy(){fresh();const auto*f=findP(9045);const std::wstring cs=L"\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\",pol=L"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy";
+ fake::keys()[L"HKLM"+cs+L"webcam"][L"Value"]=sz(L"Allow");CHECK(checkFix(*f).health==Health::Healthy);
+ fake::keys()[L"HKCU"+cs+L"microphone"][L"Value"]=sz(L"Deny");fake::keys()[pol][L"LetAppsAccessCamera"]=fake::dword(2);
+ CHECK(checkFix(*f).health==Health::Problem&&has(checkFix(*f).why,L"\"Deny\""));
+ std::vector<journal::Entry> s;CHECK(run(*f,s).ok&&valText(fake::keys()[L"HKCU"+cs+L"microphone"][L"Value"])==L"Allow"&&fake::keys()[pol].empty()&&checkFix(*f).health==Health::Healthy);
+ CHECK(undoAll(s)==0&&valText(fake::keys()[L"HKCU"+cs+L"microphone"][L"Value"])==L"Deny"&&regDword(pol.c_str(),L"LetAppsAccessCamera")==2);}
+static void c3Flags(){fresh();const std::set<unsigned> restart{9037u,kProfileFix,9040u};
+ for(unsigned id:{9033u,9034u,9035u,9036u,9037u,kProfileFix,9039u,9040u,kGroupPolicyFix}){auto f=findP(id);CHECK(f&&f->hideInPe&&!f->policy&&f->restartNeeded==(restart.count(id)==1));}
+ CHECK(scanned(kProfileFix)&&perAccount(*findP(9034))&&perAccount(*findP(9037))&&!perAccount(*findP(9036))&&undoable(*findP(9040))&&undoable(*findP(kGroupPolicyFix))&&!undoable(*findP(9037))&&!undoable(*findP(kProfileFix))&&!undoable(*findP(kSafeModeFix))&&undoable(*findP(kHijackFix)));}
+static void wmiRepair(){fresh();const auto*f=findP(9033);
+ CHECK(checkFix(*f).health==Health::Healthy&&has(fake::commands().back(),L"winmgmt.exe\" /verifyrepository"));
+ fake::outputs().push_back({L"/verifyrepository",{{L"WMI repository is INCONSISTENT"},1,nullptr}});CHECK(checkFix(*f).health==Health::Problem);
+ fake::commands().clear();std::vector<journal::Entry> s;CHECK(run(*f,s).ok&&fake::commands().size()==1&&has(fake::commands()[0],L"/salvagerepository")&&!undoable(*f));}
+static void storeFixes(){fresh();std::vector<journal::Entry> s;
+ CHECK(run(*findP(9034),s).ok&&fake::commands().size()==1&&has(fake::commands()[0],L"wsreset.exe\""));
+ const auto* registration=findP(9035);
+ fake::outputs().push_back({L"Add-AppxPackage",{{L"WayFix Store: 2 attempted, 2 registered, 0 failed."},0,nullptr}});
+ const auto success=run(*registration,s);
+ CHECK(success.ok&&!success.incomplete&&has(success.detail,L"2 registered, 0 failed")&&fake::commands().size()==2&&
+       has(fake::commands()[1],L"Get-AppxPackage")&&has(fake::commands()[1],L"Add-AppxPackage -DisableDevelopmentMode -Register"));
+ fake::outputs().back().second.chunks={L"WayFix Store: 2 attempted, 1 registered, 1 failed. Package.Example"};
+ const auto partial=run(*registration,s);
+ CHECK(!partial.ok&&partial.incomplete&&has(partial.detail,L"Package.Example"));
+ fake::outputs().clear();
+ const auto missing=run(*registration,s);
+ CHECK(!missing.ok&&!missing.incomplete&&has(missing.detail,L"did not return a complete result"));
+ fake::screenUser()=L"Pat";CHECK(checkFix(*findP(9034)).health==Health::Warning&&has(checkFix(*findP(9037)).why,L"not to Pat"));fake::screenUser().clear();}
+static void searchIndexRebuild(){fresh();const auto*f=findP(9036);const auto dir=sysPath(L"%ProgramData%\\Microsoft\\Search\\Data\\Applications\\Windows");
+ fake::serviceStates()[L"WSearch"]=SERVICE_RUNNING;fake::files()[dir+L"\\Windows.edb"]="index";fake::files()[L"C:\\Fake\\keep.txt"]="k";std::vector<journal::Entry> s;
+ CHECK(run(*f,s).ok&&fake::files().size()==1&&fake::serviceStates()[L"WSearch"]==SERVICE_RUNNING&&!undoable(*f));}
+static void iconCacheAtRestart(){fresh();const auto*f=findP(9037);const auto local=sysPath(L"%USERPROFILE%\\AppData\\Local");const auto ex=local+L"\\Microsoft\\Windows\\Explorer";
+ fake::files()[ex+L"\\iconcache_32.db"]="i";fake::files()[ex+L"\\thumbcache_256.db"]="t";fake::files()[ex+L"\\ExplorerStartupLog.etl"]="k";fake::files()[local+L"\\IconCache.db"]="o";fake::files()[ex+L"\\sub\\iconcache_1.db"]="deep";
+ std::vector<journal::Entry> s;CHECK(run(*f,s).ok&&fake::restartDeletes().size()==3&&fake::files().size()==5&&has(review({f}),L"when Windows restarts"));
+ CHECK(std::count(fake::restartDeletes().begin(),fake::restartDeletes().end(),local+L"\\IconCache.db")==1&&std::count(fake::restartDeletes().begin(),fake::restartDeletes().end(),ex+L"\\sub\\iconcache_1.db")==0);}
+static void temporaryProfile(){fresh();const auto*f=findP(kProfileFix);const std::wstring pl=L"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList",sid=L"S-1-5-21-1-2-3-1001";
+ fake::keys()[pl+L"\\S-1-5-18"][L"ProfileImagePath"]=sz(L"%systemroot%\\system32\\config\\systemprofile");
+ CHECK(checkFix(*f).health==Health::Healthy&&scan(f->id).empty());
+ fake::keys()[pl+L"\\"+sid+L".bak"][L"ProfileImagePath"]=sz(L"C:" L"\\Users\\Pat");fake::keys()[pl+L"\\"+sid][L"ProfileImagePath"]=sz(L"C:" L"\\Users\\TEMP");
+ CHECK(checkFix(*f).health==Health::Warning&&scan(f->id).empty());
+ fake::temporarySid()=sid;
+ fake::profileText()=L"C:\\" L"Users\\TEMP";
+ fake::files()[L"C:\\" L"Users\\TEMP\\test"]="temporary";
+ fake::files()[L"C:\\" L"Users\\Pat\\test"]="original";
+ CHECK(checkFix(*f).health==Health::Warning&&has(checkFix(*f).why,L"using a temporary profile"));
+ // Old records can contain the account name in the check, a backup path or a command error.
+ auto legacy=newRunFor();legacy->fixes.push_back({f->id,f->name,L"Windows signs Pat in with a temporary profile",L"command error for Pat",true,false,false,{L"saved first: C:" L"\\Users\\Pat\\ProfileList.reg"}});
+ const auto exported=wayfix_undo::logText(*legacy); // shared by clipboard and file export
+ CHECK(!has(exported,L"Pat")&&has(exported,L"an account")&&has(exported,L"ProfileList.reg"));
+ const auto steps=scan(f->id);
+ CHECK(steps.size()==6&&steps[0].kind==StepKind::SaveCopy&&steps[1].kind==StepKind::ProfileGuard&&
+       has(steps[2].target,(L"copy \""+pl+L"\\"+sid+L".bak\" \""+pl+L"\\"+sid+L"\" /s /f").c_str())&&
+       has(steps[4].target,L"/v RefCount /t REG_DWORD /d 0 /f")&&
+       has(steps[5].target,(L"reg.exe\" delete \""+pl+L"\\"+sid+L".bak\" /f").c_str()));
+ if(steps.size()!=6)return;
+ fake::outputs().push_back({L" copy ",{{L"ERROR: Access is denied."},1,nullptr}});
+ Fix plan=*f;plan.steps=steps;std::vector<journal::Entry> s;fake::commands().clear();CHECK(!run(plan,s).ok&&fake::commands().empty()); // no Undo folder, so ProfileList is not saved and nothing runs
+ fake::domain()=true;CHECK(!offered(*findP(kGroupPolicyFix))&&offered(*findP(9040)));fake::domain()=false;CHECK(offered(*findP(kGroupPolicyFix))&&offered(*f)&&!offered(*findP(2961)));
+ wayfix_undo::adminOnly=false;const auto folder=scratchFolder();const wayfix_undo::Store store(folder+L"\\WayFix\\Undo");
+ {auto r=newRunFor();Saver sv{r,store};std::vector<journal::Entry> s2;const auto o=run(plan,s2,0,&sv);
+  CHECK(!o.ok&&fake::commands().size()==2&&has(fake::commands()[0],L"reg.exe\" export")&&has(fake::commands()[0],L"ProfileList.reg\" /y")&&o.notes.size()==1&&has(o.notes[0],L"reg import"));} // the copy failed: the .bak key is never removed
+ fake::outputs().clear();fake::commands().clear();
+ {auto r=newRunFor();Saver sv{r,store};std::vector<journal::Entry> s2;CHECK(run(plan,s2,0,&sv).ok&&fake::commands().size()==5&&has(fake::commands()[4],L".bak\" /f"));}
+ CHECK(store.clear());removeTree(folder);wayfix_undo::adminOnly=true;}
+static void timeSync(){fresh();const auto*f=findP(9039);fake::serviceStates()[L"w32time"]=SERVICE_RUNNING;std::vector<journal::Entry> s;
+ CHECK(run(*f,s).ok&&fake::commands().size()==3&&has(fake::commands()[0],L"w32tm.exe\" /unregister")&&has(fake::commands()[2],L"/resync /nowait")&&fake::serviceStates()[L"w32time"]==SERVICE_RUNNING&&!undoable(*f));}
+static void pageFileReset(){fresh();const auto*f=findP(9040);const std::wstring mm=L"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
+ auto multi=[](const wchar_t*x){return stepVal({StepKind::RegistrySet,L"",L"",0,x,0,REG_MULTI_SZ});};
+ fake::keys()[mm][L"PagingFiles"]=multi(L"?:\\pagefile.sys");CHECK(checkFix(*f).health==Health::Healthy);
+ fake::keys()[mm][L"PagingFiles"]=multi(L"");CHECK(checkFix(*f).health==Health::Problem&&has(checkFix(*f).why,L"no paging file"));
+ fake::keys()[mm][L"PagingFiles"]=multi(L"D:\\pagefile.sys 2048 4096");CHECK(checkFix(*f).health==Health::Warning&&has(checkFix(*f).why,L"D:\\pagefile.sys 2048 4096"));
+ std::vector<journal::Entry> s;CHECK(run(*f,s).ok&&checkFix(*f).health==Health::Healthy&&undoAll(s)==0&&has(checkFix(*f).why,L"D:\\pagefile.sys"));}
+static void groupPolicyReset(){fresh();const auto*f=findP(kGroupPolicyFix);const auto gp=sysPath(L"%SystemRoot%\\System32\\GroupPolicy");
+ CHECK(checkFix(*f).health==Health::Healthy);fake::files()[gp+L"\\Machine\\Registry.pol"]="p";CHECK(checkFix(*f).health==Health::Warning);
+ std::vector<journal::Entry> s;
+ CHECK(run(*f,s).ok&&!fake::files().count(gp+L"\\Machine\\Registry.pol")&&fake::files().count(gp+L".old\\Machine\\Registry.pol")&&has(fake::commands().back(),L"gpupdate.exe\" /force")&&checkFix(*f).health==Health::Healthy);
+ CHECK(undoAll(s)==0&&fake::files().count(gp+L"\\Machine\\Registry.pol"));}
+static void c2Flags(){fresh();
+ for(unsigned id:{9028u,9029u,9030u,9031u,9032u}){auto f=findP(id);CHECK(f&&f->hideInPe&&!f->restartNeeded&&f->policy==(id<=9030));}
+ CHECK(undoable(*findP(9028))&&undoable(*findP(9029))&&!undoable(*findP(9030))&&!undoable(*findP(9031))&&!undoable(*findP(9032)));
+ CHECK(has(review({findP(9032)}),L"Delete-DeliveryOptimizationCache -Force deletes the cached update files")&&has(review({findP(9030)}),L"(the saved file can be imported)"));}
+static void proxyReset(){fresh();const auto*f=findP(9028);const std::wstring is=L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",wh=L"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections";
+ CHECK(checkFix(*f).health==Health::Healthy);
+ Val blob;blob.type=REG_BINARY;blob.bytes=std::string("\x18\0\0\0\x05\0\0\0\x03\0\0\0\x0c\0\0\0proxy.corp:3\0\0\0\0",32);
+ fake::keys()[is][L"ProxyEnable"]=fake::dword(1);fake::keys()[is][L"ProxyServer"]=sz(L"10.0.0.9:8080");fake::keys()[wh][L"WinHttpSettings"]=blob;fake::keys()[is][L"ProxyOverride"]=sz(L"<local>");
+ const auto c=checkFix(*f);CHECK(c.health==Health::Warning&&has(c.why,L"this account uses the proxy server 10.0.0.9:8080")&&has(c.why,L"Windows services use the proxy server proxy.corp:3"));
+ std::vector<journal::Entry> session;CHECK(run(*f,session).ok&&regDword(is.c_str(),L"ProxyEnable")==0&&!fake::keys()[is].count(L"ProxyServer")&&!fake::keys()[wh].count(L"WinHttpSettings")&&checkFix(*f).health==Health::Healthy);
+ CHECK(undoAll(session)==0&&regDword(is.c_str(),L"ProxyEnable")==1&&valText(fake::keys()[is][L"ProxyServer"])==L"10.0.0.9:8080"&&fake::keys()[wh][L"WinHttpSettings"].bytes==blob.bytes);}
+static void dnsAndNcsi(){fresh();const auto*f=findP(9029);const std::wstring ncsi=L"HKLM\\SYSTEM\\CurrentControlSet\\Services\\NlaSvc\\Parameters\\Internet",pol=L"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\NetworkConnectivityStatusIndicator";
+ fake::keys()[ncsi][L"EnableActiveProbing"]=fake::dword(1);fake::keys()[ncsi][L"ActiveWebProbeHost"]=sz(L"WWW.msftconnecttest.com");CHECK(checkFix(*f).health==Health::Healthy);
+ fake::keys()[ncsi][L"ActiveWebProbeHost"]=sz(L"example.invalid");fake::keys()[pol][L"NoActiveProbe"]=fake::dword(1);
+ CHECK(checkFix(*f).health==Health::Problem&&has(checkFix(*f).why,L"example.invalid"));
+ fake::commands().clear();std::vector<journal::Entry> session;
+ CHECK(run(*f,session).ok&&fake::commands().size()==1&&has(fake::commands()[0],L"ipconfig.exe\" /flushdns")&&valText(fake::keys()[ncsi][L"ActiveWebProbeHost"])==L"www.msftconnecttest.com"&&fake::keys()[pol].empty()&&checkFix(*f).health==Health::Healthy);
+ CHECK(!has(review({f}),L"Can be undone: no")); // the flush leaves nothing to put back
+ CHECK(undoAll(session)==0&&valText(fake::keys()[ncsi][L"ActiveWebProbeHost"])==L"example.invalid"&&regDword(pol.c_str(),L"NoActiveProbe")==1);}
+static void firewallReset(){fresh();const auto*f=findP(9030);const std::wstring fp=L"HKLM\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\";
+ CHECK(checkFix(*f).health==Health::Unknown);
+ fake::keys()[fp+L"StandardProfile"][L"EnableFirewall"]=fake::dword(1);CHECK(checkFix(*f).health==Health::Unknown); // on: the rules are not judged
+ fake::keys()[fp+L"PublicProfile"][L"EnableFirewall"]=fake::dword(0);CHECK(checkFix(*f).health==Health::Warning&&has(checkFix(*f).why,L"off for public networks"));
+ {std::vector<journal::Entry> s;fake::commands().clear();const auto o=run(*f,s);CHECK(!o.ok&&fake::commands().empty()&&has(o.detail,L"nothing was changed"));} // nowhere to save the rules
+ wayfix_undo::adminOnly=false;const auto folder=scratchFolder();const wayfix_undo::Store store(folder+L"\\WayFix\\Undo");
+ {fake::outputs().push_back({L"advfirewall export",{{L"Access is denied."},5,nullptr}});auto r=newRunFor();Saver sv{r,store};std::vector<journal::Entry> s;const auto o=run(*f,s,0,&sv);
+  CHECK(!o.ok&&fake::commands().size()==1&&has(o.detail,L"exit code 5")&&has(o.detail,L"nothing was changed"));fake::outputs().clear();} // the export failed: no reset
+ {fake::commands().clear();auto r=newRunFor();Saver sv{r,store};std::vector<journal::Entry> s;const auto o=run(*f,s,0,&sv);const auto file=store.root()+L"\\"+r->id+L"\\firewall-before-reset.wfw";
+  CHECK(o.ok&&fake::commands().size()==2&&has(fake::commands()[0],(L"advfirewall export \""+file+L"\"").c_str())&&has(fake::commands()[1],L"advfirewall reset")&&o.notes.size()==1&&has(o.notes[0],(L"netsh advfirewall import \""+file+L"\"").c_str())&&GetFileAttributesW((store.root()+L"\\"+r->id).c_str())!=INVALID_FILE_ATTRIBUTES);}
+ CHECK(store.clear());removeTree(folder);wayfix_undo::adminOnly=true;}
+static void bitsAndDeliveryOptimization(){fresh();const auto*f=findP(9031);const auto dir=sysPath(L"%ProgramData%\\Microsoft\\Network\\Downloader");
+ fake::serviceStates()[L"bits"]=SERVICE_RUNNING;fake::files()[dir+L"\\qmgr.db"]="queue";fake::files()[L"C:\\Fake\\keep.txt"]="k";std::vector<journal::Entry> session;
+ CHECK(checkFix(*f).health==Health::Unknown&&run(*f,session).ok&&fake::files().size()==1&&fake::serviceStates()[L"bits"]==SERVICE_RUNNING);
+ fake::commands().clear();CHECK(run(*findP(9032),session).ok&&fake::commands().size()==1&&has(fake::commands()[0],L"powershell.exe\" -NoProfile -NonInteractive -Command Delete-DeliveryOptimizationCache -Force"));}
+static void c1Flags(){fresh();
+ for(unsigned id:{9021u,9022u,9023u,9024u,9025u,9026u,9027u}){auto f=findP(id);CHECK(f&&f->hideInPe&&(f->policy==(id==9024||id==9025)));}
+ CHECK(scanned(kSafeModeFix)&&scanned(kCheckDiskFix)&&scanned(kHijackFix)&&scanned(kFilterFix)&&!scanned(9021));}
+static void fastStartupOff(){fresh();const auto*f=findP(9021);const std::wstring key=L"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power";
+ CHECK(checkFix(*f).health==Health::Unknown); // the value is not there: not judged
+ fake::keys()[key][L"HiberbootEnabled"]=fake::dword(1);CHECK(checkFix(*f).health==Health::Warning&&has(checkFix(*f).why,L"Fast Startup is on"));
+ std::vector<journal::Entry> session;CHECK(run(*f,session).ok&&regDword(key.c_str(),L"HiberbootEnabled")==0&&checkFix(*f).health==Health::Healthy);
+ CHECK(undoAll(session)==0&&regDword(key.c_str(),L"HiberbootEnabled")==1);}
+static void stuckInSafeMode(){fresh();const auto*f=findP(kSafeModeFix);
+ fake::outputs().push_back({L"/enum {current}",{{L"Windows Boot Loader\r\n-------------------\r\nidentifier              {current}\r\nsafeboot                Minimal\r\nsafebootalternateshell  Yes\r\n"},0,nullptr}});
+ CHECK(checkFix(*f).health==Health::Problem&&has(checkFix(*f).why,L"Safe Mode every time"));
+ Fix plan=*f;plan.steps=scan(f->id);CHECK(plan.steps.size()==2&&has(plan.steps[0].target,L"bcdedit.exe\" /deletevalue {current} safeboot")&&has(plan.steps[1].target,L"/deletevalue {current} safebootalternateshell"));
+ fake::commands().clear();std::vector<journal::Entry> session;CHECK(run(plan,session).ok&&fake::commands().size()==2&&!undoable(plan));
+ fresh();fake::outputs().push_back({L"/enum {current}",{{L"identifier              {current}\r\ndescription             Windows 11\r\n"},0,nullptr}});CHECK(checkFix(*f).health==Health::Healthy&&scan(f->id).empty());
+ fresh();fake::outputs().push_back({L"/enum {current}",{{L"The boot configuration data store could not be opened."},1,nullptr}});CHECK(checkFix(*f).health==Health::Unknown&&scan(f->id).empty());}
+static void checkDiskNextStart(){fresh();const auto*f=findP(kCheckDiskFix);const std::wstring key=L"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager";
+ fake::keys()[key][L"BootExecute"]=stepVal({StepKind::RegistrySet,L"",L"",0,L"autocheck autochk *|avscan /boot",0,REG_MULTI_SZ});
+ CHECK(checkFix(*f).health==Health::Unknown&&has(f->summary,L"drive C:"));
+ const auto before=fake::keys()[key][L"BootExecute"];
+ const std::vector<std::wstring> expected={L"autocheck autochk /p \\??\\C:",L"autocheck autochk *",L"avscan /boot"};
+ Fix plan=*f;plan.steps=scan(f->id);
+ CHECK(plan.steps.size()==1&&plan.steps[0].expectedMultiBytes==before.bytes&&multiSzNames(stepVal(plan.steps[0]))==expected);
+ std::vector<journal::Entry> session;
+ CHECK(run(plan,session).ok&&multiSzNames(fake::keys()[key][L"BootExecute"])==expected&&scan(f->id).empty());
+ CHECK(undoAll(session)==0&&fake::keys()[key][L"BootExecute"].bytes==before.bytes);}
+static void unblockTools(){fresh();const auto*f=findP(9024);const std::wstring hkcu=L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",cmd=L"HKLM\\Software\\Policies\\Microsoft\\Windows\\System";
+ CHECK(checkFix(*f).health==Health::Healthy);
+ fake::keys()[hkcu][L"DisableTaskMgr"]=fake::dword(0);CHECK(checkFix(*f).health==Health::Healthy); // 0: allowed
+ fake::keys()[hkcu][L"DisableRegistryTools"]=fake::dword(1);fake::keys()[cmd][L"DisableCMD"]=fake::dword(2);
+ CHECK(checkFix(*f).health==Health::Problem&&has(checkFix(*f).why,L"DisableRegistryTools is set"));
+ fake::domain()=true;CHECK(checkFix(*f).health==Health::Warning&&has(checkFix(*f).why,L"in a domain"));fake::domain()=false;
+ std::vector<journal::Entry> session;CHECK(run(*f,session).ok&&fake::keys()[hkcu].empty()&&fake::keys()[cmd].empty()&&checkFix(*f).health==Health::Healthy);
+ fake::screenUser()=L"Pat";{const auto c=checkFix(*f);CHECK(c.health==Health::Warning&&has(c.why,L"apply to Technician, the account WayFix runs as, not to Pat"));} // elevated for another account: no false OK
+ fake::screenUser()=L"technician";CHECK(checkFix(*f).health==Health::Healthy&&checkFix(*findP(9025)).health==Health::Healthy);fake::screenUser().clear(); // same account; 9025 has no HKCU step
+ CHECK(undoAll(session)==0&&regDword(hkcu.c_str(),L"DisableRegistryTools")==1&&regDword(cmd.c_str(),L"DisableCMD")==2&&fake::keys()[hkcu].count(L"DisableTaskMgr"));}
+static void defenderLeftovers(){fresh();const auto*f=findP(9025);const std::wstring def=L"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender";
+ fake::keys()[def][L"DisableAntiSpyware"]=fake::dword(1);fake::keys()[def+L"\\Real-Time Protection"][L"DisableRealtimeMonitoring"]=fake::dword(1);fake::keys()[def][L"PUAProtection"]=fake::dword(1);
+ CHECK(checkFix(*f).health==Health::Problem);
+ std::vector<journal::Entry> session;CHECK(run(*f,session).ok&&!fake::keys()[def].count(L"DisableAntiSpyware")&&fake::keys()[def+L"\\Real-Time Protection"].empty()&&regDword(def.c_str(),L"PUAProtection")==1); // other Defender policies stay
+ CHECK(undoAll(session)==0&&regDword(def.c_str(),L"DisableAntiSpyware")==1&&regDword((def+L"\\Real-Time Protection").c_str(),L"DisableRealtimeMonitoring")==1);}
+static void imageHijack(){fresh();const auto*f=findP(kHijackFix);const std::wstring ifeo=L"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options";
+ CHECK(checkFix(*f).health==Health::Healthy&&scan(f->id).empty());
+ fake::keys()[ifeo+L"\\taskmgr.exe"][L"Debugger"]=sz(L"C:\\evil\\x.exe");fake::keys()[ifeo+L"\\notepad.exe"][L"GlobalFlag"]=fake::dword(2);
+ fake::keys()[L"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\msmpeng.exe"][L"Debugger"]=sz(L"svchost.exe");
+ const auto c=checkFix(*f);CHECK(c.health==Health::Warning&&has(c.why,L"taskmgr.exe opens C:\\evil\\x.exe")&&has(c.why,L"msmpeng.exe opens svchost.exe"));
+ Fix plan=*f;plan.steps=scan(f->id);CHECK(plan.steps.size()==2);
+ std::vector<journal::Entry> session;CHECK(run(plan,session).ok&&fake::keys()[ifeo+L"\\taskmgr.exe"].empty()&&regDword((ifeo+L"\\notepad.exe").c_str(),L"GlobalFlag")==2&&scan(f->id).empty());
+ CHECK(undoAll(session)==0&&valText(fake::keys()[ifeo+L"\\taskmgr.exe"][L"Debugger"])==L"C:\\evil\\x.exe");}
+static void winlogonRestore(){fresh();const auto*f=findP(9027);const std::wstring wl=L"\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+ fake::keys()[L"HKLM"+wl][L"Shell"]=sz(L"explorer.exe");fake::keys()[L"HKLM"+wl][L"Userinit"]=sz(L"C:\\WINDOWS\\system32\\userinit.exe,");
+ CHECK(checkFix(*f).health==Health::Healthy); // the same path in other letters is the default
+ fake::keys()[L"HKCU"+wl][L"Shell"]=sz(L"C:" L"\\Users\\x\\AppData\\run.exe");CHECK(checkFix(*f).health==Health::Problem&&has(checkFix(*f).why,L"run.exe"));
+ fake::keys()[L"HKLM"+wl][L"Userinit"]=sz(L"C:\\Windows\\system32\\userinit.exe,C:\\bad.exe");CHECK(has(checkFix(*f).why,L"bad.exe"));
+ std::vector<journal::Entry> session;CHECK(run(*f,session).ok&&valText(fake::keys()[L"HKLM"+wl][L"Userinit"])==L"C:\\Windows\\system32\\userinit.exe,"&&!fake::keys()[L"HKCU"+wl].count(L"Shell"));
+ CHECK(undoAll(session)==0&&has(valText(fake::keys()[L"HKLM"+wl][L"Userinit"]),L"bad.exe")&&valText(fake::keys()[L"HKCU"+wl][L"Shell"])==L"C:" L"\\Users\\x\\AppData\\run.exe");}
+
+int main(){offlineWindows();savedRunMatchesInstallation();hiveMountsAreOwned();undoAgeLimit();c4Flags();ghostScan();bluetoothAndAudio();cameraMicPrivacy();c3Flags();wmiRepair();storeFixes();searchIndexRebuild();iconCacheAtRestart();temporaryProfile();timeSync();pageFileReset();groupPolicyReset();c2Flags();proxyReset();dnsAndNcsi();firewallReset();bitsAndDeliveryOptimization();c1Flags();fastStartupOff();stuckInSafeMode();checkDiskNextStart();unblockTools();defenderLeftovers();imageHijack();winlogonRestore();repairText();repairOnline();repairNeedsMedia();repairOffline();repairStopsAndFailures();recordsRoundTrip();undoAfterClosing();undoRefusesLaterChange();undoRefusesRecreatedValue();pendingRecords();fileUndoAcrossSavedRuns();storeKeepsThirtyDays();successiveFileUndo();fileUndoOnScratch();guardedFilePublication();undoRefusesChangedRegistryValue();desktopFollowsKnownFolder();associationsKeepUserChoice();commandFailureKeepsOutput();attributeContainmentUsesNormalizedBoundaries();attributeParentSwapIsRefused();undoBackupLivesInMemory();expandIsStrict();attributeWalkRefusesRedirectedRoot();startThatStaysStoppedFails();commandsUseFullPaths();userFoldersIgnoreEnvironment();nativePathNeedsLeftBoundary();pendingServiceIsPolled();reviewWarnsOfRunningDependents();reviewSaysMissingHostsCopyIsSkipped();windowsFolderIgnoresEnvironment();ffsRowsMatchChecklist();combinationsConcatenate();filterScanFindsInvalid();filterScanIgnoresCaseAndAutocheck();noInvalidFiltersCannotRun();hostsResetBacksUpThenWrites();renameTwiceUsesNextFreeName();hostsBackupNeverOverwritten();hostsResetWithNoHostsFile();spoolerCleanupStopsDeletesStarts();restartNeededFlagged();noLeaveOutItems();
  catalogMatchesChecklist();reviewNamesEveryChange();runJournalsBeforeChange();failureStopsAndUndoesOnlyRun();commandMarkedPermanent();benchLogLine();optionalStepsSkippedUnlessChosen();affectedCountAndAttributeUndo();hiddenSubfoldersAreUnhidden();undoRestoresEveryKind();protectedServiceIsSkippedNotFailed();fileWriteUndoUsesBackupCopy();nativePathMapsSystem32WhenWow64();quotedSystem32CommandMapped();deleteValidatesAllDirsFirst();deleteRefusesUnsafeTargets();reviewListsFilesThatWouldChange();
  presetsExact();unsupportedRefusedBeforeChange();revertsWithoutInput();keepCancels();keepPersists();
  stopThenStartUndo();stopTimeoutStopsTheFix();renameUndoAfterRebuild();failedStepStillRestartsServices();alreadyStoppedRecordsNothing();missingServiceSkippedWithNote();copyStepUndo();subkeysFromFake();

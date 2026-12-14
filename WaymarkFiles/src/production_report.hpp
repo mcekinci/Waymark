@@ -1,7 +1,7 @@
 #pragma once
 #include "os_display_name.hpp"
 // Production Report: the build sheet printed for each finished computer (order ID on top, one page of hardware facts).
-// Layout follows the shop's earlier HWiNFO + msinfo32 sheets (D:\E-To-Print\2104xx.txt), fixed for paper: the header is
+// Laid out as a classic printed build sheet, fixed for paper: the header is
 // part of the text, labels are padded with spaces (tabs vanished in print), no line passes 80 characters and every line
 // ends with CR LF. Facts come from Windows only (SMBIOS, registry, SetupAPI, DXGI, EDID, storage IOCTLs, PDH); values
 // that need a kernel driver (multipliers, bus clock, memory timings) are not shown.
@@ -26,7 +26,7 @@
 #pragma comment(lib,"advapi32.lib")
 namespace production {
 struct Gpu {std::wstring name,pnp,type,description,ram,driver;};
-struct Facts {std::wstring computer,cpu,clock,motherboard,bios,chipset,memory,os,monitorName,monitorPart,bluetooth;
+struct Facts {std::wstring computer,serial,cpu,clock,motherboard,bios,chipset,memory,os,monitorName,monitorPart,bluetooth;
  std::vector<std::wstring> modules,sound,network,otherOs;std::vector<std::pair<std::wstring,std::wstring>> graphics,drives;Gpu gpu;};
 // ---------- layout ----------
 constexpr size_t width=80;
@@ -39,7 +39,7 @@ inline std::wstring line(const std::wstring&label,size_t pad,std::wstring value)
   std::wstring part=value.substr(0,cut);while(!part.empty()&&part.back()==L' ')part.pop_back();out+=lead+part+L"\r\n";value=value.substr(cut);while(!value.empty()&&value.front()==L' ')value.erase(0,1);if(value.empty())return out;}}
 // An empty header leaves the sheet without its centred title line (the file name still comes from the report number).
 inline std::wstring format(const std::wstring&header,const Facts&f){std::wstring r;if(!header.empty()){r.assign(header.size()<width?(width-header.size())/2:0,L' ');r+=header+L"\r\n\r\n";}auto s=[&](const wchar_t*l,const std::wstring&v){r+=line(l,15,v);};
- s(L"Computer:",f.computer);s(L"CPU:",f.cpu);if(!f.clock.empty())s(L"",f.clock);s(L"Motherboard:",f.motherboard);s(L"BIOS:",f.bios);s(L"Chipset:",f.chipset);s(L"Memory:",f.memory);for(auto&m:f.modules)s(L"",L"- "+m);
+ s(L"Computer:",f.computer);if(!f.serial.empty())s(L"Serial number:",f.serial);s(L"CPU:",f.cpu);if(!f.clock.empty())s(L"",f.clock);s(L"Motherboard:",f.motherboard);s(L"BIOS:",f.bios);s(L"Chipset:",f.chipset);s(L"Memory:",f.memory);for(auto&m:f.modules)s(L"",L"- "+m);
  for(auto&g:f.graphics){s(L"Graphics:",g.first);if(!g.second.empty())s(L"",g.second);}for(auto&d:f.drives)s(d.first.c_str(),d.second);for(auto&a:f.sound)s(L"Sound:",a);for(auto&n:f.network)s(L"Network:",n);s(L"OS:",f.os);for(size_t i=0;i<f.otherOs.size();++i)s(i?L"":L"Other OS:",f.otherOs[i]);
  auto d=[&](const wchar_t*l,const std::wstring&v){r+=line(l,23,v);};
  if(!f.monitorName.empty()){r+=L"\r\n";d(L"Monitor Name:",f.monitorName);if(!f.monitorPart.empty())d(L"Monitor Name (Manuf):",f.monitorPart);}
@@ -47,20 +47,29 @@ inline std::wstring format(const std::wstring&header,const Facts&f){std::wstring
  if(!f.bluetooth.empty()){r+=L"\r\n";d(L"Name:",f.bluetooth);d(L"Adapter Type:",L"Ethernet 802.3");d(L"Product Type:",L"Bluetooth Device (Personal Area Network)");d(L"Installed:",L"Yes");}
  return r;}
 // The header as a file name: characters Windows refuses become '-', no leading or trailing dots or spaces.
-inline std::wstring fileName(std::wstring h){for(auto&c:h)if(c<32||wcschr(L"\\/:*?\"<>|",c))c=L'-';while(!h.empty()&&(h.back()==L' '||h.back()==L'.'))h.pop_back();while(!h.empty()&&(h.front()==L' '||h.front()==L'.'))h.erase(0,1);return h.empty()?h:h+L".txt";}
+inline std::wstring fileName(std::wstring h){for(auto&c:h)if(c<32||wcschr(L"\\/:*?\"<>|",c))c=L'-';while(!h.empty()&&(h.back()==L' '||h.back()==L'.'))h.pop_back();
+ // A number typed as "Order 12.txt" saves as "Order 12.txt", not "Order 12.txt.txt". The typed .txt goes before the leading
+ // spaces and dots, so " .txt" is no name at all rather than "txt.txt".
+ if(h.size()>=4&&_wcsicmp(h.c_str()+h.size()-4,L".txt")==0){h.resize(h.size()-4);while(!h.empty()&&(h.back()==L' '||h.back()==L'.'))h.pop_back();}
+ while(!h.empty()&&(h.front()==L' '||h.front()==L'.'))h.erase(0,1);
+ return h.empty()?h:h+L".txt";}
 // ASCII only, so any printer path prints it as shown: (R)/(TM) marks dropped, anything else outside ASCII becomes '?'.
 inline std::string ascii(const std::wstring&t){std::string o;o.reserve(t.size());for(wchar_t c:t)if(c==0xAE||c==0x2122)continue;else o+=c<128?char(c):'?';return o;}
 inline std::wstring tidy(std::wstring s){for(auto mark:{L"(R)",L"(TM)",L"(tm)",L"\u00ae",L"\u2122"})for(size_t at;(at=s.find(mark))!=std::wstring::npos;)s.erase(at,wcslen(mark));
  for(size_t at;(at=s.find(L"  "))!=std::wstring::npos;)s.erase(at,1);while(!s.empty()&&s.back()==L' ')s.pop_back();while(!s.empty()&&s.front()==L' ')s.erase(0,1);return s;}
 // ---------- pure parsers and tables (unit-tested) ----------
-struct Smbios {std::wstring biosVersion,biosDate,systemMaker,systemProduct,systemSerial,boardMaker,boardProduct;std::vector<std::wstring> modules;unsigned long long totalMB=0;unsigned clock=0;};
+// Firmware filler ("To be filled by O.E.M.", "Default string", "System Serial Number", all zeros) is no serial; same rule as Home's PC strip.
+inline bool placeholder(const std::wstring&text){std::wstring key;for(wchar_t c:text){if(c>=L'A'&&c<=L'Z')c+=L'a'-L'A';if((c>=L'a'&&c<=L'z')||(c>=L'0'&&c<=L'9'))key+=c;}
+ for(auto filler:{L"tobefilledbyoem",L"defaultstring",L"notspecified",L"unknown",L"none",L"systemserialnumber",L"baseboardserialnumber",L"serialnumber",L"notapplicable",L"oem"})if(key==filler)return true;
+ return key.find_first_not_of(L'0')==std::wstring::npos;}
+struct Smbios {std::wstring biosVersion,biosDate,systemMaker,systemProduct,systemSerial,boardMaker,boardProduct,boardSerial;std::vector<std::wstring> modules;unsigned long long totalMB=0;unsigned clock=0;};
 inline std::wstring jedec(const std::wstring&maker){static const std::pair<const wchar_t*,const wchar_t*> ids[]={{L"0198",L"Kingston"},{L"9801",L"Kingston"},{L"2C00",L"Micron"},{L"802C",L"Micron"},{L"CE00",L"Samsung"},{L"80CE",L"Samsung"},{L"AD00",L"SK Hynix"},{L"80AD",L"SK Hynix"},{L"859B",L"Crucial"},{L"9B85",L"Crucial"},{L"04CD",L"G.Skill"},{L"CD04",L"G.Skill"},{L"029E",L"Corsair"},{L"9E02",L"Corsair"}};
  for(auto&i:ids)if(_wcsicmp(maker.c_str(),i.first)==0)return i.second;return maker;}
 inline Smbios parseSmbios(const std::vector<BYTE>&raw){Smbios s;if(raw.size()<8)return s;const BYTE*t=raw.data()+8;const size_t n=std::min<size_t>(*(const DWORD*)(raw.data()+4),raw.size()-8);
  for(size_t at=0;at+4<=n;){const BYTE type=t[at],len=t[at+1];if(len<4||at+len>n)break;const BYTE*f=t+at;std::vector<std::wstring> str;size_t p=at+len;
   while(p<n&&t[p]){std::wstring v;while(p<n&&t[p])v+=wchar_t(t[p++]);++p;str.push_back(tidy(v));}if(p<n&&!t[p]&&str.empty())++p;++p; // strings, then the double NUL
   auto get=[&](size_t off)->std::wstring{if(off>=len||!f[off]||f[off]>str.size())return L"";return str[f[off]-1];};auto word=[&](size_t off)->unsigned{return off+1<len?unsigned(f[off]|(f[off+1]<<8)):0;};
-  if(type==0){s.biosVersion=get(5);s.biosDate=get(8);}else if(type==1){s.systemMaker=get(4);s.systemProduct=get(5);s.systemSerial=get(7);for(auto filler:{L"to be filled by o.e.m.",L"default string",L"system serial number",L"not specified",L"none"})if(_wcsicmp(s.systemSerial.c_str(),filler)==0)s.systemSerial.clear();}else if(type==2&&s.boardProduct.empty()){s.boardMaker=get(4);s.boardProduct=get(5);}
+  if(type==0){s.biosVersion=get(5);s.biosDate=get(8);}else if(type==1){s.systemMaker=get(4);s.systemProduct=get(5);s.systemSerial=get(7);if(placeholder(s.systemSerial))s.systemSerial.clear();}else if(type==2&&s.boardProduct.empty()){s.boardMaker=get(4);s.boardProduct=get(5);s.boardSerial=get(7);if(placeholder(s.boardSerial))s.boardSerial.clear();}
   else if(type==17&&len>=0x1B){unsigned size=word(0x0C);unsigned long long mb=size==0x7FFF&&len>=0x20?*(const DWORD*)(f+0x1C):(size&0x8000)?(size&0x7FFF)/1024:size;
    if(size&&size!=0xFFFF&&mb){const BYTE kind=f[0x12];const wchar_t*name=kind==0x22?L"DDR5":kind==0x23?L"LPDDR5":kind==0x1A?L"DDR4":kind==0x1E?L"LPDDR4":kind==0x18?L"DDR3":kind==0x1D?L"LPDDR3":L"DRAM";
     unsigned speed=word(0x15);if(speed==0xFFFF&&len>=0x58)speed=*(const DWORD*)(f+0x54);unsigned configured=len>=0x22?word(0x20):0;if(configured==0xFFFF&&len>=0x5C)configured=*(const DWORD*)(f+0x58);if(!s.clock)s.clock=(configured?configured:speed)/2;
@@ -68,6 +77,8 @@ inline Smbios parseSmbios(const std::vector<BYTE>&raw){Smbios s;if(raw.size()<8)
     s.modules.push_back(m);s.totalMB+=mb;}}
   at=p;if(type==127)break;}
  return s;}
+// The PC's serial; shop-built PCs often leave it as filler, then the motherboard's serial is the best there is.
+inline std::wstring serial(const Smbios&s){return !s.systemSerial.empty()?s.systemSerial:s.boardSerial.empty()?L"":s.boardSerial+L" (motherboard)";}
 inline std::wstring codename(unsigned model){switch(model){case 0xC5:return L"Arrow Lake-H";case 0xC6:return L"Arrow Lake-S/HX";case 0xB5:return L"Arrow Lake-U";case 0xAA:case 0xAC:return L"Meteor Lake";case 0xBD:return L"Lunar Lake";case 0xCC:return L"Panther Lake";
  case 0xB7:case 0xBF:return L"Raptor Lake-S/HX";case 0xBA:return L"Raptor Lake-P";case 0x97:return L"Alder Lake-S";case 0x9A:return L"Alder Lake-P";default:return L"";}}
 inline std::wstring subsystemVendor(unsigned id){switch(id){case 0x1558:return L"CLEVO/KAPOK COMPUTER";case 0x1043:return L"ASUSTeK";case 0x17AA:return L"Lenovo";case 0x103C:return L"HP";case 0x1028:return L"Dell";case 0x1462:return L"MSI";case 0x1025:return L"Acer";case 0x144D:return L"Samsung";case 0x1414:return L"Microsoft";case 0x1D05:return L"Tongfang";case 0x1D72:return L"Xiaomi";default:return L"";}}
@@ -213,6 +224,7 @@ inline std::map<DWORD,std::wstring> drives(Facts& f,bool withUsb=false,std::map<
 inline Facts collect(){Facts f;const auto sm=readSmbios();
  const wchar_t*bios=L"HARDWARE\\DESCRIPTION\\System\\BIOS";auto pick=[](const std::wstring&a,const std::wstring&b){return a.empty()?tidy(b):a;};
  f.computer=pick(sm.systemMaker,reg(HKEY_LOCAL_MACHINE,bios,L"SystemManufacturer"))+L" "+pick(sm.systemProduct,reg(HKEY_LOCAL_MACHINE,bios,L"SystemProductName"));
+ f.serial=serial(sm);
  f.motherboard=pick(sm.boardMaker,reg(HKEY_LOCAL_MACHINE,bios,L"BaseBoardManufacturer"))+L" "+pick(sm.boardProduct,reg(HKEY_LOCAL_MACHINE,bios,L"BaseBoardProduct"));
  f.bios=pick(sm.biosVersion,reg(HKEY_LOCAL_MACHINE,bios,L"BIOSVersion"))+L", "+pick(sm.biosDate,reg(HKEY_LOCAL_MACHINE,bios,L"BIOSReleaseDate"));
  std::wstring code;

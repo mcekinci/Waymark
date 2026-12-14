@@ -26,6 +26,10 @@ static HRESULT WINAPI fixtureTaskDialog(const TASKDIALOGCONFIG*c,int*pressed,int
 #define APP_PREFERENCES_TEST // No real registry provider in the inert UI fixtures.
 #endif
 #include "app_preferences.hpp"
+#ifdef TEMP_CLEANER_TEST
+// The inert fixture has no settings store: the shared settings lock always refuses, so nothing is written.
+namespace app_preferences::backend { DWORD lock(HANDLE& h){h=nullptr;return ERROR_ACCESS_DENIED;} void unlock(HANDLE){} }
+#endif
 #include "temp_cleaner_core.hpp"
 #include "offline_windows.hpp" // sizeText: the suite's byte-size formatter
 #pragma comment(lib,"user32.lib")

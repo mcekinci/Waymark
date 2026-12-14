@@ -5,7 +5,7 @@
 #include <iostream>
 #include <filesystem>
 int wmain(int argc,wchar_t** argv){
- assert(home::tools.size()==18&&home::action(110)==10&&home::action(111)==11&&home::action(113)==-1&&home::action(114)==-1&&home::action(115)==13&&home::action(119)==17&&home::action(120)==-1);
+ assert(home::tools.size()==19&&home::action(110)==10&&home::action(111)==11&&home::action(113)==-1&&home::action(114)==-1&&home::action(115)==13&&home::action(119)==17&&home::action(120)==18&&home::action(121)==-1);
  // WayMon (processes) is the last Diagnostics row, after WaySense; it opens the same exe as its All tools entry.
  assert(!wcscmp(home::tools[17].name,L"WayMon")&&!wcscmp(home::tools[17].x64,L"Processes\\WaymarkProcesses.exe")&&!wcscmp(home::tools[17].x86,home::tools[17].x64)&&!wcscmp(home::arm64ToolPath(17),home::tools[17].x64)&&home::tools[17].icon==114&&!home::tools[17].args&&!home::tools[17].command);
  // WayLate (latency checker) is the second Troubleshoot and repair row, after WayFix.
@@ -17,7 +17,7 @@ int wmain(int argc,wchar_t** argv){
  // Support Tools is folded into Home (0.9.2): Windows Recovery takes its Start here card, the vendor tools have rows that open through WaymarkSupport.exe.
  assert(!wcscmp(home::tools[6].name,L"Windows Recovery")&&wcsstr(home::tools[6].x64,L"Support\\X64\\WaymarkWindowsRecovery.exe")&&home::tools[6].icon==108&&!home::tools[6].args);
  assert(!wcscmp(home::tools[12].name,L"WayNet")&&wcsstr(home::tools[12].x64,L"WaymarkNetworkRescue.exe")); // display rename of Network Rescue; the exe keeps its name
- assert((home::groupCounts==std::array<int,4>{4,4,4,3})&&(home::newTools==std::array<int,4>{3,12,13,14}));
+ assert((home::groupCounts==std::array<int,4>{4,4,5,3})&&(home::newTools==std::array<int,1>{18}));
 
  for(size_t i=0;i<home::tools.size();++i)for(size_t j=i+1;j<home::tools.size();++j)assert(home::tools[i].icon!=home::tools[j].icon); // every tool has its own logo
  assert(!wcscmp(home::tools[0].name,L"WayFile")&&!wcscmp(home::tools[10].name,L"WayDisk")&&home::tools[10].icon==107);
@@ -29,14 +29,16 @@ int wmain(int argc,wchar_t** argv){
  assert(home::action(500)==-1&&home::action(501)==-1); // the pill toolbar is gone
  for(int i=0;i<int(home::tools.size());++i){
   const auto&t=home::tools[size_t(i)];assert(home::action(home::controlId(i))==i);
-  assert(wcscmp(t.name,L"Data Recovery")&&wcscmp(t.name,L"Partition Recovery")&&!wcsstr(t.x64,L"WaymarkSupport.exe")&&!wcsstr(t.x86,L"WaymarkSupport.exe"));
-  assert(t.command!=3147&&!wcsstr(t.name,L"Field Notes"));assert(t.name[0]&&t.about[0]);assert(t.command==home::Catalog||(t.x64[0]&&t.x86[0]));
+  assert(wcscmp(t.name,L"Data Recovery")&&wcscmp(t.name,L"Partition Recovery")&&!wcsstr(t.x64,L"WaymarkSupport.exe")&&(!t.x86||!wcsstr(t.x86,L"WaymarkSupport.exe")));
+  assert(t.command!=3147&&!wcsstr(t.name,L"Field Notes"));assert(t.name[0]&&t.about[0]);assert(t.command==home::Catalog||(t.x64[0]&&(!t.x86||t.x86[0])));
   assert(!t.command||t.command==home::Catalog||workspace::find(t.command));
  }
  if(argc==2){const std::filesystem::path root(argv[1]);for(const auto& t:home::tools){if(t.command==home::Catalog)continue;
 #ifdef _WIN64
   const auto path=root/t.x64;
 #else
+  // X64 only (Waymark PE).
+  if(!t.x86)continue;
   const auto path=root/t.x86;
 #endif
   if(!std::filesystem::is_regular_file(path)){std::wcerr<<L"Missing tool route: "<<path<<L"\n";return 1;}
@@ -55,7 +57,7 @@ int wmain(int argc,wchar_t** argv){
 #endif
   if(!feature.windows&&relative&&!std::filesystem::is_regular_file(root/relative)){std::wcerr<<L"Missing catalog route: "<<relative<<L"\n";return 1;}
  }std::cout<<"PASS: dashboard and catalog tool routes exist in the preserved runtime; no tool launched\n";}
- assert(home::action(99)==-1&&home::action(120)==-1&&home::action(499)==-1&&home::action(507)==-1);
+ assert(home::action(99)==-1&&home::action(121)==-1&&home::action(499)==-1&&home::action(507)==-1);
  assert(!wcscmp(home::tools[3].name,L"WayRemove")&&!wcscmp(home::tools[3].x64,L"..\\..\\Support\\X64\\WaymarkWayRemove.exe")&&!wcscmp(home::tools[3].x86,L"..\\..\\Support\\X86\\WaymarkWayRemove.exe")&&home::tools[3].icon==118&&!home::tools[3].args&&!home::tools[3].command&&!home::arm64ToolPath(3));
  for(unsigned command:{3156u,42816u,3363u}){
   const auto* feature=workspace::find(command);
@@ -69,13 +71,13 @@ int wmain(int argc,wchar_t** argv){
  const auto overlaps=[](const layout::Box& a,const layout::Box& b){return !(a.x+a.w<=b.x||b.x+b.w<=a.x||a.y+a.h<=b.y||b.y+b.h<=a.y);};
  const auto inside=[](const layout::Box& a,const layout::Box& b){return a.x>=b.x&&a.y>=b.y&&a.x+a.w<=b.x+b.w&&a.y+a.h<=b.y+b.h;};
  for(int width:{640,680,759,760,900,999,1000,1040,1400})for(int recent:{0,3}){
-  const auto g=home::geometry(width,false,recent);assert(g.body.tiles.size()==18&&g.body.labels.size()==5&&g.strip.x==24&&g.strip.x+g.strip.w==width-24&&g.strip.h>=56&&g.strip.y>=64);
+  const auto g=home::geometry(width,false,recent);assert(g.body.tiles.size()==19&&g.body.labels.size()==5&&g.strip.x==24&&g.strip.x+g.strip.w==width-24&&g.strip.h>=56&&g.strip.y>=64);
   const int bottom=g.strip.y+g.strip.h;
   assert(recent?g.recent.y>=bottom+12&&g.recent.h==44+recent*28&&g.groups[0].y>=g.recent.y+g.recent.h+12:g.recent.h==0&&g.groups[0].y>=bottom+12);
   for(size_t i=0;i<g.body.tiles.size();++i){const auto&a=g.body.tiles[i];assert(a.w>0&&a.h>0&&a.x>=24&&a.x+a.w<=width-24);
    for(size_t j=i+1;j<g.body.tiles.size();++j)assert(!overlaps(a,g.body.tiles[j]));}
   assert(g.body.footer>=g.body.tiles.back().y+g.body.tiles.back().h);
-  assert((home::cardOrder==std::array<int,18>{0,10,6,1,2,3,15,4,11,14,17,5,16,13,12,7,8,9}));
+  assert((home::cardOrder==std::array<int,19>{0,10,6,1,2,3,15,4,11,14,17,5,16,13,12,18,7,8,9}));
   // Each Start here card holds its open button; links sit inside the card, below the button, apart from each other.
   for(size_t card=0;card<3;++card){const auto& c=g.cards[card];const auto& tile=g.body.tiles[size_t(home::cardOrder[card])];assert(inside(tile,c));
    for(size_t l=0;l<home::links.size();++l)if(home::links[l].tool==home::cardOrder[card]){const auto& link=g.links[l];assert(inside(link,c)&&link.y>=tile.y+tile.h&&link.x>=c.x+16&&link.x+link.w<=c.x+c.w-16);
@@ -93,6 +95,8 @@ int wmain(int argc,wchar_t** argv){
   if(width<1000)assert(all.y==events.y&&all.x<events.x);
   else assert(all.y==events.y&&events.x==g.cards[1].x&&g.body.tiles[9].x==g.cards[2].x); // wide: Workspace is one row of three
   const auto noticed=home::geometry(width,true,recent);for(size_t i=0;i<g.body.tiles.size();++i)assert(noticed.body.tiles[i].y==g.body.tiles[i].y+56);
+  {const auto found=home::geometry(width,true,recent,0,44,150);assert(found.findings.y==noticed.notice.y+56&&found.findings.h==150&&(recent==0||found.recent.y==found.findings.y+164));
+   for(size_t i=0;i<g.body.tiles.size();++i)assert(found.body.tiles[i].y==noticed.body.tiles[i].y+164);} // the Findings card sits under the notice and pushes the rest down
   assert(g.body.height==g.body.footer+4);
   if(width>=1000){
    // Wide: System maintenance, Diagnostics, Troubleshoot and repair side by side under the cards (four rows each); Workspace starts the next row.

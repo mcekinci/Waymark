@@ -7,6 +7,8 @@
 #include <vector>
 #include <utility>
 #pragma comment(lib,"advapi32.lib")
+#include "legacy_registry.hpp"
+#include "waymark_local.hpp"
 namespace app_preferences {
 using Bytes=std::vector<unsigned char>;
 enum class ProcessPriority : unsigned char { Idle, Normal, High };
@@ -45,9 +47,13 @@ namespace backend {
 // Defined by the test translation unit; real Win32 registry and mutex code is excluded.
 DWORD read(bool&,Bytes&);DWORD write(const Bytes&);DWORD flush();DWORD lock(HANDLE&);void unlock(HANDLE);
 #else
-constexpr wchar_t key[]=L"Software\\Waymark\\Preferences", value[]=L"Config";
-inline DWORD read(bool& exists,Bytes& out) {
- HKEY h=nullptr;LSTATUS e=RegOpenKeyExW(HKEY_CURRENT_USER,key,0,KEY_QUERY_VALUE|KEY_WOW64_64KEY,&h);
+// Since 0.9.8.5 the preferences live in %LOCALAPPDATA%\Waymark\settings.ini, [Preferences] Config = 32 hex digits.
+// The HKCU value of 0.9.8 and earlier is moved there the first time it is read, and then deleted.
+constexpr wchar_t section[]=L"Preferences", value[]=L"Config";
+inline std::wstring& legacyKey(){static std::wstring k=L"Software\\Waymark\\Preferences";return k;}
+inline std::wstring& settingsFile(){static std::wstring f=waymark_local::settingsFile();return f;}
+inline DWORD readRegistry(bool& exists,Bytes& out) {
+ HKEY h=nullptr;LSTATUS e=RegOpenKeyExW(HKEY_CURRENT_USER,legacyKey().c_str(),0,KEY_QUERY_VALUE|KEY_WOW64_64KEY,&h);
  if(e==ERROR_FILE_NOT_FOUND){exists=false;out.clear();return 0;}if(e)return static_cast<DWORD>(e);
  DWORD type=0,size=0;e=RegQueryValueExW(h,value,nullptr,&type,nullptr,&size);
  if(e==ERROR_FILE_NOT_FOUND){const LSTATUS close=RegCloseKey(h);if(close)return static_cast<DWORD>(close);exists=false;out.clear();return 0;}
@@ -57,11 +63,38 @@ inline DWORD read(bool& exists,Bytes& out) {
  if(e)return static_cast<DWORD>(e);if(close)return static_cast<DWORD>(close);
  if(type!=REG_BINARY||size!=16)return ERROR_INVALID_DATA;exists=true;out=std::move(bytes);return 0;
 }
-inline DWORD write(const Bytes& bytes) {
- HKEY h=nullptr;LSTATUS e=RegCreateKeyExW(HKEY_CURRENT_USER,key,0,nullptr,0,KEY_SET_VALUE|KEY_WOW64_64KEY,nullptr,&h,nullptr);if(e)return static_cast<DWORD>(e);
- e=RegSetValueExW(h,value,0,REG_BINARY,bytes.data(),static_cast<DWORD>(bytes.size()));const LSTATUS close=RegCloseKey(h);return static_cast<DWORD>(e?e:close);
+inline DWORD readFile(bool& exists,Bytes& out) {
+ // No usable Local AppData: the registry value still loads.
+ if(settingsFile().empty()){exists=false;out.clear();return 0;}
+ wchar_t text[40]{};const DWORD n=GetPrivateProfileStringW(section,value,L"",text,_countof(text),settingsFile().c_str());
+ if(!n){exists=false;out.clear();return 0;}
+ if(n!=32)return ERROR_INVALID_DATA;
+ Bytes bytes(16);
+ for(size_t i=0;i<32;++i){const wchar_t c=text[i];const int d=c>=L'0'&&c<=L'9'?c-L'0':c>=L'a'&&c<=L'f'?c-L'a'+10:-1;if(d<0)return ERROR_INVALID_DATA;bytes[i/2]=static_cast<unsigned char>(bytes[i/2]*16+d);}
+ exists=true;out=std::move(bytes);return 0;
 }
-inline DWORD flush() { HKEY h=nullptr;LSTATUS e=RegOpenKeyExW(HKEY_CURRENT_USER,key,0,KEY_QUERY_VALUE|KEY_WOW64_64KEY,&h);if(e)return static_cast<DWORD>(e);e=RegFlushKey(h);const LSTATUS close=RegCloseKey(h);return static_cast<DWORD>(e?e:close); }
+inline DWORD write(const Bytes& bytes) {
+ if(settingsFile().empty())return ERROR_PATH_NOT_FOUND;
+ std::wstring text;for(auto b:bytes){constexpr wchar_t hex[]=L"0123456789abcdef";text+=hex[b>>4];text+=hex[b&15];}
+ return WritePrivateProfileStringW(section,value,text.c_str(),settingsFile().c_str())?0:GetLastError();
+}
+// WritePrivateProfileString writes the file through; there is no cache to flush.
+inline DWORD flush() { return 0; }
+inline DWORD lock(HANDLE& out);inline void unlock(HANDLE h);
+// The file wins once it has a value. Otherwise the old registry value is used and moved: written, read back,
+// then deleted from HKCU. A failed move keeps the registry value and removes a half-written file value.
+inline DWORD read(bool& exists,Bytes& out) {
+ const DWORD e=readFile(exists,out);if(e||exists)return e;
+ bool old=false;Bytes bytes;const DWORD legacy=readRegistry(old,bytes);if(legacy||!old)return legacy;
+ HANDLE held=nullptr;
+ if(!lock(held)){
+  bool moved=false;Bytes check;
+  if(!write(bytes)&&!readFile(moved,check)&&moved&&check==bytes)legacy_registry::forget(legacyKey(),value);
+  else WritePrivateProfileStringW(section,value,nullptr,settingsFile().c_str());
+  unlock(held);
+ }
+ exists=true;out=std::move(bytes);return 0;
+}
 inline DWORD lock(HANDLE& out) {
  HANDLE token=nullptr;if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token))return GetLastError();
  DWORD size=0;GetTokenInformation(token,TokenUser,nullptr,0,&size);if(!size){const DWORD e=GetLastError();CloseHandle(token);return e;}

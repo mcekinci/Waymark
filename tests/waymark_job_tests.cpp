@@ -1,4 +1,5 @@
 // Hidden Job controls (WayLog, Preferences, About) with memory-only registry, clipboard and save boundaries; no dialogs.
+#define FIXTURE_FAKE_SETTINGS_FILE
 #include "bench_state_fixture.hpp"
 #define WAYMARK_JOB_TEST
 #include "../src/waymark_job.cpp"
@@ -23,7 +24,9 @@ int wmain(int argc,wchar_t** argv){
   return 0;
  }
  SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
- bench_log::key()=L"Software\\Waymark-JobTest-NotPresent-"+std::to_wstring(GetCurrentProcessId()); // read only, never created
+ // Read only, never created; a folder the test saves goes to its own settings file, removed at exit.
+ bench_log::key()=L"Software\\Waymark-JobTest-NotPresent-"+std::to_wstring(GetCurrentProcessId());
+ bench_log::settingsFile()=(std::filesystem::temp_directory_path()/(L"waymark-jobtest-"+std::to_wstring(GetCurrentProcessId())+L".ini")).wstring();std::atexit([]{DeleteFileW(bench_log::settingsFile().c_str());});
  io.folder=bench_log::lastFolder;io.saveFolder=bench_log::writeFolder;io.clipboard=rawClipboard;io.attributes=[](const std::wstring& path){return path==L"C:\\"?DWORD(FILE_ATTRIBUTE_DIRECTORY):DWORD(INVALID_FILE_ATTRIBUTES);};
  ui::awareness();INITCOMMONCONTROLSEX c{sizeof(c),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&c);
  WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=proc;wc.lpszClassName=L"WaymarkJobTest";assert(RegisterClassW(&wc));
@@ -206,6 +209,8 @@ int wmain(int argc,wchar_t** argv){
   assert(text(job_events::detail).find(L"and 11 more")!=std::wstring::npos);
   assert(ListView_GetSelectedCount(job_events::list)==19);
   assert(ListView_GetItemCount(job_events::list)>19&&text(job_events::findingAction)==L"Open Drive Health");
+  assert(job_events::actionRow&&text(job_events::detailAction)==L"Open Drive Health"&&(GetWindowLongW(job_events::detailAction,GWL_STYLE)&WS_VISIBLE)
+         &&job_events::actionEvent()==&job_events::events[job_events::timelineSelection()->members.front()]&&"a finding's detail card links its tool");
   std::size_t count=0;
   const auto copied=job_events::exportText(false,count);
   assert(count==19&&copied.find(L"WayLogFixture")==std::wstring::npos&&copied.find(L"%USERPROFILE%")!=std::wstring::npos);
@@ -245,7 +250,8 @@ int wmain(int argc,wchar_t** argv){
   // No filler: an event the knowledge base does not explain shows its facts and an online search, not generic sentences.
   win_events::Event unknown{};unknown.log=L"System";unknown.provider=L"Vendor-Helper";unknown.id=4242;unknown.level=2;unknown.time=5;unknown.message=L"Vendor service hiccup.";
   win_events::Event policy=unknown;policy.provider=L"Microsoft-Windows-GroupPolicy";policy.id=1129;policy.level=2;policy.time=4;policy.message=L"The processing of Group Policy failed because of lack of network connectivity to a domain controller.";
-  job_events::reader=[=](std::vector<win_events::Event>& out){out={unknown,policy};return true;};
+  win_events::Event wlan=unknown;wlan.provider=L"Microsoft-Windows-WLAN-AutoConfig";wlan.id=4001;
+  job_events::reader=[=](std::vector<win_events::Event>& out){out={unknown,policy,wlan};return true;};
   SendMessageW(w,WM_COMMAND,job_events::Refresh,0);finishRead();SendMessageW(w,WM_COMMAND,job_events::SystemTab,0);
   const auto pickId=[w](unsigned id){for(int tab:{job_events::SystemTab,job_events::AppTab}){SendMessageW(w,WM_COMMAND,tab,0);
    for(std::size_t i=0;i<job_events::shown.size();++i)if(job_events::eventFor(job_events::shown[i]).id==id){
@@ -259,7 +265,17 @@ int wmain(int argc,wchar_t** argv){
   assert(pickId(1129)&&job_events::explained&&!shownFlag(job_events::searchButton)&&shownFlag(job_events::detailMeaning));
   assert(text(job_events::detailAdvice).find(L"away from the company network")!=std::wstring::npos);
   assert(tidy());
-  win_events::Event wlan=unknown;wlan.provider=L"Microsoft-Windows-WLAN-AutoConfig";
+  MINMAXINFO minimum{};SendMessageW(w,WM_GETMINMAXINFO,0,LPARAM(&minimum));
+  SetWindowPos(w,nullptr,0,0,minimum.ptMinTrackSize.x,minimum.ptMinTrackSize.y,SWP_NOMOVE|SWP_NOZORDER);
+  assert(pickId(wlan.id)&&job_events::explained&&job_events::actionRow&&shownFlag(job_events::detailAction));
+  SendMessageW(w,WM_VSCROLL,SB_BOTTOM,0);
+  RECT client{},message{},listPane{};
+  GetClientRect(w,&client);
+  GetWindowRect(job_events::detail,&message);MapWindowPoints(nullptr,w,reinterpret_cast<POINT*>(&message),2);
+  GetWindowRect(job_events::list,&listPane);MapWindowPoints(nullptr,w,reinterpret_cast<POINT*>(&listPane),2);
+  if(message.top<0||message.bottom>client.bottom||message.bottom+ui::d(12)>listPane.bottom+1){
+   puts("FAIL the explained WLAN message must fit in the pane at the bottom of the scroll range");return 1;
+  }
   for(unsigned id:{4001u,11004u,10002u}){wlan.id=id;assert(win_events::help(wlan).action==win_events::Action::Network&&*win_events::help(wlan).meaning);}
   assert(knowledge::updateError(0x80070070)&&!knowledge::updateError(0x12345678)&&knowledge::valid());
  }

@@ -13,7 +13,7 @@
 #pragma comment(lib,"ole32.lib")
 #pragma comment(lib,"uuid.lib")
 namespace setup {
-static HWND win,titleText,subText,banner,pathLabel,pathBox,changeButton,startBox,desktopBox,openBox,settingsBox,listText,primary,secondary;
+static HWND win,titleText,subText,banner,pathLabel,pathBox,changeButton,startBox,desktopBox,openBox,settingsBox,retainedText,listText,primary,secondary;
 static int phase=0; /* 0 choose, 1 working, 2 finished */static int tone=2;static std::wstring note,root,testRoot;static bool quiet=false,removing=false,succeeded=false;
 static bool finishing=false,retryIntegration=false,recovered=false;
 static unsigned long long installedBytes=0;
@@ -387,7 +387,7 @@ static bool Uninstall(bool settings){
   gone(menu+L"\\Uninstall Waymark.lnk");RemoveDirectoryW(menu.c_str());
  }
  if(sharedIntegration&&!desk.empty())gone(desk+L"\\Waymark.lnk");
- const LSTATUS entry=owner==RegistrationOwner::Here?RegDeleteKeyExW(registryRoot(),registryKey().c_str(),view(),0):ERROR_SUCCESS;if(settings)RegDeleteTreeW(HKEY_CURRENT_USER,L"Software\\Waymark\\DiskImage");
+ const LSTATUS entry=owner==RegistrationOwner::Here?RegDeleteKeyExW(registryRoot(),registryKey().c_str(),view(),0):ERROR_SUCCESS;if(settings&&testRoot.empty())waymark_local::removeSettings();
  RemoveDirectoryW(root.c_str());
  if(entry!=ERROR_SUCCESS&&entry!=ERROR_FILE_NOT_FOUND){note=L"Waymark's files were removed, but Windows kept its entry in Apps & features (error "+std::to_wstring(entry)+L"). Run the uninstaller again as administrator.";return false;}
  if(owner==RegistrationOwner::Unknown){note=L"Waymark's files were removed. The Apps & features entry and shortcuts could not be checked.";return false;}
@@ -397,14 +397,14 @@ static bool Uninstall(bool settings){
 // ---------- window ----------
 static void Layout(){auto show=[](HWND c,bool v){ShowWindow(c,v?SW_SHOWNA:SW_HIDE);};const bool choose=phase==0,working=phase==1,retry=phase==2&&(retryIntegration||recovered);ui::clearCards(win);
  ui::place(ui::brandControl,24,20,40,40);ui::place(titleText,80,18,440,32);ui::place(subText,80,52,440,22);ui::place(banner,24,90,512,54);
- for(HWND c:{pathLabel,pathBox,changeButton,startBox,desktopBox,openBox})show(c,choose&&!removing);show(settingsBox,choose&&removing);show(listText,removing&&choose);show(bootui::view,!choose);
+ for(HWND c:{pathLabel,pathBox,changeButton,startBox,desktopBox,openBox})show(c,choose&&!removing);show(settingsBox,choose&&removing);show(retainedText,choose&&removing);show(listText,removing&&choose);show(bootui::view,!choose);
  if(choose&&!removing){ui::card(win,24,156,512,80);ui::place(pathLabel,40,166,200,22);ui::place(pathBox,40,192,392,32);ui::place(changeButton,440,192,80,32);ui::card(win,24,248,512,116);ui::place(startBox,40,258,480,30);ui::place(desktopBox,40,292,480,30);ui::place(openBox,40,326,480,30);}
- if(choose&&removing){ui::card(win,24,156,512,92);ui::place(listText,40,166,480,74);ui::card(win,24,260,512,52);ui::place(settingsBox,40,270,480,30);}
+ if(choose&&removing){ui::card(win,24,156,512,92);ui::place(listText,40,166,480,74);ui::card(win,24,260,512,70);ui::place(settingsBox,40,270,480,30);ui::place(retainedText,40,300,480,24);}
  if(!choose){ui::card(win,24,156,512,100);ui::place(bootui::view,40,168,480,progress_card::height(bootui::job,480));}
  SetWindowTextW(primary,choose?(removing?L"Uninstall":L"Install"):working?L"":retry?L"Try again":L"Close");if(removing&&choose)SetPropW(primary,L"WaymarkDanger",(HANDLE)1);else RemovePropW(primary,L"WaymarkDanger");show(primary,!working);
  SetWindowTextW(secondary,retry?L"Close":L"Cancel");EnableWindow(secondary,!working||!finishing);show(secondary,phase!=2||retry);
  const int pw=std::max(110,ui::fitButton(primary)); // one action row, workflow order: Cancel, then the main action last (each alone when the other is hidden)
- const int cw=std::max(110,ui::fitButton(secondary));const int rowY=choose?(removing?336:388):280;
+ const int cw=std::max(110,ui::fitButton(secondary));const int rowY=choose?(removing?350:388):280;
  ui::place(secondary,24,rowY,cw,38);ui::place(primary,phase==2&&!retry?24:24+cw+12,rowY,pw,38);
  RECT outer{},inner{};GetWindowRect(win,&outer);GetClientRect(win,&inner);const int height=int(outer.bottom-outer.top)-int(inner.bottom)+ui::d(rowY+56);if(height!=int(outer.bottom-outer.top))SetWindowPos(win,nullptr,0,0,int(outer.right-outer.left),height,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
  ui::laidOut(win);} // children too: the buttons that were hidden or moved repaint with the page
@@ -528,7 +528,8 @@ static bool Build(){ui::awareness();INITCOMMONCONTROLSEX c{sizeof(c),ICC_STANDAR
  banner=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,win,(HMENU)20,nullptr,nullptr);
  pathLabel=ui::text(win,L"Install to",3,ui::strong);pathBox=CreateWindowExW(0,L"EDIT",root.c_str(),WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,0,0,1,1,win,(HMENU)30,nullptr,nullptr);SendMessageW(pathBox,WM_SETFONT,(WPARAM)ui::body,FALSE);ui::field(pathBox);changeButton=ui::button(win,L"Change...",31);
  auto box=[&](const wchar_t*label,int id,bool on){HWND c=CreateWindowW(L"BUTTON",label,WS_CHILD|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,win,(HMENU)(INT_PTR)id,nullptr,nullptr);SendMessageW(c,WM_SETFONT,(WPARAM)ui::body,FALSE);SendMessageW(c,BM_SETCHECK,on?BST_CHECKED:BST_UNCHECKED,0);ui::toggle(c);return c;};
- startBox=box(L"Start menu shortcuts for five tools and the uninstaller",32,true);desktopBox=box(L"Desktop shortcut",33,false);openBox=box(L"Open Waymark when setup finishes",34,true);settingsBox=box(L"Also remove Waymark settings (image folder list)",35,false);
+ startBox=box(L"Start menu shortcuts for five tools and the uninstaller",32,true);desktopBox=box(L"Desktop shortcut",33,false);openBox=box(L"Open Waymark when setup finishes",34,true);settingsBox=box(L"Also forget Waymark settings and saved folder locations",35,false);
+ retainedText=ui::text(win,L"Findings, repair history and downloaded driver packs are kept.",37);ui::secondary(retainedText);
  listText=ui::text(win,(L"✓  Program files in "+root+L"\r\n✓  Start menu and desktop shortcuts\r\n✓  Apps & features entry").c_str(),36);
  bootui::job=progress_card::Card();bootui::job.permille=0;bootui::view=CreateWindowExW(0,L"STATIC",L"Setup progress",WS_CHILD|SS_OWNERDRAW,0,0,1,1,win,(HMENU)(INT_PTR)bootui::viewId,nullptr,nullptr);
  primary=ui::button(win,L"Install",40,true);secondary=ui::button(win,L"Cancel",41);

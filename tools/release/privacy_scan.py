@@ -11,7 +11,7 @@ PAWNIO_HASH = '1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032'
 # The mixed-width Windows import bytes below look like addresses only when
 # decoded as UTF-16. Keep the exceptions tied to the exact payload paths.
 IMPORT_BYTES = {
-    'Apps/Files/X86/WaymarkFileManager.exe': bytes.fromhex('c0ab40006f006c006500330032002e0064006c006c00'),
+    'Apps/Files/X86/WaymarkFileManager.exe': bytes.fromhex('f0ab40006f006c006500330032002e0064006c006c00'),
     'Apps/Legacy/X86/WaymarkWayStart.exe':
         bytes.fromhex('704900407049004973576f77363450726f6365737332006b00650072006e0065006c00330032002e0064006c006c00'),
     **{f'Apps/Legacy/{arch}/Processes/WaymarkProcessEnv-x86.exe':

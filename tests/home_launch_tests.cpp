@@ -14,7 +14,8 @@ int wmain(int count,wchar_t** args){
  const fs::path stub=args[1];if(!fs::is_regular_file(stub))return 2;
  const auto original=fs::path(fullPath(L"Waymark.exe"));
  if(!fs::exists(original))fs::copy_file(stub,original);
- for(const auto& tool:home::tools)if(tool.command!=home::Catalog){
+ // The x64-only Waymark PE has no 32-bit path.
+ for(const auto& tool:home::tools)if(tool.command!=home::Catalog&&(sizeof(void*)==8||tool.x86)){
 #ifdef _WIN64
   const auto target=fs::path(fullPath(tool.x64));
 #else
@@ -40,7 +41,7 @@ int wmain(int count,wchar_t** args){
  int opened=0;
  for(unsigned id:{3221u,3280u,3281u,3282u})ok=blockedFeature(*workspace::find(id))&&ok;
  isPEEnvironment=[](){return true;}; // commands go to inert executables in this fixture
- for(int i=0;i<int(home::tools.size());++i){const auto& tool=home::tools[size_t(i)];if(tool.command==home::Catalog)continue;activate(window,i);const fs::path marker=fullPath(toolPath(i))+L".launch";const auto expected=tool.command?"command="+std::to_string(tool.command)+"\n":"started\n";ok=until([&]{return read(marker).find(expected)!=std::string::npos;})&&ok;++opened;}
+ for(int i=0;i<int(home::tools.size());++i){const auto& tool=home::tools[size_t(i)];if(tool.command==home::Catalog||!toolPath(i))continue;activate(window,i);const fs::path marker=fullPath(toolPath(i))+L".launch";const auto expected=tool.command?"command="+std::to_string(tool.command)+"\n":"started\n";ok=until([&]{return read(marker).find(expected)!=std::string::npos;})&&ok;++opened;}
  for(const auto& feature:workspace::features){
 #ifdef _WIN64
   const auto relative=feature.windows?nullptr:feature.x64; // Windows shortcuts run real system programs; Home --ui-test covers them through its shellRun seam

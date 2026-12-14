@@ -626,6 +626,7 @@ void layout(){
  ui::place(app.faultHeading,pad+12,faultTop,cardW-24,20);
  ui::place(app.faultProcesses,pad+12,faultTop+23,cardW-28-linkWidth,120);
  ui::place(app.faultLink,pad+cardW-linkWidth-8,faultTop+27,linkWidth,20);
+ ShowWindow(app.driveLink,hasFaultSummary&&!app.preview?SW_SHOWNA:SW_HIDE);
  ui::place(app.driveLink,pad+cardW-linkWidth-8,faultTop+5,linkWidth,20);
  const int rx=wide?w-pad-rail:pad,ry=wide?top:top+cardH+10,rw=wide?rail:w-2*pad,rh=wide?bottom-top:bottom-(top+cardH+10);ui::card(app.window,rx,ry,rw,rh);ui::place(app.advice,rx+14,ry+12,rw-28,std::max(1,rh-24));
  const int room=cardW-16-MulDiv(ui::scrollbarWidth(app.list),96,static_cast<int>(ui::dpi))-6;int widths[ColumnCount]={0,room>=700?200:0,170,84,70,90};int used=0;for(int i:widths)used+=i;widths[DriverColumn]=std::max(150,room-used);
@@ -928,7 +929,8 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   app.faultLink=CreateWindowExW(0,WC_LINK,L"<a>Open in WayMon</a>",WS_CHILD|WS_TABSTOP|LWS_TRANSPARENT,
    0,0,1,1,w,nullptr,nullptr,nullptr);
   SendMessageW(app.faultLink,WM_SETFONT,reinterpret_cast<WPARAM>(ui::captionFont),FALSE);
-  app.driveLink=CreateWindowExW(0,WC_LINK,L"<a>Drive Health</a>",WS_CHILD|WS_VISIBLE|WS_TABSTOP|LWS_TRANSPARENT,
+  EnableWindow(app.faultLink,!app.preview);
+  app.driveLink=CreateWindowExW(0,WC_LINK,L"<a>Drive Health</a>",WS_CHILD|WS_TABSTOP|LWS_TRANSPARENT,
        0,0,1,1,w,nullptr,GetModuleHandleW(nullptr),nullptr);
   SendMessageW(app.driveLink,WM_SETFONT,reinterpret_cast<WPARAM>(ui::captionFont),FALSE);
   app.save=ui::button(w,L"Save report",idSave);app.mark=ui::button(w,L"Mark symptom",idMark);app.close=ui::button(w,L"Close",idClose);

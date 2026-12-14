@@ -5,6 +5,7 @@
 #include "home_model.hpp"
 #include "drive_health.hpp"
 #include "atomic_text_save.hpp"
+#include "job_findings.hpp"
 #include <commdlg.h>
 #include <dbt.h>
 #include <functional>
@@ -15,6 +16,17 @@ namespace drive_health_ui {
 using drive_health::Drive;
 inline std::function<std::vector<Drive>()> collect; // test seam: the host or a fixture supplies the drives
 inline bool(*elevated)()=ui::elevated;
+// The findings board: one finding per drive that gave a verdict. The same drive with the same verdict is saved once.
+// The serial number and mount points stay out; model, bus and size say which drive it was.
+inline void saveFindings(const std::vector<Drive>& drives){
+ for(const auto& d:drives){
+  if(d.health.level<0)continue;
+  const std::wstring which=(d.model.empty()?d.name:d.name+L" "+d.model)+L" ("+d.bus+L", "+d.size+L")";
+  job_findings::record(L"Drive Health",L"disk-health",job_findings::severityOf(d.health.level),drive_health::word(d.health.level),
+                       which+L": "+drive_health::word(d.health.level)+L". "+d.health.reason,
+                       which+L"|"+std::to_wstring(d.health.level)+L"|"+d.health.reason);
+ }
+}
 enum {BannerId=4,SaveId=101,CopyId=102,RefreshId=103,FullSerialId=104,CardId=300,ResultMessage=WM_APP+1,GlideTimer=21,CaptionTimer=22,ExitTimer=23,HotplugTimer=24};
 struct State {HWND heading=nullptr,subtitle=nullptr,banner=nullptr,save=nullptr,copy=nullptr,refresh=nullptr,fullSerial=nullptr;std::vector<HWND> cards;std::vector<Drive> drives,incoming;std::wstring error,incomingError;std::thread worker;
  unsigned routeVolume=0;bool admin=false,read=false,closing=false,gliding=false;int bannerLevel=0,scroll=0,content=0,view=0,glide=0;std::wstring bannerText=L"Reading drives...";home::Wheel wheel;};
@@ -128,7 +140,7 @@ inline LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){auto s=state(w);
  case WM_TIMER:if(a==HotplugTimer){if(s->worker.joinable())return 0; /* a read is running: the timer fires again, so a drive plugged in mid-scan is still picked up */KillTimer(w,HotplugTimer);SendMessageW(w,WM_COMMAND,MAKEWPARAM(RefreshId,BN_CLICKED),0);return 0;}if(a==ExitTimer)ExitProcess(0); // read-only tool: a bridge that never answers must not leave a hidden process behind
   if(a==GlideTimer){const int before=s->scroll;scrollTo(w,*s,ui::glideStep(s->scroll,s->glide));if(s->scroll==s->glide||s->scroll==before){KillTimer(w,GlideTimer);s->gliding=false;}return 0;}
   if(a==CaptionTimer){KillTimer(w,CaptionTimer);SetWindowTextW(s->save,L"Save report...");SetWindowTextW(s->copy,L"Copy report");InvalidateRect(s->save,nullptr,FALSE);InvalidateRect(s->copy,nullptr,FALSE);return 0;}break;
- case ResultMessage:if(s->worker.joinable())s->worker.join();if(s->closing){DestroyWindow(w);return 0;}s->drives=std::move(s->incoming);s->error=std::move(s->incomingError);s->read=true;show(w,*s);selectVolume(w,*s);EnableWindow(s->refresh,TRUE);if(!GetFocus()||GetFocus()==w)SetFocus(s->refresh);return 0;
+ case ResultMessage:if(s->worker.joinable())s->worker.join();if(s->closing){DestroyWindow(w);return 0;}s->drives=std::move(s->incoming);s->error=std::move(s->incomingError);s->read=true;saveFindings(s->drives);show(w,*s);selectVolume(w,*s);EnableWindow(s->refresh,TRUE);if(!GetFocus()||GetFocus()==w)SetFocus(s->refresh);return 0;
  case WM_COMMAND:if(HIWORD(a)!=BN_CLICKED)break;if(LOWORD(a)==RefreshId){refresh(w,*s);return 0;}if(!s->read)break;
   if(LOWORD(a)==CopyId){if(copyText(w,report(*s)))flashCaption(w,s->copy,L"Copied");else ui::notify(w,L"Drive Health",L"Could not open the clipboard.",L"Another program is using it. Try again.");return 0;}
   if(LOWORD(a)==SaveId){save(w,*s);return 0;}break;

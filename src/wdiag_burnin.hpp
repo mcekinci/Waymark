@@ -167,7 +167,8 @@ inline Summary summarize(const std::vector<Sample>& samples){
  if(n)s.mhz=sum/n;if(measured)s.heldShare=100.0*held/measured;
  if(warm)s.cpuSteady=heat/warm;if(idle)s.cpuIdle=cool/idle;if(read)s.hotShare=100.0*hot/read;
  // Use the same sampling set for both averages when presenting resistance.
- if(paired){s.packageWatts=pairedPower/paired;s.pairedCPU=pairedHeat/paired;}
+ // Thermal resistance needs both readings together in at least half of the steady samples of each kind.
+ if(paired&&paired*2>=warm&&paired*2>=powered){s.packageWatts=pairedPower/paired;s.pairedCPU=pairedHeat/paired;}
  else if(powered)s.packageWatts=power/powered;
  s.valid=true;return s;}
 inline std::string encode(const Summary& s){
@@ -261,6 +262,59 @@ inline std::string compare(const Summary& before,const Summary& after,const char
  if(said.back()==',')said.back()='.';
  else said+=" no comparable measurements.";
  if(before.ac!=after.ac)said+=" One run used battery power. Compare runs with the same power source.";
- if(!a||!b)said+=" Thermal resistance requires room temperature, package watts and processor temperature in both runs.";
+ if(!a||!b)said+=" Thermal resistance requires room temperature, and package watts and processor temperature read together in at least half of the steady samples, in both runs.";
  return said;}
+// Windows Memory Diagnostic's last result, and corrected memory errors (WHEA-Logger event 47) in the last 30 days.
+struct MemoryHistory {
+ bool diagnosticRead=false;
+ int last=-1; // -1 no result, 0 no errors, 1 errors found
+ ULONGLONG when=0;
+ int corrected=0;
+ bool pe=false;
+ bool wheaRead=diagnosticRead; // Complete snapshots can initialize both read flags together.
+};
+inline MemoryHistory memoryHistory(){
+ MemoryHistory h;HKEY mini=nullptr;
+ if(RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet\\Control\\MiniNT",0,KEY_READ,&mini)==ERROR_SUCCESS){RegCloseKey(mini);h.pe=true;return h;}
+ EVT_HANDLE query=EvtQuery(nullptr,L"System",L"*[System[Provider[@Name='Microsoft-Windows-MemoryDiagnostics-Results'] and (EventID=1101 or EventID=1102 or EventID=1201 or EventID=1202)]]",EvtQueryChannelPath|EvtQueryReverseDirection);
+ DWORD got=0;
+ if(query){
+  EVT_HANDLE item=nullptr;bool ok=true;
+  if(EvtNext(query,1,&item,2000,0,&got)&&got){
+   ok=false;
+   if(EVT_HANDLE context=EvtCreateRenderContext(0,nullptr,EvtRenderContextSystem)){
+    std::vector<BYTE> buffer(4096);DWORD used=0,count=0;
+    bool rendered=EvtRender(context,item,EvtRenderEventValues,DWORD(buffer.size()),buffer.data(),&used,&count)!=0;
+    if(!rendered&&GetLastError()==ERROR_INSUFFICIENT_BUFFER){buffer.resize(used);rendered=EvtRender(context,item,EvtRenderEventValues,DWORD(buffer.size()),buffer.data(),&used,&count)!=0;}
+    if(rendered&&count>EvtSystemTimeCreated){
+     const auto* v=reinterpret_cast<const EVT_VARIANT*>(buffer.data());
+     const auto id=v[EvtSystemEventID].UInt16Val;
+     if(id==1102||id==1202)h.last=1;
+     else if(id==1101||id==1201)h.last=0;
+     h.when=v[EvtSystemTimeCreated].FileTimeVal;ok=h.last>=0;}
+    EvtClose(context);}
+   EvtClose(item);}
+  else ok=GetLastError()==ERROR_NO_MORE_ITEMS;
+  EvtClose(query);h.diagnosticRead=ok;
+ }
+ EVT_HANDLE whea=EvtQuery(nullptr,L"System",L"*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and EventID=47 and TimeCreated[timediff(@SystemTime) <= 2592000000]]]",EvtQueryChannelPath|EvtQueryForwardDirection);
+ if(!whea)return h;
+ EVT_HANDLE items[16];int n=0;
+ while(n<1000&&EvtNext(whea,16,items,2000,0,&got)){n+=int(got);for(DWORD i=0;i<got;++i)EvtClose(items[i]);}
+ const bool complete=n>=1000||GetLastError()==ERROR_NO_MORE_ITEMS;EvtClose(whea);
+ if(complete){h.corrected=n;h.wheaRead=true;}
+ return h;}
+struct Said {std::string result,detail,error;};
+inline Said judgeMemoryHistory(const MemoryHistory& h){
+ Said s{"Passed","",""};
+ if(h.pe){s.result="Not applicable";s.detail="Not read in Waymark PE: its System log is Waymark PE's own, not the installed Windows'.";return s;}
+ if(!h.diagnosticRead)s.detail="Windows Memory Diagnostic results could not be read.";
+ else if(h.last==1){s.result="Failed";s.error="WINDOWS_MEMORY_DIAGNOSTIC";s.detail="Windows Memory Diagnostic found memory errors ("+runDate(h.when)+"). Test the modules one at a time and replace the failing one.";}
+ else if(h.last==0)s.detail="Windows Memory Diagnostic found no errors ("+runDate(h.when)+").";
+ else{s.result="Not applicable";s.detail="Windows Memory Diagnostic has not run on this PC. It tests all memory at a restart: choose Schedule Windows Memory Diagnostic.";}
+ if(h.corrected){if(s.result!="Failed")s.result="Warning";s.detail+=" Windows corrected "+std::to_string(h.corrected)+(h.corrected>=1000?"+":"")+" memory error(s) in the last 30 days (WHEA event 47): a module or its slot may be failing.";}
+ else if(h.wheaRead)s.detail+=" No corrected memory errors in the last 30 days.";
+ else s.detail+=" Corrected memory error history could not be read.";
+ if(s.result!="Failed"&&s.result!="Warning"&&(!h.diagnosticRead||!h.wheaRead))s.result="Skipped";
+ return s;}
 }

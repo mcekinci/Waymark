@@ -16,7 +16,7 @@ namespace home_updates {
 constexpr size_t maxResponse=256*1024;
 constexpr std::int64_t day=24*60*60*1000;
 enum class State { Error, Offline, Current, Newer, NoReleases };
-enum class Dot { Hidden, Grey, Green, Amber, Spinner };
+enum class Dot { Hidden, Green, Spinner };
 
 inline State responseState(unsigned status) {
  return status==404?State::NoReleases:State::Error;
@@ -24,9 +24,8 @@ inline State responseState(unsigned status) {
 inline Dot dot(bool pe,bool checking,bool checked,bool showResult,State state) {
  if(pe)return Dot::Hidden;
  if(checking)return Dot::Spinner;
- if(!checked||!showResult)return Dot::Grey;
- if(state==State::Newer)return Dot::Green;
- return state==State::Offline||state==State::Error?Dot::Amber:Dot::Grey;
+ // The dot only announces a newer release; the panel explains every other result.
+ return checked&&showResult&&state==State::Newer?Dot::Green:Dot::Hidden;
 }
 struct Result {
  State state=State::Error;

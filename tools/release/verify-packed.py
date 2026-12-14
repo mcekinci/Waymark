@@ -5,11 +5,10 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 from zipfile import ZipFile
 from public_drivers import public_release
-from release_env import files_zip, out, packed, pe_zip, plain_zip, suite, suite_zip, version, work
+from release_env import files_zip, out, packed, plain_zip, suite_zip, work
 from plain_portable import members as plain_members
 
 
@@ -41,21 +40,8 @@ def verify_downloads():
             with archive.open(name) as stream:
                 if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
                     raise ValueError(f'Plain portable hash mismatch: {name}')
-    if public:
-        sys.path.insert(0, str(suite / 'tools/pe'))
-        from build_waymark_pe import payload_manifest
-
-        with ZipFile(out / pe_zip) as archive:
-            payload_version, files = payload_manifest(
-                lambda name: archive.read(name.removeprefix('PE/')))
-            if payload_version != version:
-                raise ValueError(payload_version)
-            expected = notices | {'README.txt', 'README.md', 'build-waymark-pe.cmd',
-                                  'build_waymark_pe.py', 'payload.json', 'WaymarkPEBuilder.exe'}
-            expected.update('payload/' + name for name in files)
-            validate_members(archive, expected)
-    elif (out / pe_zip).exists():
-        raise ValueError('Private download set contains the public PE Builder ZIP')
+    if any(path.name.startswith('Waymark-PE-Builder-') for path in out.iterdir()):
+        raise ValueError('The PE Builder ships inside Waymark since 0.9.8.5; no PE Builder ZIP belongs in the downloads')
     print('Download layout verified')
 
 

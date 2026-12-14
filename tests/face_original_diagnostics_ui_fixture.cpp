@@ -18,6 +18,16 @@ RunOutput RunProfile(ProfileId id,HANDLE cancel,const Progress& progress,std::op
  RunOutput result;result.state=RunState::Completed;result.processExit=0;result.detail=L"Hidden fixture backend; no hardware test executed.";
  if(fixtureBatchState!=RunState::Completed){result.state=fixtureBatchState;return result;}
  progress(L"Running Register Test");for(int i=0;i<10;++i){if(WaitForSingleObject(cancel,0)==WAIT_OBJECT_0){result.state=RunState::Canceled;result.processExit=ERROR_CANCELLED;break;}Sleep(5);}
+ if(id==ProfileId::CpuThorough||id==ProfileId::RamThorough||id==ProfileId::BurnThermal){
+  const bool cpu=id==ProfileId::CpuThorough,ram=id==ProfileId::RamThorough;
+  const std::string key=cpu?"cpu-thorough":ram?"ram-thorough":"burn-thermal";
+  const std::string component=cpu?"CPU":ram?"Memory":"Burn-in";
+  const std::string name=cpu?"Register Test":ram?"RAM pattern write/read":"Verified Load";
+  if(fixtureStopBetweenBatches)SetEvent(cancel);
+  const std::string xml="<WaymarkDiagnostics schema='1' engine='Waymark diagnostics'><Profile id='"+key+
+   "'><Test component='"+component+"' name='"+name+"' result='Passed'/></Profile></WaymarkDiagnostics>";
+  result.rawXml.assign(xml.begin(),xml.end());return result;
+ }
  if(id==ProfileId::Burn4Hours){
   const std::string xml="<WaymarkDiagnostics schema='1' engine='Waymark diagnostics'><Profile id='burn-4h'><Test component='Burn-in' name='Verified Load' result='Passed'/><Test component='Burn-in' name='Temperature' result='Warning'/></Profile></WaymarkDiagnostics>";
   result.rawXml.assign(xml.begin(),xml.end());return result;

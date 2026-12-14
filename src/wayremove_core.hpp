@@ -19,6 +19,7 @@ struct Program {
     std::wstring key, productCode, parentKey, releaseType;
     std::uint32_t sizeKB = 0;
     bool systemComponent = false, minorUpgrade = false, windowsInstaller = false;
+    bool store = false; // a Store app of this account: removed with Remove-AppxPackage, no leftover scan
     Source source = Source::HKCU;
 };
 
@@ -26,6 +27,7 @@ struct Command {
     std::wstring executable, arguments;
     bool msi = false;
     bool perUser = false;
+    bool store = false;
 };
 
 struct Candidate {
@@ -102,6 +104,77 @@ inline bool hidden(const Program& program) {
     return program.systemComponent || program.minorUpgrade || !trim(program.parentKey).empty() ||
            type.find(L"update") != std::wstring::npos || type.find(L"hotfix") != std::wstring::npos ||
            type.find(L"service pack") != std::wstring::npos;
+}
+
+// One line of the Store app list: full name|framework|non-removable|signature kind|version|install folder|publisher.
+struct StoreLine {
+    std::wstring full, signature, version, location, publisher;
+    bool framework = false, nonRemovable = false;
+};
+inline bool parseStoreLine(const std::wstring& line, StoreLine& out) {
+    std::vector<std::wstring> parts;
+    std::size_t start = 0;
+    for (int i = 0; i < 6; ++i) {
+        const auto bar = line.find(L'|', start);
+        if (bar == std::wstring::npos) return false;
+        parts.push_back(line.substr(start, bar - start));
+        start = bar + 1;
+    }
+    parts.push_back(line.substr(start));
+    StoreLine s;
+    s.full = trim(parts[0]);
+    s.framework = parts[1] == L"1";
+    s.nonRemovable = parts[2] == L"1";
+    s.signature = trim(parts[3]);
+    s.version = trim(parts[4]);
+    s.location = trim(parts[5]);
+    s.publisher = trim(parts[6]);
+    if (s.full.empty()) return false;
+    out = std::move(s);
+    return true;
+}
+// Package full names are letters, digits and . _ - ~ only; anything else never reaches a command line.
+inline bool safePackageName(const std::wstring& full) {
+    return !full.empty() && full.size() < 256 &&
+           std::all_of(full.begin(), full.end(), [](wchar_t c) {
+               return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
+                      c == L'.' || c == L'_' || c == L'-' || c == L'~';
+           });
+}
+// "CN=Contoso Ltd, O=Contoso Ltd, C=US" -> "Contoso Ltd".
+inline std::wstring certificateName(const std::wstring& subject) {
+    const auto at = lower(subject).find(L"cn=");
+    if (at == std::wstring::npos) return trim(subject);
+    const auto value = subject.substr(at + 3);
+    const auto comma = value.find(L',');
+    return trim(comma == std::wstring::npos ? value : value.substr(0, comma));
+}
+// Not offered: packages Windows marks non-removable or names unsafely. Frameworks and system-signed packages show only with Show system entries.
+inline bool storeProgram(const StoreLine& line, const std::wstring& displayName, const std::wstring& publisherName,
+                         const std::wstring& powershell, Program& out) {
+    if (line.nonRemovable || !safePackageName(line.full)) return false;
+    Program p;
+    const auto underscore = line.full.find(L'_');
+    p.name = trim(displayName).empty() ? line.full.substr(0, underscore) : trim(displayName);
+    p.publisher = trim(publisherName).empty() ? certificateName(line.publisher) : trim(publisherName);
+    p.version = line.version;
+    p.location = line.location;
+    p.key = L"Store\\" + line.full;
+    p.store = true;
+    p.source = Source::HKCU;
+    p.systemComponent = line.framework || lower(line.signature) == L"system";
+    if (!powershell.empty())
+        p.quietUninstall = L"\"" + powershell + L"\" -NoProfile -NonInteractive -Command \"Remove-AppxPackage -Package '" + line.full + L"'\"";
+    out = std::move(p);
+    return true;
+}
+
+// Windows removes a Store app's own folders with it; matching its name elsewhere would reach unrelated programs.
+inline std::vector<Program> leftoverTargets(const std::vector<Program>& chosen) {
+    std::vector<Program> targets;
+    for (const auto& program : chosen)
+        if (!program.store) targets.push_back(program);
+    return targets;
 }
 
 inline bool sameProduct(const Program& a, const Program& b) {

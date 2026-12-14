@@ -481,6 +481,25 @@ inline void publishStaged(Staging& work,const fs::path& staged,const fs::path& t
  }
  throw std::runtime_error("Could not publish the verified Catalog package.");
 }
+inline bool copyInstalled(const fs::path& source,const fs::path& base,const fs::path& target,
+                          const Row& row,const Cancel& cancel){
+ std::set<std::wstring,install_plan::PathLess> files;
+ if(!installed(source,row,cancel,&files))return false;
+ fs::create_directories(target.parent_path());
+ Staging work(base.parent_path());
+ const auto staged=work.root/L"package";
+ fs::create_directory(staged);
+ fs::copy_file(source/L"PROVENANCE.json",staged/L"PROVENANCE.json");
+ for(const auto& file:files){
+  active(cancel);
+  fs::create_directories((staged/file).parent_path());
+  fs::copy_file(source/file,staged/file);
+ }
+ active(cancel);
+ check(installed(staged,row,cancel),"The copied Catalog package could not be verified.");
+ publishStaged(work,staged,target,row,cancel);
+ return true;
+}
 inline void publish(const Row& row,const fs::path& base,const fs::path& target,
                     const Cancel& cancel,const ByteProgress& bytes,const std::function<void()>& expanding){
  const auto url=resolve(row,cancel);
@@ -558,15 +577,53 @@ template<class Publish> void downloadAll(const std::vector<std::pair<const Row*,
  state.done=true;
  progress(state);
 }
-template<class Writable> fs::path writeRoot(const fs::path& portable,const fs::path& local,Writable write){
- if(!portable.empty()&&write(portable))return portable;
- if(!local.empty()&&write(local))return local;
+// Where the technician asked WayNet to keep the pack; Auto prefers the USB folder next to a portable Waymark.
+enum class Where{Auto,Usb,ThisPc};
+template<class Writable> fs::path writeRoot(const fs::path& portable,const fs::path& local,Writable write,Where where=Where::Auto){
+ if(where!=Where::ThisPc&&!portable.empty()&&write(portable))return portable;
+ if(where!=Where::Usb&&!local.empty()&&write(local))return local;
  return {};
 }
-inline bool build(const std::vector<Row>& rows,const std::set<std::string>& only,const Cancel& cancel,const Progress& progress){
+struct PackSpace {
+ std::uint64_t download=0,required=0;
+};
+struct PackPlan {
+ PackSpace space;
+ std::uint64_t total=0,reusedBytes=0;
+ size_t count=0,reused=0;
+ std::vector<std::pair<const Row*,fs::path>> pending;
+};
+inline PackPlan planPack(const std::vector<Row>& rows,const std::set<std::string>& only,
+                         const fs::path& base,const fs::path& other,Where where,const Cancel& cancel){
+ PackPlan plan;
+ const auto add=[](std::uint64_t& total,std::uint64_t amount){total+=(std::min)(amount,UINT64_MAX-total);};
+ for(const auto& row:rows){
+  active(cancel);
+  if(!only.empty()&&!only.count(row.id))continue;
+  const auto relative=packagePath(row);
+  const auto target=base/relative;
+  add(plan.total,row.bytes);
+  ++plan.count;
+  if(installed(target,row,cancel)||(where==Where::Auto&&!fs::exists(target)&&!other.empty()&&
+                                   installed(other/relative,row,cancel))){
+   add(plan.reusedBytes,row.bytes);
+   ++plan.reused;
+   continue;
+  }
+  plan.pending.emplace_back(&row,target);
+  add(plan.space.required,row.extracted);
+  if(where==Where::Auto||other.empty()||!installed(other/relative,row,cancel)){
+   add(plan.space.download,row.bytes);
+   add(plan.space.required,row.bytes);
+  }
+ }
+ return plan;
+}
+inline bool build(const std::vector<Row>& rows,const std::set<std::string>& only,const Cancel& cancel,const Progress& progress,Where where=Where::Auto){
  const auto portable=packRoot(portableData()),local=packRoot(localData());
- const auto base=writeRoot(portable,local,writable);
- check(!base.empty(),"No writable network driver pack folder is available.");
+ const auto base=writeRoot(portable,local,writable,where);
+ check(!base.empty(),where==Where::Usb?"The Waymark-Data folder next to Waymark cannot be written. Choose This PC instead.":
+                     where==Where::ThisPc?"The Waymark folder on this PC cannot be written.":"No writable network driver pack folder is available.");
  const auto lockPath=base/L".waymark-catalog.lock";
  const auto lock=CreateFileW(lockPath.c_str(),GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,
                             FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
@@ -581,30 +638,19 @@ inline bool build(const std::vector<Row>& rows,const std::set<std::string>& only
  state.portable=base==portable;
  progress(state);
  const auto other=base==portable?local:portable;
- std::uint64_t required=0;
- std::vector<std::pair<const Row*,fs::path>> pending;
- bool selected=false;
- for(const auto& row:rows){
-  active(cancel);
-  if(!only.empty()&&!only.count(row.id))continue;
-  selected=true;
-  const auto relative=packagePath(row);
-  const auto target=base/relative;
-  state.total+=row.bytes;
-  ++state.count;
-  if(installed(target,row,cancel)||(!fs::exists(target)&&!other.empty()&&installed(other/relative,row,cancel))){
-   state.bytes+=row.bytes;
-   ++state.reused;
-   continue;
-  }
-  pending.emplace_back(&row,target);
-  required+=row.bytes+row.extracted;
- }
- check(selected,"The verified Catalog inventory has no matching package.");
- check(fs::space(base).available>=required,"Insufficient free space for the driver pack.");
+ const auto plan=planPack(rows,only,base,other,where,cancel);
+ check(plan.count!=0,"The verified Catalog inventory has no matching package.");
+ check(fs::space(base).available>=plan.space.required,"Insufficient free space for the driver pack.");
+ state.total=plan.total;
+ state.bytes=plan.reusedBytes;
+ state.count=plan.count;
+ state.reused=plan.reused;
  state.checking=false;
  state.started=GetTickCount64();
- downloadAll(pending,state,cancel,progress,[&](const Row& row,const fs::path& target,const ByteProgress& bytes,const std::function<void()>& expanding){
+ downloadAll(plan.pending,state,cancel,progress,[&](const Row& row,const fs::path& target,const ByteProgress& bytes,const std::function<void()>& expanding){
+  if(where!=Where::Auto&&!other.empty()&&copyInstalled(other/packagePath(row),base,target,row,cancel))return;
+  const auto available=fs::space(base).available;
+  check(available>=row.extracted&&available-row.extracted>=row.bytes,"Insufficient free space for the driver pack.");
   publish(row,base,target,cancel,bytes,expanding);
  });
  return fallback;

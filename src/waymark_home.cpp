@@ -162,8 +162,12 @@ const wchar_t* linkPath(const home::Link& link){
 #endif
 }
 // The Fixes and WayLog figures live in the status strip only; cards show availability.
-void refreshAvailability(){for(int i=0;i<int(home::tools.size());++i){const auto& t=home::tools[size_t(i)];const auto path=toolPath(i);const bool available=path&&(preview||packedToolsPending||t.command==home::Catalog||exists(fullPath(path)));
- ui::tileState(buttons[i],!path?L"Unavailable on ARM64":!available?L"Files missing":!nativeArm64&&t.command&&t.command!=home::Catalog?L"Original screen":nullptr,available?1:2);EnableWindow(buttons[i],available);}
+// Waymark PE (the PE Builder) builds recovery media from Windows: it is x64 only and is not offered inside Waymark PE.
+constexpr int PeBuilderTool=18;
+bool (*isPEEnvironment)()=nullptr;
+bool insidePE(){return isPEEnvironment&&isPEEnvironment();}
+void refreshAvailability(){for(int i=0;i<int(home::tools.size());++i){const auto& t=home::tools[size_t(i)];const auto path=i==PeBuilderTool&&insidePE()?nullptr:toolPath(i);const bool available=path&&(preview||packedToolsPending||t.command==home::Catalog||exists(fullPath(path)));
+ ui::tileState(buttons[i],!path?(i==PeBuilderTool&&insidePE()?L"Not inside Waymark PE":i==PeBuilderTool&&!nativeArm64?L"Needs 64-bit Windows":L"Unavailable on ARM64"):!available?L"Files missing":!nativeArm64&&t.command&&t.command!=home::Catalog?L"Original screen":nullptr,available?1:2);EnableWindow(buttons[i],available);}
  for(size_t i=0;i<home::links.size();++i){const auto path=linkPath(home::links[i]);EnableWindow(links[i],path&&(preview||packedToolsPending||exists(fullPath(path))));}
  for(int i=1;i<int(_countof(statusTools));++i)EnableWindow(statusCells[i],IsWindowEnabled(buttons[statusTools[i]==DriveHealthCell?10:statusTools[i]]));}
 const wchar_t* statusName(int cell){return statusTools[cell]==DriveHealthCell?L"Drive Health":home::tools[size_t(statusTools[cell])].name;}
@@ -189,7 +193,6 @@ void refreshStatus(HWND window){
  });statusRefreshRequested=false;}catch(...){}
 }
 // Explicit production boundary: Home previews and included-source GUI fixtures never probe HKLM.
-bool (*isPEEnvironment)()=nullptr;
 // A Windows shortcut is offered only when this Windows has its program: GPEdit is not part of Home editions, and
 // Waymark PE has few of them. Settings links (ms-settings:, windowsdefender:) need the full Windows shell.
 bool windowsToolMissing(const workspace::Feature& feature){
@@ -224,11 +227,12 @@ void layoutHome(HWND window){
  if(catalogOpen){ui::symbolSize(ui::brandControl,40);ui::place(ui::brandControl,24,16,40,40);ui::place(heading,80,12,width-288,34);ui::place(subtitle,80,48,width-288,23);catalog::layout(window,width,height);return;}
  const int recentRows=int(home_status::now.recent.size());
  const int noticeHeight=noticeText.empty()?0:44;
- const auto g=home::geometry(width,noticeHeight>0,recentRows,height,noticeHeight);
+ auto& board=home_status::now.board;const int findingsHeight=home_findings::height(board,width);
+ const auto g=home::geometry(width,noticeHeight>0,recentRows,height,noticeHeight,findingsHeight);
  // With the scrollbar showing, the page may fit in one view at the full width (wide rows grow to fill it): hide the bar and
  // lay out again, so a window reaches the same layout whichever way it was resized.
  if(GetWindowLongPtrW(window,GWL_STYLE)&WS_VSCROLL){const int bar=MulDiv(GetSystemMetricsForDpi(SM_CXVSCROLL,UINT(ui::dpi)),96,int(ui::dpi));
-  if(home::geometry(width+bar,noticeHeight>0,recentRows,height,noticeHeight).body.height<=height){scrollPosition=0;SCROLLINFO hide{sizeof(hide),SIF_RANGE|SIF_PAGE|SIF_POS,0,0,UINT(height),0,0};SetScrollInfo(window,SB_VERT,&hide,TRUE);
+  if(home::geometry(width+bar,noticeHeight>0,recentRows,height,noticeHeight,findingsHeight).body.height<=height){scrollPosition=0;SCROLLINFO hide{sizeof(hide),SIF_RANGE|SIF_PAGE|SIF_POS,0,0,UINT(height),0,0};SetScrollInfo(window,SB_VERT,&hide,TRUE);
    if(!(GetWindowLongPtrW(window,GWL_STYLE)&WS_VSCROLL)){layoutHome(window);return;}}}
  scrollPosition=std::clamp(scrollPosition,0,std::max(0,g.body.height-height));homeContent=g.body.height;homeView=height;
  SCROLLINFO s{sizeof(s),SIF_RANGE|SIF_PAGE|SIF_POS,0,g.body.height-1,UINT(height),scrollPosition,0};SetScrollInfo(window,SB_VERT,&s,TRUE);
@@ -247,6 +251,7 @@ void layoutHome(HWND window){
   place(statusCells[i],g.strip.x+i*cellWidth+1,g.strip.y+8,cellWidth-2,g.strip.h-16); // a 1 DIP gap each side: rounded positions never cover a neighbour's divider
  if(bool(GetWindowLongPtrW(recentCard,GWL_STYLE)&WS_VISIBLE)!=(recentRows>0))ShowWindow(recentCard,recentRows>0?SW_SHOWNA:SW_HIDE);
  if(bool(GetWindowLongPtrW(benchLink,GWL_STYLE)&WS_VISIBLE)!=(recentRows>0))ShowWindow(benchLink,recentRows>0?SW_SHOWNA:SW_HIDE);
+ ui::card(window,g.findings.x,g.findings.y-scrollPosition,g.findings.w,g.findings.h);home_findings::layout(g.findings,board,place);
  if(recentRows>0){ui::card(window,g.recent.x,g.recent.y-scrollPosition,g.recent.w,g.recent.h);place(recentCard,g.recent.x+1,g.recent.y+8,g.recent.w-2,g.recent.h-16); /* square child, clear of the rounded corners */ place(benchLink,g.recent.x+g.recent.w-188,g.recent.y+6,172,28);}
  for(const auto& c:g.cards)ui::card(window,c.x,c.y-scrollPosition,c.w,c.h);
  for(size_t i=0;i<_countof(groups);++i){const auto& b=g.groups[i];place(groups[i],b.x,b.y,b.w,b.h);}
@@ -263,7 +268,7 @@ void layoutHome(HWND window){
    const int room=headerRoom,textWidth=MulDiv(extent.cx,96,int(ui::dpi));ui::place(subtitle,68,38-scrollPosition,std::min(room-32,textWidth+4),20);ui::place(copyContext,68+std::min(room-32,textWidth+4)+4,34-scrollPosition,28,28);}}
  ui::laidOut(window);
 }
-void showCatalog(HWND window,bool show){ui::composite(window,!show);KillTimer(window,19);homeGliding=false;refreshAvailability();catalogOpen=show;for(HWND c:statusCells)ShowWindow(c,show?SW_HIDE:SW_SHOWNA);for(HWND c:buttons)ShowWindow(c,show?SW_HIDE:SW_SHOWNA);for(HWND c:groups)ShowWindow(c,show?SW_HIDE:SW_SHOWNA);for(HWND c:links)ShowWindow(c,show?SW_HIDE:SW_SHOWNA);ShowWindow(moreButton,show?SW_HIDE:SW_SHOWNA);ShowWindow(findBox,show?SW_HIDE:SW_SHOWNA);ShowWindow(copyContext,SW_HIDE);ShowWindow(notice,SW_HIDE);closeUpdatePanel();if(updateButton)ShowWindow(updateButton,show?SW_HIDE:SW_SHOWNA);ShowWindow(recentCard,SW_HIDE);ShowWindow(benchLink,SW_HIDE);catalog::visible(show);fonts();SetWindowTextW(heading,show?L"All tools":L"Waymark");SetWindowTextW(subtitle,preview&&show?homeSubtitle():show?L"Find tools by name or category. Select one to see its details.":headerText().c_str());ShowScrollBar(window,SB_VERT,show?FALSE:TRUE);if(show)catalog::fill();layoutHome(window);SetFocus(show?catalog::search:buttons[7]);}
+void showCatalog(HWND window,bool show){if(show&&!catalog::list){catalog::create(window,blockedFeature);fonts();}ui::composite(window,!show);KillTimer(window,19);homeGliding=false;refreshAvailability();catalogOpen=show;for(HWND c:statusCells)ShowWindow(c,show?SW_HIDE:SW_SHOWNA);for(HWND c:buttons)ShowWindow(c,show?SW_HIDE:SW_SHOWNA);for(HWND c:groups)ShowWindow(c,show?SW_HIDE:SW_SHOWNA);for(HWND c:links)ShowWindow(c,show?SW_HIDE:SW_SHOWNA);ShowWindow(moreButton,show?SW_HIDE:SW_SHOWNA);ShowWindow(findBox,show?SW_HIDE:SW_SHOWNA);ShowWindow(copyContext,SW_HIDE);ShowWindow(notice,SW_HIDE);closeUpdatePanel();if(updateButton)ShowWindow(updateButton,show?SW_HIDE:SW_SHOWNA);ShowWindow(recentCard,SW_HIDE);ShowWindow(benchLink,SW_HIDE);if(show)home_findings::hide();else home_findings::sync(home_status::now.board);catalog::visible(show);fonts();SetWindowTextW(heading,show?L"All tools":L"Waymark");SetWindowTextW(subtitle,preview&&show?homeSubtitle():show?L"Find tools by name or category. Select one to see its details.":headerText().c_str());ShowScrollBar(window,SB_VERT,show?FALSE:TRUE);if(show)catalog::fill();layoutHome(window);SetFocus(show?catalog::search:buttons[7]);}
 // All tools is grouped, so display order is not item order: a row is visible when its rectangle lies inside the list.
 bool rowVisible(int row){RECT item{},view{};if(row<0||!ListView_GetItemRect(catalog::list,row,&item,LVIR_BOUNDS))return false;GetClientRect(catalog::list,&view);return item.top>=0&&item.bottom<=view.bottom;}
 // Wheel and scrollbar move the page with ui::scrollBy (no relayout per step); layoutHome still places at y-scroll on size and content changes.
@@ -342,20 +347,16 @@ void closeUpdatePanel(bool restoreFocus){
 
 void paintIndicator(HDC dc,int x,int y,bool pulse,COLORREF back=ui::ground){
  const auto dot=updateDot();
+ if(dot==Dot::Hidden)return;
  if(dot==Dot::Spinner){
-  constexpr int xs[]={0,3,4,3,0,-3,-4,-3},ys[]={-4,-3,0,3,4,3,0,-3};
-  const unsigned frame=ui::glideOn()?static_cast<unsigned>(GetTickCount64()/75%8):0;
-  for(unsigned i=0;i<8;++i){
-   const int left=x+ui::d(xs[i])-1,top=y+ui::d(ys[i])-1;
-   ui::roundRect(dc,{left,top,left+ui::d(2),top+ui::d(2)},ui::d(1),
-      (i==frame||i==(frame+7)%8)?ui::accent:ui::muted,CLR_NONE);
-  }
+  // A turning arc on a faint track (one turn a second), like the Windows busy ring; it stands still when animations are off.
+  const int r=ui::d(6);
+  const float turn=ui::glideOn()?float(GetTickCount64()%1000)*0.36f:0.f;
+  ui::ring(dc,{x-r,y-r,x+r,y+r},0.3,ui::tintFill(),ui::accent,float(std::max(2,ui::d(2))),turn-90.f);
   return;
  }
  const bool dark=299*GetRValue(back)+587*GetGValue(back)+114*GetBValue(back)<128000;
- const COLORREF color=dot==Dot::Green?(dark?RGB(76,207,135):RGB(20,128,65)):
-                      dot==Dot::Amber?(dark?RGB(255,187,75):RGB(168,96,8)):
-                      dark?RGB(184,195,205):RGB(89,105,120);
+ const COLORREF color=dark?RGB(76,207,135):RGB(20,128,65);
  const auto elapsed=GetTickCount64()-pulseStarted;
  if(pulse&&pulseStarted&&elapsed<1000&&ui::glideOn()&&!ui::highContrast){
   const int radius=ui::d(4+int(elapsed*4/1000));
@@ -500,7 +501,7 @@ void presentUpdate(HWND window,home_updates::Result result,bool manual){
 void refreshUpdatePreference(){
  if(preview||updatePe)return;
  home_updates::Preferences preferences;
- if(!home_updates::readPreferences(home_updates::preferencesPath(),preferences))return;
+ if(!home_updates::readPreferences(waymark_local::settingsFile(),preferences))return;
  if(preferences.automatic!=automaticUpdates){
   automaticUpdates=preferences.automatic;
   if(!automaticUpdates)KillTimer(GetParent(updateButton),UpdateRetryTimer);
@@ -548,7 +549,7 @@ void finishUpdate(HWND window){
  }
  if(follow){startUpdate(window,true);return;}
  if(!manual&&automaticUpdates){
-  const auto path=home_updates::preferencesPath();
+  const auto path=waymark_local::settingsFile();
   const auto now=home_updates::nowMs();
   home_updates::Preferences saved;
   auto delay=home_updates::reservationDelay(path,now);
@@ -678,6 +679,19 @@ void openBenchLog(HWND window){if(preview){message(window,L"Preview: activity lo
 void copyContextLine(HWND window){const auto line=home_status::context();if(line.empty())return;bool copied=false;const SIZE_T bytes=(line.size()+1)*sizeof(wchar_t);
  if(HGLOBAL memory=GlobalAlloc(GMEM_MOVEABLE,bytes)){if(void* to=GlobalLock(memory)){memcpy(to,line.c_str(),bytes);GlobalUnlock(memory);if(OpenClipboard(window)){if(EmptyClipboard()&&SetClipboardData(CF_UNICODETEXT,memory)){memory=nullptr;copied=true;}CloseClipboard();}}if(memory)GlobalFree(memory);}
  message(window,copied?L"Copied: "+line:std::wstring(L"The clipboard is busy. Try again."));}
+// The Findings card's hooks: the notice line, a task dialog, a finding's tool and a fresh layout after a job change.
+home_findings::Host findingsHost(HWND window){
+ home_findings::Host host;host.window=window;host.preview=preview;
+ host.say=[window](const std::wstring& text){message(window,text);};
+ host.confirm=[window](const wchar_t* instruction,const wchar_t* content,const wchar_t* action){
+  TASKDIALOG_BUTTON button{IDYES,action};TASKDIALOGCONFIG dialog{sizeof(dialog)};dialog.hwndParent=window;dialog.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;
+  dialog.dwCommonButtons=TDCBF_CANCEL_BUTTON;dialog.pszWindowTitle=L"Waymark";dialog.pszMainIcon=TD_WARNING_ICON;dialog.pszMainInstruction=instruction;dialog.pszContent=content;
+  dialog.cButtons=1;dialog.pButtons=&button;dialog.nDefaultButton=IDCANCEL;
+  return askUser(dialog)==IDYES;};
+ host.open=[window](const std::wstring& tool){for(size_t i=0;i<home::tools.size();++i)if(tool==home::tools[i].name){activate(window,int(i));return;}};
+ host.changed=[window]{home_findings::sync(home_status::now.board);layoutHome(window);InvalidateRect(window,nullptr,FALSE);};
+ return host;
+}
 void showMore(HWND window){RECT r{};GetWindowRect(moreButton,&r);updateDesktopMenu(window);
  const UINT align=GetSystemMetrics(SM_MENUDROPALIGNMENT)?TPM_LEFTALIGN:TPM_RIGHTALIGN;TrackPopupMenu(moreMenu,align|TPM_TOPALIGN|TPM_RIGHTBUTTON,r.right,r.bottom+ui::d(4),0,window,nullptr);}
 void dispatchFeature(HWND window,const workspace::Feature& feature){
@@ -716,7 +730,7 @@ void drawSection(DRAWITEMSTRUCT* d){ui::buffered(d,[](DRAWITEMSTRUCT* q){RECT r=
 // The catalog keeps the large page title; Home's slim header uses the section font.
 void fonts(){SendMessageW(heading,WM_SETFONT,(WPARAM)(catalogOpen?ui::title:ui::section),TRUE);SetPropW(heading,L"WaymarkFont",(HANDLE)(INT_PTR)(catalogOpen?1:2));SendMessageW(subtitle,WM_SETFONT,(WPARAM)ui::body,TRUE);for(HWND group:groups)SendMessageW(group,WM_SETFONT,(WPARAM)ui::section,TRUE);for(HWND cell:statusCells)SendMessageW(cell,WM_SETFONT,(WPARAM)ui::body,TRUE);
  for(int i=0;i<int(home::tools.size());++i){const bool row=std::find(home::cardOrder.begin()+3,home::cardOrder.end(),i)!=home::cardOrder.end();SendMessageW(buttons[i],WM_SETFONT,(WPARAM)ui::body,TRUE);if(homeLargeIcons)SetPropW(buttons[i],L"WaymarkLargeTileIcons",(HANDLE)1);else RemovePropW(buttons[i],L"WaymarkLargeTileIcons");SetPropW(buttons[i],L"WaymarkTileIcon",ui::icon(home::tools[size_t(i)].icon,row?(homeLargeIcons?32:24):(homeLargeIcons?48:40)));}
- for(HWND link:links)SendMessageW(link,WM_SETFONT,(WPARAM)ui::strong,TRUE);SendMessageW(findBox,WM_SETFONT,(WPARAM)ui::body,TRUE);SendMessageW(benchLink,WM_SETFONT,(WPARAM)ui::strong,TRUE);updateFonts();catalog::fonts();}
+ for(HWND link:links)SendMessageW(link,WM_SETFONT,(WPARAM)ui::strong,TRUE);SendMessageW(findBox,WM_SETFONT,(WPARAM)ui::body,TRUE);SendMessageW(benchLink,WM_SETFONT,(WPARAM)ui::strong,TRUE);home_findings::fonts();updateFonts();catalog::fonts();}
 void refreshWorkspacePreferences(HWND window){
  if(!loadWorkspacePrefs)return;app_preferences::Snapshot saved;const DWORD error=loadWorkspacePrefs(saved);
  if(error){if(workspacePrefsError!=error){
@@ -829,6 +843,26 @@ bool checkControls(HWND window){
   home_status::now.recent=rows;layoutHome(window);RECT card{},start{};GetWindowRect(recentCard,&card);GetWindowRect(groups[0],&start);
   if(!(GetWindowLongPtrW(recentCard,GWL_STYLE)&WS_VISIBLE)||card.bottom>start.top){ok=false;failures+=L"FAIL: the Recent card is hidden or overlaps Start here.\r\n";}
   home_status::now.recent.clear();layoutHome(window);if(GetWindowLongPtrW(recentCard,GWL_STYLE)&WS_VISIBLE){ok=false;failures+=L"FAIL: the Recent card stays without bench rows.\r\n";}}
+ // Findings card: loading, three findings with the unassigned tick, and the empty state, at a wide and a narrow width.
+ {auto& board=home_status::now.board;const auto saved=board;const auto& f=home_findings::c;RECT outer{};GetWindowRect(window,&outer);
+  const auto visible=[](HWND h){return (GetWindowLongPtrW(h,GWL_STYLE)&WS_VISIBLE)!=0;};
+  if(home_findings::state(board)!=L"Loading findings..."||!visible(f.card)||visible(f.row[0])){ok=false;failures+=L"FAIL: the Findings card does not say it is loading.\r\n";}
+  {bool under=true;for(HWND control:{f.job,f.copy,f.save,f.clear,f.tick,f.row[0]}){bool above=false;for(HWND h=GetWindow(f.card,GW_HWNDPREV);h;h=GetWindow(h,GW_HWNDPREV))above=above||h==control;under=under&&above;}
+   if(!under){ok=false;failures+=L"FAIL: the Findings card background covers its own controls.\r\n";}}
+  board.ready=true;board.job=L"0123456789abcdef0123456789abcdef";board.name=L"Ticket 4471";board.unassigned=2;board.total=3;
+  for(int i=0;i<3;++i)board.top.push_back({board.job,L"",1000ull*i+1,L"WDIAG",L"diagnostic-run",i?L"info":L"problem",L"passed",L"Quick check"});
+  home_status::now.recent=home_status::recentRows(L"Date,Operation,Image,Source serial,Disk size,SHA-256,Result\r\n2026-11-17 09:15:02,WayDisk Capture,a.wimg,,,,Capture complete\r\n");
+  for(int width:{1100,700}){SetWindowPos(window,nullptr,0,0,width,900,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);home_findings::sync(board);layoutHome(window);
+   RECT card{},recent{},start{},tick{},last{},job{},copyRect{};GetWindowRect(f.card,&card);GetWindowRect(recentCard,&recent);GetWindowRect(groups[0],&start);GetWindowRect(f.tick,&tick);GetWindowRect(f.row[2],&last);GetWindowRect(f.job,&job);GetWindowRect(f.copy,&copyRect);
+   RECT overlap{};
+   if(!visible(f.row[2])||!visible(f.tick)||card.bottom>recent.top||recent.bottom>start.top||last.bottom>tick.top||tick.bottom>card.bottom||IntersectRect(&overlap,&job,&copyRect)){ok=false;failures+=L"FAIL: the Findings card overlaps Recent, Start here or itself.\r\n";}
+   wchar_t name[128]{};GetWindowTextW(f.job,name,128);if(std::wstring(name)!=L"Job: Ticket 4471"){ok=false;failures+=L"FAIL: the job button does not name the job.\r\n";}}
+  {home_findings::Board stale;stale.generation=home_findings::changes;stale.name=L"Old job";++home_findings::changes;board.generation=home_findings::changes;
+   home_findings::arrived(stale,board);if(stale.name!=L"Ticket 4471"){ok=false;failures+=L"FAIL: a board read before a job change replaced the newer one.\r\n";}
+   home_findings::Board fresh;fresh.generation=home_findings::changes;fresh.name=L"New";home_findings::arrived(fresh,board);if(fresh.name!=L"New"){ok=false;failures+=L"FAIL: a current board was dropped.\r\n";}}
+  board.top.clear();home_findings::sync(board);layoutHome(window);
+  if(visible(f.row[0])||home_findings::state(board).find(L"No findings yet for this job")!=0){ok=false;failures+=L"FAIL: the empty Findings card has no plain message.\r\n";}
+  home_status::now.recent.clear();board=saved;home_findings::sync(board);SetWindowPos(window,nullptr,0,0,outer.right-outer.left,outer.bottom-outer.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);layoutHome(window);}
  for(int i=1;i<int(_countof(statusTools));++i){
   HWND button=statusCells[i];next=GetNextDlgTabItem(window,next,FALSE);
   if(!button||next!=button||GetWindowTextLengthW(button)==0){ok=false;failures+=L"FAIL: a status shortcut was missing from the tab order or had no name.\r\n";break;}
@@ -837,7 +871,12 @@ bool checkControls(HWND window){
    ok=false;failures+=L"FAIL: Enter on a status shortcut did not route to its tool.\r\n";
   }
  }
- for(int index:home::cardOrder){next=GetNextDlgTabItem(window,next,FALSE);ok=ok&&next==buttons[index];for(size_t l=0;l<home::links.size();++l)if(home::links[l].tool==index){next=GetNextDlgTabItem(window,next,FALSE);if(next!=links[l]){ok=false;failures+=L"FAIL: a card link is not next in the tab order after its card.\r\n";}}}
+ // The Findings card sits between the strip and Start here, so its visible controls come next.
+ {const auto& f=home_findings::c;for(HWND h:{f.job,f.label,f.start,f.cancel,f.copy,f.save,f.clear,f.row[0],f.row[1],f.row[2],f.tick}){
+   if(!(GetWindowLongPtrW(h,GWL_STYLE)&WS_VISIBLE))continue;next=GetNextDlgTabItem(window,next,FALSE);
+   if(next!=h){ok=false;failures+=L"FAIL: the Findings card's controls are out of tab order.\r\n";break;}}}
+ // Tab skips a disabled card (Waymark PE on x86 needs 64-bit Windows).
+ for(int index:home::cardOrder){if(!IsWindowEnabled(buttons[index]))continue;next=GetNextDlgTabItem(window,next,FALSE);ok=ok&&next==buttons[index];for(size_t l=0;l<home::links.size();++l)if(home::links[l].tool==index){next=GetNextDlgTabItem(window,next,FALSE);if(next!=links[l]){ok=false;failures+=L"FAIL: a card link is not next in the tab order after its card.\r\n";}}}
  if(updateButton){next=GetNextDlgTabItem(window,next,FALSE);if(next!=updateButton){
   ok=false;failures+=L"FAIL: Update does not follow the cards in the tab order.\r\n";
  }}
@@ -914,6 +953,7 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
   groups[0]=ui::text(window,L"Start here",13,ui::section,SS_OWNERDRAW);groups[1]=ui::text(window,L"System maintenance",10,ui::section,SS_OWNERDRAW);groups[2]=ui::text(window,L"Diagnostics",11,ui::section,SS_OWNERDRAW);groups[3]=ui::text(window,L"Troubleshoot and repair",14,ui::section,SS_OWNERDRAW);groups[4]=ui::text(window,L"Workspace",12,ui::section,SS_OWNERDRAW);for(HWND group:groups)SetPropW(group,L"WaymarkTextRole",(HANDLE)2);
   statusCells[0]=ui::text(window,L"",FirstStatusControl,ui::body,SS_OWNERDRAW);
   for(int i=1;i<int(_countof(statusTools));++i)statusCells[i]=ui::button(window,L"",FirstStatusControl+i);
+  home_findings::create(window);home_findings::sync(home_status::now.board);
   labelStatus();statusRefreshRequested=true;
   // Creation order is tab order: each Start here card, then its links; then the compact rows.
   for(size_t position=0;position<home::cardOrder.size();++position){const int i=home::cardOrder[position];const auto& t=home::tools[size_t(i)];buttons[i]=ui::button(window,t.name,home::controlId(i));ui::tile(buttons[i],ui::icon(t.icon,40),t.about);
@@ -927,7 +967,8 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
   copyContext=ui::glyphButton(window,L"Copy model and serial",CopyContextControl,0xE8C8,ui::muted,true);ShowWindow(copyContext,SW_HIDE);
   recentCard=CreateWindowW(L"STATIC",L"",WS_CHILD|SS_OWNERDRAW,0,0,1,1,window,(HMENU)(INT_PTR)RecentControl,nullptr,nullptr); // created after Open bench log, so the card paints under it
   notice=CreateWindowW(L"STATIC",L"",WS_CHILD|SS_OWNERDRAW,0,0,1,1,window,(HMENU)4,nullptr,nullptr);
-  catalog::create(window,blockedFeature);refreshAvailability();fonts();refreshWorkspacePreferences(window);return 0;}
+  // The All tools catalogue is built after the first frame (WinMain): nobody sees it before a search, and it costs 30-50 ms.
+  refreshAvailability();fonts();refreshWorkspacePreferences(window);return 0;}
  case WM_ACTIVATE:if(LOWORD(a)!=WA_INACTIVE&&!firstPaintPending){
   if(statusDirty){statusDirty=false;statusRefreshRequested=true;}refreshStatus(window);
   refreshAvailability();if(catalogOpen)catalog::fill(true);refreshWorkspacePreferences(window);refreshUpdatePreference();
@@ -952,7 +993,7 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
   }
   if(LOWORD(a)==LaterCommand&&HIWORD(a)==BN_CLICKED&&IsWindowVisible(updatePanel)){
    dismissedUpdate=updateResult.version;pulseStarted=0;
-   if(!preview)home_updates::dismissVersion(home_updates::preferencesPath(),dismissedUpdate);
+   if(!preview)home_updates::dismissVersion(waymark_local::settingsFile(),dismissedUpdate);
    closeUpdatePanel(true);refreshUpdatePanel();return 0;
   }
   if(LOWORD(a)==UpdateAction&&HIWORD(a)==BN_CLICKED&&IsWindowVisible(updatePanel)&&!checkingUpdate){
@@ -967,6 +1008,7 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
   if(LOWORD(a)==35){dispatchFeature(window,*workspace::find(57664));return 0;}
   if(LOWORD(a)==workspace::offlineRegistryPe.command){dispatchFeature(window,workspace::offlineRegistryPe);return 0;}
   if(LOWORD(a)==33){dispatchFeature(window,*workspace::find(2915));return 0;}
+  if(home_findings::command(LOWORD(a),HIWORD(a),home_status::now.board,findingsHost(window)))return 0;
   if(LOWORD(a)==MoreControl){if(HIWORD(a)==BN_CLICKED)showMore(window);return 0;}
   if(LOWORD(a)==FindControl){if(HIWORD(a)==EN_CHANGE&&!catalogOpen)findTool(window);return 0;}
   if(LOWORD(a)==BenchLogControl){if(HIWORD(a)==BN_CLICKED)openBenchLog(window);return 0;}
@@ -985,8 +1027,9 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
   if(LOWORD(a)==DesktopCommand){toggleDesktop(window);return 0;}
   if(LOWORD(a)==32){SendMessageW(window,WM_CLOSE,0,0);return 0;}break;}
  case WM_CTLCOLORSTATIC:return ui::color((HDC)a,(HWND)b);
- case StatusReady:if(statusWorker.joinable()){statusWorker.join();if(collectedStatus.ready){home_status::now=std::move(collectedStatus);labelStatus();refreshAvailability();if(!catalogOpen){layoutHome(window); /* the context line, its copy button and the Recent card follow the new figures */InvalidateRect(recentCard,nullptr,FALSE);}}refreshStatus(window);}return 0;
- case WM_DRAWITEM:if(auto d=reinterpret_cast<DRAWITEMSTRUCT*>(b);d->hwndItem==updateButton&&updateButton){
+ case StatusReady:if(statusWorker.joinable()){statusWorker.join();if(collectedStatus.ready){home_findings::arrived(collectedStatus.board,home_status::now.board);home_status::now=std::move(collectedStatus);if(!catalogOpen)home_findings::sync(home_status::now.board);labelStatus();refreshAvailability();if(!catalogOpen){layoutHome(window); /* the context line, its copy button and the Recent card follow the new figures */InvalidateRect(recentCard,nullptr,FALSE);}}refreshStatus(window);}return 0;
+ case WM_DRAWITEM:if(home_findings::draw(reinterpret_cast<DRAWITEMSTRUCT*>(b),home_status::now.board))return TRUE;
+  if(auto d=reinterpret_cast<DRAWITEMSTRUCT*>(b);d->hwndItem==updateButton&&updateButton){
   ui::buffered(d,[](DRAWITEMSTRUCT* item){
    ui::drawButtonDirect(reinterpret_cast<LPARAM>(item));
    const bool hot=GetPropW(item->hwndItem,L"WaymarkHover")!=nullptr;
@@ -1064,6 +1107,11 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
   figures.model=L"Preview workstation";figures.totalBytes=512ULL<<30;figures.freeBytes=218ULL<<30;
   figures.storage=0;figures.problems=0;
   figures.recent.push_back({L"2026-12-03 08:30",L"Export WayLog report",L"",L"Completed"});
+  auto& board=figures.board;board.ready=true;board.canPick=true;board.job=L"0123456789abcdef0123456789abcdef";board.name=L"Ticket 4471";board.total=5;board.unassigned=2;
+  const auto at=job_findings::detail::nowMs();
+  board.top={{board.job,L"",at-3600000,L"Drive Health",L"disk-health",L"problem",L"Replace",L"Disk 1 WDC WD10EZEX (SATA, 1.0 TB): Replace. 16 sectors are waiting to be remapped."},
+             {board.job,L"",at-5400000,L"WDIAG",L"diagnostic-run",L"warning",L"warnings",L"Stability: Finished with warnings (9 tests, 0 failed, 1 with warnings)"},
+             {board.job,L"",at-7200000,L"WayFix",L"repair",L"info",L"done",L"Reset network settings: done."}};
  }
  ui::awareness();INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES|ICC_LISTVIEW_CLASSES|ICC_BAR_CLASSES};InitCommonControlsEx(&controls);
  WNDCLASSW cls{};cls.hInstance=image;cls.lpszClassName=L"Waymark.MainHome";cls.lpfnWndProc=proc;cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);RegisterClassW(&cls);
@@ -1072,15 +1120,20 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
  AppendMenuW(moreMenu,MF_STRING,workspace::ProcessesCommand,L"WayMon");
  AppendMenuW(moreMenu,MF_STRING,DesktopCommand,L"Desktop Information");AppendMenuW(moreMenu,MF_STRING,33,L"Preferences...");AppendMenuW(moreMenu,MF_SEPARATOR,0,nullptr);if(exists(fullPath(L"Waymark-Help.html")))AppendMenuW(moreMenu,MF_STRING,31,L"Quick guide (offline)");AppendMenuW(moreMenu,MF_STRING,35,L"About Waymark...");AppendMenuW(moreMenu,MF_SEPARATOR,0,nullptr);AppendMenuW(moreMenu,MF_STRING,32,L"Exit");
  struct MenuOwner{~MenuOwner(){if(moreMenu)DestroyMenu(moreMenu);moreMenu=nullptr;}} ownMenu;
+ const auto creating=startupTiming.clock();
  HWND window=CreateWindowExW(WS_EX_COMPOSITED,cls.lpszClassName,preview?L"Waymark - Interface preview (tools disabled)":L"Waymark",WS_OVERLAPPEDWINDOW|WS_VSCROLL|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,1040,800,nullptr,nullptr,image,nullptr);if(!window)return 1;
- if(uiTest){const bool ok=checkControls(window);FILE* file=nullptr;const bool opened=_wfopen_s(&file,report.c_str(),L"wb")==0;
+ if(uiTest){catalog::create(window,blockedFeature);fonts();const bool ok=checkControls(window);FILE* file=nullptr;const bool opened=_wfopen_s(&file,report.c_str(),L"wb")==0;
   if(opened){fprintf(file,"%s: 18-tool Home order with the update button, Find a tool, card links and the More button, card link routes, status keyboard shortcuts and refresh, four UI widths, compact catalog details, catalog search/empty state/back, Enter routing, filtered selection visibility and all feature dispatches; preview launched no tools; Windows tools and power open natively\n",ok?"PASS":"FAIL");if(!failures.empty()){const int n=WideCharToMultiByte(CP_UTF8,0,failures.c_str(),-1,nullptr,0,nullptr,nullptr);std::string utf8(size_t(n>1?n:1),'\0');WideCharToMultiByte(CP_UTF8,0,failures.c_str(),-1,utf8.data(),n,nullptr,nullptr);fputs(utf8.c_str(),file);}fclose(file);}DestroyWindow(window);return ok&&opened?0:1;}
  ui::initialSize(window,compact?700:1100,compact?520:820);
+ startupTiming.record(L"create window",creating);
  const auto paint=startupTiming.clock();
  ShowWindow(window,show);
- RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW|RDW_ALLCHILDREN);
+ startupTiming.record(L"show",paint);
+ // The first WM_SIZE layout has already painted everything (ui::laidOut); paint only what is still invalid.
+ RedrawWindow(window,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN);
  startupTiming.record(L"paint",paint);
  startupTiming.record(L"first paint",startupTiming.start);
+ if(!catalog::list){const auto building=startupTiming.clock();catalog::create(window,blockedFeature);fonts();startupTiming.record(L"catalogue",building);}
  firstPaintPending=false;
  refreshStatus(window);
  initializeDesktop(window);
@@ -1108,15 +1161,16 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
   if(!network_catalog::suppressFirstStart(waynetChoice.value,home_updates::nowMs())){
    try{std::thread([window]{if(home_updates::windowsOnline())PostMessageW(window,WM_APP+76,1,0);}).detach();}catch(...){}
   }
-  const auto path=home_updates::preferencesPath();
+  const auto path=waymark_local::settingsFile();
   home_updates::Preferences preferences;
   if(home_updates::readPreferences(path,preferences)){
    automaticUpdates=preferences.automatic;
    dismissedUpdate=home_updates::dismissedVersion(path);
    if(automaticUpdates&&preferences.checkedMs&&!preferences.legacyResult){
+    // Only a saved newer release is shown before this start's own check: a saved "up to date" may be another version's.
     const auto order=home_updates::compare(preferences.version,WAYMARK_VERSION_ASCII);
-    if(preferences.result!=State::Newer||order)
-     presentUpdate(window,{order&&*order<=0?State::Current:preferences.result,preferences.version,
+    if(preferences.result==State::Newer&&order&&*order>0)
+     presentUpdate(window,{preferences.result,preferences.version,
                            preferences.url,preferences.notes,preferences.checkedMs,preferences.published},true);
     manualResult=false;
    }

@@ -7,6 +7,8 @@
 //  - Drives: temperature, wear, spare and hours from the drive's own health log (administrator).
 //  - Battery: charge, rate, voltage, capacity and wear from the battery driver.
 //  - Thermal zones: the ACPI zones Windows publishes (firmware values; some laptops report a fixed number).
+//  - Motherboard chip and DDR5 modules: temperatures and fans through PawnIO's board and memory-bus modules, once
+//    PawnIO is in use for the processor (waysense_board.hpp).
 #include <windows.h>
 #include <dxgi.h>
 #include <pdh.h>
@@ -21,6 +23,7 @@
 #include <string>
 #include <vector>
 #include "wdiag_temps.hpp"
+#include "waysense_board.hpp"
 #include "waysense_core.hpp"
 #pragma comment(lib,"pdh.lib")
 #pragma comment(lib,"dxgi.lib")
@@ -47,6 +50,13 @@ struct Counter {
 };
 inline std::wstring luidText(const LUID& l){wchar_t b[40];swprintf_s(b,L"luid_0x%08x_0x%08x",static_cast<unsigned>(l.HighPart),static_cast<unsigned>(l.LowPart));return b;}
 
+// Each physical core's EfficiencyClass, in the same order as Sources numbers "Core N" (higher is faster on hybrid parts).
+inline std::vector<unsigned char> coreClasses(){
+ std::vector<unsigned char> out;DWORD bytes=0;GetLogicalProcessorInformationEx(RelationProcessorCore,nullptr,&bytes);std::vector<BYTE> b(bytes);
+ if(bytes&&GetLogicalProcessorInformationEx(RelationProcessorCore,reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(b.data()),&bytes))
+  for(DWORD at=0;at<bytes;){auto* p=reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(b.data()+at);if(p->Processor.GroupCount)out.push_back(p->Processor.EfficiencyClass);at+=p->Size;}
+ return out;
+}
 struct Gpu {std::wstring group;LUID luid{};D3DKMT_HANDLE adapter=0;double dedicated=0;};
 struct DriveInfo {int number=-1;std::wstring group;bool nvme=false;};
 // Battery device interface class (GUID_DEVICE_BATTERY in batclass.h).
@@ -57,7 +67,7 @@ class Sources {
  FILETIME idleTime{},kernelTime{},userTime{};bool haveCpuTimes=false;
  PDH_HQUERY query=nullptr;Counter utility,performance,frequency,zones,engines,memory,shared,diskRead,diskWrite;
  std::wstring cpuGroup;
- temps::Processor cpu;bool pawnTried=false;ULONGLONG pawnRetry=0;pawnio::Gate gate;std::wstring pawnWhy;
+ temps::Processor cpu;board::Monitor boardSensors;bool pawnTried=false;ULONGLONG pawnRetry=0;pawnio::Gate gate;std::wstring pawnWhy;
  std::vector<GROUP_AFFINITY> coreTargets;
  std::map<std::wstring,std::size_t> physicalCore;
  std::map<unsigned long,std::wstring> driveGroups;
@@ -91,7 +101,9 @@ public:
   for(auto& g:gpus)if(g.adapter){D3DKMT_CLOSEADAPTER c{g.adapter};D3DKMTCloseAdapter(&c);}
   if(query)PdhCloseQuery(query);
   cpu.device.close();
-  gate.release(); // Sources is constructed and destroyed on the sampling thread.
+  boardSensors.close();
+  // Sources is constructed and destroyed on the sampling thread.
+  gate.release();
  }
  Sources(const Sources&)=delete;Sources& operator=(const Sources&)=delete;
  bool pawnReady()const{return cpu.ready;}
@@ -101,7 +113,11 @@ public:
   std::vector<std::wstring> m;
   if(!cpu.ready&&(!reduced||wantPawn))m.push_back(L"Processor temperature, power and throttling: "+(pawnWhy.empty()?std::wstring(L"PawnIO is not in use"):pawnWhy));
   for(const auto& d:driveMissing)m.push_back(d);
-  if(!reduced)m.push_back(L"Fans and motherboard voltages: WaySense does not load a motherboard sensor driver (graphics card fans show when the card reports them)");
+  if(cpu.ready){
+   const auto boardNotes=boardSensors.missing();
+   m.insert(m.end(),boardNotes.begin(),boardNotes.end());
+  }
+  else if(!reduced)m.push_back(L"Fans, motherboard and memory temperatures: need PawnIO, like the processor temperature (graphics card fans show when the card reports them)");
   return m;}
 
  std::vector<Reading> tick(){
@@ -111,6 +127,7 @@ public:
   if(GetTickCount64()-drivesAt>=5000||!drivesAt){drivesAt=GetTickCount64();readDrives();}
   out.insert(out.end(),driveCache.begin(),driveCache.end());
   diskActivity(out,diskRead,L"Read activity");diskActivity(out,diskWrite,L"Write activity");
+  if(cpu.ready)boardSensors.read(out);
   battery(out);system(out);if(!reduced)thermalZones(out);
   return out;}
 
@@ -134,6 +151,7 @@ private:
   if(gate.acquire(0)!=WAIT_OBJECT_0){pawnWhy=L"PawnIO is busy (WDIAG diagnostics or PawnIO cleanup); WaySense tries again shortly";pawnTried=false;return;}
   if(!cpu.start(pawnFolder)){cpu.device.close();pawnWhy=cpu.why;gate.release();return;}
   pawnWhy.clear();ULONG64 v=0;
+  if(!boardSensors.running())boardSensors.start(pawnFolder,cpu.kind);
   if(cpu.kind==temps::Intel&&cpu.device.msr(0x606,v))energyUnit=std::ldexp(1.0,-static_cast<int>((v>>8)&0x1F));
   else if(cpu.kind==temps::Amd&&cpu.device.msr(0xC0010299,v))energyUnit=std::ldexp(1.0,-static_cast<int>((v>>8)&0x1F));
  }

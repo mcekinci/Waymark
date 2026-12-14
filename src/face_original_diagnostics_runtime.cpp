@@ -38,7 +38,7 @@ struct Drive {
  virtual DWORD selfTest(int code)=0;                                         // 1 short, 2 extended, 3 conveyance, 127 abort.
 };
 #ifdef WAYMARK_FACE_ENGINE_TEST
-namespace testing {bool realSensors=false,cpuHot=false;int cpuCelsius=0,gpuCelsius=0;std::wstring outputRoot;int stressPinLimit=-1;unsigned burnMillis=0;ULONGLONG selfTestMillis=0;bool burnFault=false,cpuFault=false,memoryFault=false;unsigned stressSeconds=0;double fakeWatts=0;size_t memoryBytes=0;ULONGLONG testMillis=0,pollMillis=0;std::vector<std::shared_ptr<Drive>> drives;}
+namespace testing {bool realSensors=false,cpuHot=false;int cpuCelsius=0,gpuCelsius=0;std::wstring outputRoot;int stressPinLimit=-1;unsigned burnMillis=0;ULONGLONG selfTestMillis=0;bool burnFault=false,cpuFault=false,memoryFault=false;unsigned stressSeconds=0;double fakeWatts=0;size_t memoryBytes=0;ULONGLONG testMillis=0,pollMillis=0;std::vector<std::shared_ptr<Drive>> drives;std::optional<burnin::MemoryHistory> memoryHistory;}
 #endif
 namespace {
 struct Check {std::string name,result,detail,error;ULONGLONG elapsed=0;bool partial=false;};
@@ -46,7 +46,7 @@ struct Watch {LARGE_INTEGER began{},frequency{};Watch(){QueryPerformanceFrequenc
 struct Stopped {bool canceled;};
 // Shared stop state polled by every worker thread: 1 = canceled, 2 = time limit.
 struct Run {
- HANDLE cancel;ULONGLONG began,limit;std::atomic<int> abort{0};std::string stopDetail;std::optional<double> roomC;
+ HANDLE cancel;ULONGLONG began,limit;std::atomic<int> abort{0};std::string stopDetail;std::optional<double> roomC;std::vector<face::Point> timeline;
  bool poll(){if(abort.load(std::memory_order_relaxed))return true;if(cancel&&WaitForSingleObject(cancel,0)==WAIT_OBJECT_0){abort=1;return true;}if(GetTickCount64()-began>limit){int none=0;abort.compare_exchange_strong(none,2);return true;}return false;}
  void raise(){if(poll())throw Stopped{abort.load()==1};}
 };
@@ -291,6 +291,12 @@ std::vector<Check> memoryProfile(Run& run,bool thorough,const Progress& progress
   for(size_t i=0;i<threads;++i)if(!why[i].empty()){++count;if(failed.empty())failed="block "+std::to_string(i)+" "+why[i];}
   if(count){check.result="Failed";check.error="MEMORY_PATTERN_MISMATCH";check.detail="Mismatch in "+std::to_string(count)+" of "+std::to_string(threads)+" blocks; first: "+failed+". Tested "+scope.str();}else check.detail="Verified "+scope.str();
   checks.push_back(check);}
+ {burnin::MemoryHistory history;
+#ifdef WAYMARK_FACE_ENGINE_TEST
+  if(testing::memoryHistory)history=*testing::memoryHistory;else
+#endif
+  history=burnin::memoryHistory();
+  const auto said=burnin::judgeMemoryHistory(history);checks.push_back(Check{"Windows Memory Diagnostic",said.result,said.detail,said.error});}
  return checks;
 }
 // ---- Burn-in: idle, a constant load with known answers, cool-down. Stability adds memory under the same load.
@@ -407,6 +413,7 @@ std::vector<Check> burnProfile(Run& run,unsigned minutes,bool thermal,const Prog
  halt=false;
  if(cool&&failure.empty()){live.phase=L"Cooling down";if(progress)progress(L"Burn-in: cool-down");watchFor(whole.ms()+cool,false);run.raise();}
  auto summary=burnin::summarize(samples);summary.when=burnin::wallClock();summary.rate=double(checked.load())/loadSeconds;
+ for(const auto& x:samples)run.timeline.push_back({float(x.second),float(x.cpu),float(x.mhz),float(x.packageWatts),x.hot||(x.limit>0&&x.limit<99.5),x.loaded});
 
  const std::string coverage=std::to_string(cores.size())+" logical processor"+(cores.size()==1?"":"s");
  Check verified{"Verified Load","Passed","",""};verified.elapsed=whole.ms();
@@ -824,7 +831,7 @@ std::vector<wdiag::DiskFacts> wdiag::readDisks(){
 namespace face {
 std::vector<Profile> GetProfiles(){
  auto make=[](ProfileId id,const wchar_t* key,const wchar_t* title,const wchar_t* description,const wchar_t* coverage,const wchar_t* component,std::vector<std::wstring> names){Profile p;p.id=id;p.key=key;p.title=title;p.description=description;p.coverage=coverage;p.available=true;p.expectedComponent=component;p.expectedNativeNames=std::move(names);return p;};
- std::vector<std::wstring> quick(std::begin(cpuQuickNames),std::end(cpuQuickNames)),thorough=quick,memory,disk,diskAll;thorough.push_back(L"Stress Test");for(auto name:memoryTests)memory.push_back(widen(name));
+ std::vector<std::wstring> quick(std::begin(cpuQuickNames),std::end(cpuQuickNames)),thorough=quick,memory,disk,diskAll;thorough.push_back(L"Stress Test");for(auto name:memoryTests)memory.push_back(widen(name));memory.push_back(L"Windows Memory Diagnostic");
  for(auto& test:storageTests){diskAll.push_back(widen(test.name));if(!test.thoroughOnly)disk.push_back(widen(test.name));}
  auto join=[](std::initializer_list<const std::vector<std::wstring>*> parts){std::vector<std::wstring> all;for(auto part:parts)all.insert(all.end(),part->begin(),part->end());return all;};
  return {
@@ -862,7 +869,7 @@ RunOutput RunProfile(ProfileId profile,HANDLE cancel,const Progress& progress,st
   std::vector<std::pair<const char*,Check>> checks;for(auto& part:plan.parts)for(auto& check:part.second(run,plan.thorough,progress))checks.push_back({part.first,check});
   std::ostringstream document;document<<"<?xml version=\"1.0\" encoding=\"UTF-8\"?><WaymarkDiagnostics schema=\"1\" engine=\"Waymark diagnostics\"><Profile id=\""<<plan.id<<"\">";bool failed=false,skipped=false,warned=false;
   for(const auto& [component,check]:checks){failed|=check.result=="Failed";skipped|=(check.partial||check.result=="Skipped")&&(check.name!="Temperature"||profile==ProfileId::BurnThermal);warned|=check.result=="Warning";document<<"<Test component=\""<<component<<"\" name=\""<<xml(check.name)<<"\" result=\""<<check.result<<"\" elapsed_ms=\""<<check.elapsed<<"\" error_code=\""<<xml(check.error)<<"\""<<(check.partial?" coverage=\"partial\"":"")<<"><Detail>"<<xml(check.detail)<<"</Detail></Test>";}
-  document<<"</Profile></WaymarkDiagnostics>";auto bytes=document.str();output.rawXml.assign(bytes.begin(),bytes.end());output.state=RunState::Completed;output.processExit=0;output.detail=failed?L"Diagnostic checks finished with a mismatch. Review the failed test.":skipped?(warned?L"Diagnostic checks finished with warnings and partial coverage. Review the listed findings.":L"Diagnostic checks finished with partial coverage. Review skipped tests."):warned?L"Diagnostic checks finished with warnings. Review the tests marked Warning.":L"All selected checks passed within the coverage shown. This is not a whole-system health guarantee.";
+  document<<"</Profile></WaymarkDiagnostics>";auto bytes=document.str();output.rawXml.assign(bytes.begin(),bytes.end());output.state=RunState::Completed;output.processExit=0;output.timeline=std::move(run.timeline);output.detail=failed?L"Diagnostic checks finished with a mismatch. Review the failed test.":skipped?(warned?L"Diagnostic checks finished with warnings and partial coverage. Review the listed findings.":L"Diagnostic checks finished with partial coverage. Review skipped tests."):warned?L"Diagnostic checks finished with warnings. Review the tests marked Warning.":L"All selected checks passed within the coverage shown. This is not a whole-system health guarantee.";
   try{static std::atomic_uint sequence{0};auto root=outputRoot();std::filesystem::create_directories(root);std::filesystem::path directory;bool created=false;for(unsigned attempt=0;attempt<100&&!created;++attempt){directory=root/(L"Run-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(run.began)+L"-"+std::to_wstring(++sequence));created=std::filesystem::create_directory(directory);}if(!created)throw std::runtime_error("Cannot create a unique result folder.");auto path=directory/L"results.xml";HANDLE file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);if(file==INVALID_HANDLE_VALUE)throw std::runtime_error("Cannot create the result file.");DWORD written=0;bool saved=WriteFile(file,bytes.data(),DWORD(bytes.size()),&written,nullptr)&&written==bytes.size();CloseHandle(file);if(!saved)throw std::runtime_error("Cannot write the result file.");output.resultPath=path.wstring();output.logDirectory=directory.wstring();}
   catch(const std::exception&){output.detail+=L" Automatic report saving failed; findings remain available to copy or save from this window.";}
  }catch(const Stopped& ended){output.state=ended.canceled?RunState::Canceled:RunState::TimedOut;output.processExit=ended.canceled?ERROR_CANCELLED:WAIT_TIMEOUT;output.detail=ended.canceled?L"Canceled; diagnostic memory was released. No complete pass result is reported.":L"Diagnostic time limit reached; no complete pass result is reported.";output.detail+=widen(run.stopDetail);output.rawXml.clear();}

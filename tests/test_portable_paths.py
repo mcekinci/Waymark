@@ -25,7 +25,7 @@ ALLOW = {
         '&FOLDERID_Profile, &FOLDERID_LocalAppData, &FOLDERID_LocalAppDataLow, &FOLDERID_RoamingAppData',
         'for (const auto* id : {&FOLDERID_LocalAppData, &FOLDERID_LocalAppDataLow, &FOLDERID_RoamingAppData})'),
     'WaymarkFiles/src/app.cpp': ('L"Waymark-queue-%lu"',),
-    'WaymarkFiles/src/private/system_overview.cpp': ('L"Waymark-production-report-selftest.txt"',),
+    'WaymarkFiles/src/system_overview.cpp': ('L"Waymark-production-report-selftest.txt"',),
     'WaymarkFiles/src/selftest.cpp': ('n=GetTempPathW(PATH_LIMIT,temporary)',),
 }
 

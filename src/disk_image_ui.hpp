@@ -9,6 +9,7 @@
 #include "home_model.hpp"
 #include "tool_links.hpp"
 #include "bench_log.hpp"
+#include "legacy_registry.hpp"
 #include "atomic_text_save.hpp"
 #include "report_privacy.hpp"
 #include <shellapi.h>
@@ -874,7 +875,6 @@ static void drawMap(DRAWITEMSTRUCT*p){
 struct ImageEntry {std::wstring path,folder,name;wimg::Summary info;};
 static std::vector<ImageEntry> imageEntries;
 static const wchar_t*imageFoldersKey=L"Software\\Waymark\\DiskImage";
-static bool portableImage(){return GetEnvironmentVariableW(L"WAYMARK_RUNTIME_ROOT",nullptr,0)>0||!network_catalog::portableData().empty();}
 static std::wstring imageState(const wchar_t* name){
  const auto local=waymark_local::folder();if(local.empty())return {};
  const auto destination=fs::path(local)/name;
@@ -892,8 +892,7 @@ static std::wstring imageState(const wchar_t* name){
  return destination.wstring();
 }
 static std::wstring portableSettings(){
- const auto local=waymark_local::folder();
- return local.empty()?L"":(fs::path(local)/L"settings.ini").wstring();
+ return waymark_local::settingsFile();
 }
 static fs::path legacyDiskSettings(){
  const auto data=network_catalog::portableData();
@@ -912,31 +911,44 @@ static void warnSettings(bool migration){
  if(const auto w=GetParent(imagesList);w&&PostMessageW(w,WM_APP+9,migration,0)&&migration)
   migrationWarningPosted=true;
 }
+// Image folders live in %LOCALAPPDATA%\Waymark\settings.ini ([DiskImage], paths joined by |, which never occurs in a Windows path).
+// A value not there yet is taken once from the older places: Waymark-Data\settings.ini next to a portable Waymark (0.9.7),
+// or HKCU\Software\Waymark\DiskImage (an installed Waymark until 0.9.8), which is deleted once the file holds the copy.
+static std::optional<std::wstring> registryFolders(const wchar_t*value){
+ HKEY k{};if(RegOpenKeyExW(HKEY_CURRENT_USER,imageFoldersKey,0,KEY_READ,&k)!=ERROR_SUCCESS)return {};
+ std::optional<std::wstring> out;DWORD type=0,bytes=0;
+ if(RegQueryValueExW(k,value,nullptr,&type,nullptr,&bytes)==ERROR_SUCCESS&&type==REG_MULTI_SZ){
+  std::wstring data(bytes/sizeof(wchar_t)+2,L'\0');
+  if(RegQueryValueExW(k,value,nullptr,nullptr,reinterpret_cast<BYTE*>(data.data()),&bytes)==ERROR_SUCCESS){
+   out.emplace();for(auto p=data.c_str();*p;p+=wcslen(p)+1)*out+=(out->empty()?L"":L"|")+std::wstring(p);
+  }
+ }
+ RegCloseKey(k);return out;
+}
 static std::vector<std::wstring> savedFolders(const wchar_t*value=L"Folders"){std::vector<std::wstring> out;
- if(portableImage()){
-  portable_settings::Lock lock;
-  const auto ini=portableSettings();
-  auto data=portable_settings::read(ini,diskSettingsSection,value);
-  if(!data){
-   data=portable_settings::read(legacyDiskSettings(),diskSettingsSection,value);
-   if(data&&(lock.error||!portable_settings::write(ini,diskSettingsSection,value,data->c_str())))warnSettings(true);
+ portable_settings::Lock lock;
+ const auto ini=portableSettings();
+ auto data=portable_settings::read(ini,diskSettingsSection,value);
+ if(!data){
+  data=portable_settings::read(legacyDiskSettings(),diskSettingsSection,value);
+  const bool fromRegistry=!data&&(data=registryFolders(value)).has_value();
+  if(data){
+   const bool copied=!lock.error&&portable_settings::write(ini,diskSettingsSection,value,data->c_str())&&portable_settings::read(ini,diskSettingsSection,value)==data;
+   if(!copied)warnSettings(true);
+   else if(fromRegistry)legacy_registry::forget(imageFoldersKey,value);
   }
-  if(data)for(size_t at=0;at<data->size();){
-   auto end=data->find(L'|',at);if(end==std::wstring::npos)end=data->size();
-   if(end>at)out.push_back(data->substr(at,end-at));at=end+1;
-  }
-  return out;
  }
- HKEY k{};if(RegOpenKeyExW(HKEY_CURRENT_USER,imageFoldersKey,0,KEY_READ,&k)!=ERROR_SUCCESS)return out;DWORD type=0,bytes=0;
- if(RegQueryValueExW(k,value,nullptr,&type,nullptr,&bytes)==ERROR_SUCCESS&&type==REG_MULTI_SZ&&bytes){std::wstring data(bytes/sizeof(wchar_t)+2,L'\0');if(RegQueryValueExW(k,value,nullptr,nullptr,reinterpret_cast<BYTE*>(data.data()),&bytes)==ERROR_SUCCESS)for(auto p=data.c_str();*p;p+=wcslen(p)+1)out.push_back(p);}RegCloseKey(k);return out;}
+ if(data)for(size_t at=0;at<data->size();){
+  auto end=data->find(L'|',at);if(end==std::wstring::npos)end=data->size();
+  if(end>at)out.push_back(data->substr(at,end-at));at=end+1;
+ }
+ return out;
+}
 static void saveFolders(const std::vector<std::wstring>&list,const wchar_t*value=L"Folders"){
- if(portableImage()){
-  portable_settings::Lock lock;
-  std::wstring joined;for(auto&f:list)joined+=(joined.empty()?L"":L"|")+f; // | never occurs in a Windows path
-  if(lock.error||!portable_settings::write(portableSettings(),diskSettingsSection,value,joined.c_str()))warnSettings(false);
-  return;
- }
- std::wstring data;for(auto&f:list){data+=f;data+=L'\0';}data+=L'\0';HKEY k{};if(RegCreateKeyExW(HKEY_CURRENT_USER,imageFoldersKey,0,nullptr,0,KEY_SET_VALUE,nullptr,&k,nullptr)==ERROR_SUCCESS){RegSetValueExW(k,value,0,REG_MULTI_SZ,reinterpret_cast<const BYTE*>(data.data()),DWORD(data.size()*sizeof(wchar_t)));RegCloseKey(k);}}
+ portable_settings::Lock lock;
+ std::wstring joined;for(auto&f:list)joined+=(joined.empty()?L"":L"|")+f;
+ if(lock.error||!portable_settings::write(portableSettings(),diskSettingsSection,value,joined.c_str()))warnSettings(false);
+}
 static bool hasFolder(const std::vector<std::wstring>&list,const std::wstring&f){for(auto&o:list)if(!_wcsicmp(o.c_str(),f.c_str()))return true;return false;}
 static void dropFolder(std::vector<std::wstring>&list,const std::wstring&f){list.erase(std::remove_if(list.begin(),list.end(),[&](const std::wstring&o){return !_wcsicmp(o.c_str(),f.c_str());}),list.end());}
 static std::vector<std::wstring> imageFolders(){auto list=savedFolders();list.insert(list.begin(),namingFolder);std::vector<std::wstring> out;for(auto&f:list)if(!f.empty()&&!hasFolder(out,f))out.push_back(f);return out;}

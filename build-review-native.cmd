@@ -71,6 +71,8 @@ cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /DWAYSENSE_PREVIEW /Fo"%OUT%\
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\waysense_core-tests.obj" tests\waysense_core_tests.cpp /link /subsystem:console /out:"%OUT%\waysense_core-tests.exe"
 if errorlevel 1 exit /b 1
+cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\job_findings-tests.obj" tests\job_findings_tests.cpp /link /subsystem:console /out:"%OUT%\job_findings-tests.exe"
+if errorlevel 1 exit /b 1
 rem WayRemove needs administrator access to remove system-wide programs. The preview is read-only (asInvoker).
 set "STARTUP=Apps\startup-process"
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /c /Fo"%OUT%\\" ^
@@ -118,8 +120,14 @@ for %%N in (FAST_SETUP FAST_UNINSTALL) do (
  cl /nologo /c /std:c++17 /utf-8 /O1 /MT /EHsc /D%%N /I tests\fixtures /Fo"%OUT%\%%N.obj" src\fast_bootstrap.cpp
  if errorlevel 1 exit /b 1
 )
-for %%N in (imaging_scroll_paint pe_builder pe_hub_dpi imaging_small_screen support_compact_layout recovery_async_ui network_import_ui home_theme shared_theme windows_recovery windows_fixes temp_cleaner disk_image_clone native_layout home_model home_updates home_entry workspace_model home_scroll home_launch report_io image_worker_startup recovery_dpi recovery_metadata native_diagnostics physical_clone physical_clone_ui image_naming progress_card bootstrap_ui distribution waymark_job network_filter atomic_bytes app_preferences app_preferences_provider workspace_routes home_preferences waymark_preferences waymark_session home_desktop desktop_preferences_schema desktop_info_ui window_bounds clone_discovery_lock drive_health) do (
- cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc %WAYMARK_IDENTITY_CL% /I tests\fixtures /Fo"%OUT%\%%N-tests.obj" tests\%%N_tests.cpp "%OUT%\desktop-provider.obj" /link /subsystem:console /dynamicbase /nxcompat /manifest:embed /out:"%OUT%\%%N-tests.exe" advapi32.lib
+rem The unit tests share one set of flags: one /MP compile uses every core, then each test links on its own.
+set "TESTS=imaging_scroll_paint pe_builder pe_hub_dpi imaging_small_screen support_compact_layout recovery_async_ui network_import_ui home_theme shared_theme windows_recovery windows_fixes temp_cleaner disk_image_clone native_layout home_model home_updates home_entry workspace_model home_scroll home_launch report_io image_worker_startup recovery_dpi recovery_metadata native_diagnostics physical_clone physical_clone_ui image_naming progress_card bootstrap_ui distribution waymark_job network_filter atomic_bytes app_preferences app_preferences_provider workspace_routes home_preferences waymark_preferences waymark_session home_desktop desktop_preferences_schema desktop_info_ui window_bounds clone_discovery_lock drive_health"
+set "SOURCES="
+for %%N in (%TESTS%) do call set "SOURCES=%%SOURCES%% tests\%%N_tests.cpp"
+cl /nologo /MP /c /std:c++17 /utf-8 /O1 /MT /EHsc %WAYMARK_IDENTITY_CL% /I tests\fixtures /Fo"%OUT%\\" %SOURCES%
+if errorlevel 1 exit /b 1
+for %%N in (%TESTS%) do (
+ link /nologo "%OUT%\%%N_tests.obj" "%OUT%\desktop-provider.obj" /subsystem:console /dynamicbase /nxcompat /manifest:embed /out:"%OUT%\%%N-tests.exe" advapi32.lib
  if errorlevel 1 exit /b 1
 )
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /DWAYMARK_FORCE_HC /Fo"%OUT%\drive_health-hc-tests.obj" tests\drive_health_tests.cpp /link /subsystem:console /dynamicbase /nxcompat /manifest:embed /out:"%OUT%\drive_health-hc-tests.exe"
@@ -158,8 +166,13 @@ cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /DWINDOWS_FIXES_TEST /DWINDOWS_FIXES_
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /DTEMP_CLEANER_TEST /DTEMP_CLEANER_INERT /Fo"%OUT%\temp_cleaner_ui-tests.obj" src\temp_cleaner.cpp /link /subsystem:console /dynamicbase /nxcompat /manifest:embed /out:"%OUT%\temp_cleaner_ui-tests.exe"
 if errorlevel 1 exit /b 1
-for %%N in (view_layout ui_layout suite_model storage_model session_codec progress_math navigation_model name_patterns inspection_filter computer_location folder_compare checksum_list rename_pattern) do (
- cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /Fo"%OUT%\%%N-test.obj" WaymarkFiles\tests\%%N_test.cpp /link /subsystem:console /out:"%OUT%\%%N-test.exe"
+set "TESTS=view_layout ui_layout suite_model storage_model session_codec progress_math navigation_model name_patterns inspection_filter computer_location folder_compare checksum_list rename_pattern production_report"
+set "SOURCES="
+for %%N in (%TESTS%) do call set "SOURCES=%%SOURCES%% WaymarkFiles\tests\%%N_test.cpp"
+cl /nologo /MP /c /std:c++17 /utf-8 /O1 /MT /EHsc /Fo"%OUT%\\" %SOURCES%
+if errorlevel 1 exit /b 1
+for %%N in (%TESTS%) do (
+ link /nologo "%OUT%\%%N_test.obj" /subsystem:console /out:"%OUT%\%%N-test.exe"
  if errorlevel 1 exit /b 1
 )
 cl /nologo /c /std:c++17 /utf-8 /O1 /MT /EHsc /Fo"%OUT%\guide-test-payload.obj" src\guide_payload.cpp

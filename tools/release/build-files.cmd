@@ -6,12 +6,9 @@ set "VCARCH=amd64" & set "HEVA=/HIGHENTROPYVA"
 if /i "%~1"=="X86" (set "VCARCH=x86" & set "HEVA=")
 cd /d "%~dp0..\..\WaymarkFiles"
 call "%~dp0build-identity.cmd"
-set "OVERVIEW_DEFINITION="
-set "OVERVIEW_SOURCE="
-if not "%WAYMARK_PUBLIC_RELEASE%"=="1" if exist "src\private\system_overview.cpp" (
- set "OVERVIEW_DEFINITION=/DWAYMARK_SYSTEM_OVERVIEW"
- set "OVERVIEW_SOURCE=src\private\system_overview.cpp"
-)
+rem System overview with the Production Report, in both editions.
+set "OVERVIEW_DEFINITION=/DWAYMARK_SYSTEM_OVERVIEW"
+set "OVERVIEW_SOURCE=src\system_overview.cpp"
 call "%~dp0..\vcvars.cmd" %VCARCH% >nul
 if errorlevel 1 exit /b 1
 set "FILE_OUT=%~2"
