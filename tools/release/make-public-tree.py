@@ -65,8 +65,11 @@ def inventory():
                        or part.endswith(('.', ' ')) for part in relative.parts)
                 or any(part.casefold() in ('.git', '.planning', 'build', 'work', 'inputs', 'private')
                        for part in relative.parts)
+                or name.casefold().endswith('.private')
                 or name.casefold() in entries):
             raise ValueError(f'invalid or duplicate inventory entry on line {number}')
+        if name == 'resources/update_public_key.inc' and not (SUITE / name).exists():
+            continue
         source = SUITE
         for part in relative.parts:
             source = checked(source / part)

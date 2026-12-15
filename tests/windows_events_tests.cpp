@@ -4,6 +4,19 @@
 using namespace win_events;
 static Event ev(const wchar_t* log,const wchar_t* provider,unsigned id,int level=2){Event e;e.log=log;e.provider=provider;e.id=id;e.level=level;return e;}
 
+static void scanFindings(const std::vector<Event>& events){
+ auto clean=[](const std::wstring& text){
+  assert(text.find_first_of(L"%<>{}")==text.npos);
+  for(auto marker:{L"Microsoft-Windows-",L"Kernel-Power",L"WHEA-Logger",L"storport",L"BugcheckCode",L"bla bla",L"&lt;",L"placeholder",L"the the",L"debug:"})
+   assert(!has(text,marker));
+ };
+ for(const auto& f:incidents(events,findings(events))){
+  clean(findingText(f));clean(f.meaning);clean(f.advice);clean(f.driveDetail);clean(f.driveName);
+  for(auto& line:f.lines)clean(line);
+  for(auto& label:f.related)clean(label);
+  for(auto i:f.members){clean(eventLine(events[i]));clean(help(events[i]).meaning);clean(help(events[i]).advice);}
+ }
+}
 void timelineFixtures(){
  constexpr auto minute=ticksPerMinute,hour=ticksPerHour;
  constexpr std::int64_t start=134090954400000000;
@@ -11,6 +24,7 @@ void timelineFixtures(){
   auto e=ev(L"System",provider,id,level);e.time=start+offset;e.message=message;return e;
  };
  const auto one=[](const std::vector<Event>& events,Action action,std::size_t count){
+  scanFindings(events);
   const auto result=timelineFindings(events);
   assert(result.size()==1&&result[0].action==action&&result[0].members.size()==count);
   assert(result[0].meaning.find(L"likely")!=std::wstring::npos);
@@ -38,6 +52,22 @@ void timelineFixtures(){
  assert(burst.meaning.find(L"14")!=std::wstring::npos&&burst.meaning.find(L"file table")!=std::wstring::npos&&
         burst.meaning.find(L"D:")!=std::wstring::npos&&burst.meaning.find(L"4 later")!=std::wstring::npos);
  assert(findings(drive).front().members==burst.members);
+ {
+  std::vector<Event> photo(332,write);
+  photo.insert(photo.end(),12,flush);
+  const auto patterns=findings(photo);
+  const auto cards=incidents(photo,patterns);
+  assert(cards.size()==1&&cards.front().times==344&&cards.front().lines.size()==344&&!cards.front().related.empty());
+  auto extra=patterns;
+  extra[0].members={0,1};extra[1].members={1,2,3};extra[1].lines={L"timeline"};
+  extra.resize(2);Finding broad;broad.members={2,3,4};extra.push_back(broad);
+  const auto split=incidents(photo,extra);
+  assert(split.size()==2&&split[0].times==4&&split[0].related.size()==2&&split[1].members==std::vector<std::size_t>{4});
+  assert(patterns.size()>1&&patterns.front().members.size()==344);
+  assert(patterns[1].members.size()==patterns[1].times&&patterns[1].members.front()<344);
+  assert(groupRows(photo).size()==2&&groupRows(photo,{},L"TRANSACTION").front().times==12);
+  assert(groupRows(photo,{},L"unrelated").empty());
+ }
  auto healthy=make(L"Microsoft-Windows-Ntfs",98,2*hour,L"Volume D: is healthy. No action is needed.",4);
  healthy.corruptionState=L"0";
  drive.push_back(healthy);
@@ -45,6 +75,9 @@ void timelineFixtures(){
  healthy.corruptionState=L"1";healthy.message=L"Volume D: requires a repair.";
  drive.back()=healthy;
  one(drive,Action::DriveHealth,20);
+ auto guidDisk=make(L"Ntfs",55,minute,L"Corruption on Volume{00112233-4455-6677-8899-aabbccddeeff}.");
+ scanFindings({guidDisk});
+ assert(eventLine(guidDisk).find(L'{')==std::wstring::npos);
  const auto whea=make(L"Microsoft-Windows-WHEA-Logger",18,0);
  const auto crash=make(L"Microsoft-Windows-Kernel-Power",41,4*minute);
  const auto report=make(L"EventLog",6008,4*minute);
@@ -85,6 +118,13 @@ void timelineFixtures(){
  const std::wstring lead=L"Installation Failure: Windows failed to install the following update with error ";
  const auto update=make(L"Microsoft-Windows-WindowsUpdateClient",20,0,lead+L"0x80073D02: Update A.");
  const auto later=make(update.provider.c_str(),20,24*hour,lead+L"0x8024200B: Update A.");
+ for(auto bad:{L"%1",L"%%1234",L"{00-a}",L"<Data>",L"bla bla",L"the the",L"Microsoft-Windows-Test/Operational",L"&lt;",L"placeholder",L"debug: x",L"partial..."}){
+  auto broken=update;broken.updateName=bad;broken.updateCode=bad;broken.message=bad;
+  broken.updateGuid=L"{00112233-4455-6677-8899-aabbccddeeff}";
+  assert(title(broken)==genericEvent(broken));
+  auto f=one({broken,broken},Action::Fix,2);
+  assert(f.label.find(L"event 20")!=f.label.npos);
+ }
  const auto loop=one({later,update},Action::Fix,2);
  assert(loop.meaning.find(L"2 failed attempts")!=std::wstring::npos);
  assert(loop.lines[0].find(L"0x80073D02")!=std::wstring::npos&&loop.lines[1].find(L"0x8024200B")!=std::wstring::npos);
@@ -127,7 +167,26 @@ int wmain(int argc,wchar_t**){
  assert(!hint(ev(L"System",L"disk",7)).empty()&&hint(ev(L"System",L"disk",7)).find(L"Back up")!=std::wstring::npos&&hint(ev(L"System",L"SomethingElse",5)).empty());
  assert(hint(ev(L"System",L"Service Control Manager",7000)).find(L"WayFix")!=std::wstring::npos);
  std::vector<Event> some{ev(L"System",L"Microsoft-Windows-Kernel-Power",41,1),ev(L"System",L"disk",7,2),ev(L"Application",L"App",1,3)};
- assert(summary(some,7)==L"1 Windows crash or unexpected shutdown, 2 errors and 1 warning in the last 7 days."&&summary({},7)==L"Windows recorded no errors or warnings in the last 7 days.");
+ {
+  auto power=some.front();power.time=10*ticksPerMinute;power.bugcheckCode=L"239";
+  auto wer=ev(L"System",L"BugCheck",1001,2);wer.time=power.time+ticksPerMinute;
+  auto shutdown=ev(L"System",L"EventLog",6008,2);shutdown.time=power.time+1;
+  assert(restartGroups({wer,power,shutdown}).size()==1);
+  const auto correlated=findings({wer,power,shutdown});
+  assert(correlated.size()==1&&correlated.front().times==3&&correlated.front().label.find(L"blue-screen")!=std::wstring::npos);
+  assert(summary({wer,power,shutdown},7)==L"1 blue screen  ·  3 errors  ·  0 warnings\nLast 7 days  ·  3 restart reports");
+  assert(restartGroups({power,power}).size()==2);
+  power.parameters[0]=1;wer.parameters[0]=2;
+  assert(restartGroups({power,wer}).size()==2);
+  wer.parameters[0]=1;
+  auto again=power;again.time+=10*ticksPerMinute;again.bugcheckCode=L"0";
+  auto errors=some[1],warnings=some[2],context=warnings;errors.times=90;warnings.times=635;context.level=4;context.times=416;
+  Row row{};row.newest=5;row.times=39;row.repeatEvery=ticksPerHour;std::vector<Row> grouped{row};
+  assert(summary({wer,power,shutdown,again,errors,warnings,context},7,&grouped)==
+   L"1 blue screen  ·  1 unexpected restart  ·  94 errors  ·  597 warnings\nLast 7 days  ·  4 restart reports  ·  416 context events  ·  38 repeats grouped");
+  errors.times=4000000000u;assert(summary({errors},7).find(L"4000000000 errors")==0);
+ }
+ assert(summary(some,7)==L"1 unexpected restart  ·  2 errors  ·  1 warning\nLast 7 days  ·  1 restart report"&&summary({},7)==L"Windows recorded no errors or warnings in the last 7 days.");
  assert(std::wstring(levelName(1))==L"Critical"&&tone(2)==3&&tone(3)==2&&std::wstring(groupName(Storage))==L"Disks and storage");
  if(argc>1){std::vector<Event> real;DWORD error=0;const bool ok=read(real,7,250,&error);size_t groups[GroupCount]{};for(auto& e:real)++groups[classify(e)]; // read-only look at this PC
   std::wcout<<L"live read ok="<<ok<<L" error="<<error<<L" events="<<real.size()<<L"\n";for(int g=0;g<GroupCount;++g)std::wcout<<L"  "<<groupName(g)<<L": "<<groups[g]<<L"\n";
@@ -141,7 +200,7 @@ int wmain(int argc,wchar_t**){
  {Event c=ev(L"Application",L"Application Error",1000);c.message=L"Faulting application name: app.exe, version: 1.0";assert(title(c)==L"app.exe crashed");c.message=L"First\r\nSecond";assert(title(c)==L"First");c.message=L": The embedded controller timed out\r\nMore";assert(title(c)==L"The embedded controller timed out");}
  {std::vector<Event> r;for(int i=0;i<3;++i){Event c=ev(L"Application",L"Application Error",1000);c.message=L"Faulting application name: app.exe, version: "+std::to_wstring(i);c.time=100-i;r.push_back(c);}
   Event other=ev(L"System",L"disk",7);other.message=L"Bad block";other.time=50;r.push_back(other);const auto groups=groupRows(r);
-  assert(groups.size()==2&&groups[0].times==3&&r[groups[0].newest].time==100&&groups[1].times==1&&summary(r,7)==L"4 errors and 0 warnings in the last 7 days.");} // three crashes of one program are one row, counted three times
+  assert(groups.size()==2&&groups[0].times==3&&r[groups[0].newest].time==100&&groups[1].times==1&&summary(r,7)==L"4 errors  ·  0 warnings\nLast 7 days");} // three crashes of one program are one row, counted three times
  {std::vector<Event> r;for(int i=0;i<40;++i){Event e=ev(L"System",L"Microsoft-Windows-Kernel-PnP",225,3);e.message=L"The application program"+std::to_wstring(i)+L" with process id 1 stopped the removal";e.time=100-i;r.push_back(e);}
   for(int disk:{1,2}){Event e=ev(L"System",L"disk",11);e.message=L"The driver detected a controller error on Harddisk"+std::to_wstring(disk);r.push_back(e);}
   const auto groups=groupRows(r);assert(groups.size()==2&&groups[0].times==40&&title(r[0])==L"A program blocked the removal of a device");
@@ -226,7 +285,8 @@ int wmain(int argc,wchar_t**){
    assert(row.folded==(e.level==3&&(e.provider==L"Driver"||e.provider==L"ESENT")));
    assert(repeatText(row,records,first+6*day).find(L"entries \x00B7 about every ")!=std::wstring::npos);
   }
-  assert(summary(records,7,&rows)==L"12 errors and 23 warnings (21 repeats folded from 3 repeating events) in the last 7 days.");
+  assert(summary(records,7,&rows)==L"12 errors  ·  23 warnings\nLast 7 days  ·  21 repeats grouped");
+  scanFindings(records);
   const auto issues=findings(records);
   assert(issues.size()==1&&issues.front().times==6&&issues.front().label.find(L"demo.exe")!=std::wstring::npos);
  }

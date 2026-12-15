@@ -13,7 +13,7 @@
 #include <optional>
 namespace {
 using namespace waylate;
-enum {idHeading=10,idSubtitle,idDuration,idStart,idSummary,idBanner,idGraph,idList,idAdvice,idSave,idStatus,idClose,idMark,idLoss,idEvidence,idFaults=idEvidence+3};
+enum {idHeading=10,idSubtitle,idDuration,idStart,idSummary,idBanner,idGraph,idList,idAdvice,idSave,idStatus,idClose,idMark,idLoss,idEvidence,idFaults=idEvidence+3,idUnpin=idFaults+4};
 enum Column {DriverColumn,DeviceColumn,HighestColumn,OverColumn,CountColumn,TotalColumn,ColumnCount};
 // Where measurements come from: the PC itself, or (preview) a replay of typical data, so the screen can be checked unelevated.
 struct Sources {bool wake=false,trace=false,ping=false;std::wstring gateway;bool internet=false,cpu=false,wifi=false;std::wstring wifiName;};
@@ -87,7 +87,7 @@ struct Inspection {
 };
 struct GraphHit {RECT box;POINT center;graph::Point point;std::size_t symptom;};
 struct App {
- HWND window=nullptr,heading=nullptr,subtitle=nullptr,duration=nullptr,start=nullptr,summary=nullptr,banner=nullptr,graph=nullptr,list=nullptr,advice=nullptr,save=nullptr,status=nullptr,close=nullptr,mark=nullptr,loss=nullptr;
+ HWND window=nullptr,heading=nullptr,subtitle=nullptr,duration=nullptr,start=nullptr,summary=nullptr,banner=nullptr,unpin=nullptr,graph=nullptr,list=nullptr,advice=nullptr,save=nullptr,status=nullptr,close=nullptr,mark=nullptr,loss=nullptr;
  HIMAGELIST rows=nullptr;
  std::unique_ptr<Engine> engine;Feed feed;Stats stats;Run run;Verdict analysis;
  std::vector<const Driver*> table;bool preview=false,syncingSelection=false;std::int64_t began=0,ended=0;double length=300.0,wakeNow=-1.0;
@@ -103,7 +103,7 @@ struct App {
  HBITMAP graphImage=nullptr;SIZE graphSize{};bool graphDirty=true;
  RECT plotOuter{};double plotCeiling=0.0;
  RECT plotHit{};double plotSpan=0.0;std::optional<Inspection> pinned;POINT hoverPoint{-1,-1},pinPoint{-1,-1};
- int adviceScroll=0,adviceMax=0;
+ int scroll=0,adviceScroll=0,adviceMax=0;
  // The results: scorecard, fitness per use and ranked findings (one opened in the rail), and the last run on this PC.
  Scorecard card{};std::array<Fitness,UseCount> fit{};std::vector<Finding> found;std::size_t open=0;
  std::optional<Summary> previous;std::vector<std::pair<RECT,std::size_t>> findingHits;RECT backHit{};
@@ -264,10 +264,16 @@ struct GraphAxes {
 void drawGraphBase(HDC dc,RECT area){
  fillGraphRect(dc,area,ui::white);
  const auto& stats=app.stats;const auto& samples=stats.seconds();const auto styles=chartStyles();app.hits.clear();
+ const bool compact=area.bottom-area.top<ui::d(144);
  RECT head{area.left,area.top,area.right,area.top+ui::d(19)};
  words(dc,L"Highest delay per second",head,ui::strong,ui::ink,DT_LEFT|DT_VCENTER);
  const double seconds=elapsed(),span=app.run.phase==RunPhase::Ready?app.length:std::max(seconds,0.001);
- if(app.run.phase!=RunPhase::Ready)words(dc,collecting()?elapsedText(seconds)+L" of "+elapsedText(app.length):elapsedText(seconds,seconds<1.0)+L" captured",head,ui::captionFont,ui::muted,DT_RIGHT|DT_VCENTER);
+ if(app.pinned){
+  const auto& pin=*app.pinned;
+  const double at=pin.symptom<stats.symptoms().size()?stats.symptoms()[pin.symptom]:static_cast<double>(pin.point.second);
+  head.right-=ui::d(74);
+  words(dc,L"Pinned at "+elapsedText(at),head,ui::captionFont,ui::muted,DT_RIGHT|DT_VCENTER);
+ }else if(app.run.phase!=RunPhase::Ready)words(dc,collecting()?elapsedText(seconds)+L" of "+elapsedText(app.length):elapsedText(seconds,seconds<1.0)+L" captured",head,ui::captionFont,ui::muted,DT_RIGHT|DT_VCENTER);
  RECT legend{area.left,head.bottom,area.right,head.bottom+ui::d(19)};
  int next=legend.left+ui::d(4);
  const auto place=[&](int width){
@@ -281,7 +287,7 @@ void drawGraphBase(HDC dc,RECT area){
   if((style.series==graph::Gateway&&!app.run.pingStarted)||(style.series==graph::Internet&&!app.run.internetStarted)||
      (style.series==graph::Wifi&&!app.run.wifiStarted))continue;
   const int widths[]={93,58,112,82,76,102};
-  const int width=widths[style.series];place(width);
+  const int width=widths[style.series]-(compact?5:0);place(width);
   const LONG y=(legend.top+legend.bottom)/2;
   if(style.series==graph::Wake){
    for(int i=0;i<3;++i)fillGraphRect(dc,{next+ui::d(2+i*6),y+ui::d(4-i*4),next+ui::d(5+i*6),y+ui::d(6)},
@@ -297,11 +303,13 @@ void drawGraphBase(HDC dc,RECT area){
   fillGraphRect(dc,{next+ui::d(3),y-ui::d(2),next+ui::d(17),y+ui::d(2)},strongTone(2));
   label(L"CPU held back",108);
  }
+ if(!compact){
  legend.top=legend.bottom;legend.bottom+=ui::d(18);
  words(dc,app.run.pingStarted||app.run.internetStarted||app.run.wifiStarted?
   L"Watch: wake-up 2 ms, drivers 1 ms · Ping 0–200 ms (lost / slow ticks) · Wi-Fi 0–100%":
   L"Watch / problem: drivers 1 / 2 ms · wake-up 2 / 4 ms",
   legend,ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
+ }
  RECT plot{area.left,legend.bottom+ui::d(2),area.right,area.bottom};ui::roundRect(dc,plot,ui::d(6),ui::tintSoft(),ui::hairline());
  RECT inner{plot.left+ui::d(44),plot.top+ui::d(10),plot.right-ui::d(18),plot.bottom-ui::d(23)};
  app.plotHit=inner;app.plotOuter=plot;app.plotSpan=span;
@@ -327,6 +335,7 @@ void drawGraphBase(HDC dc,RECT area){
   const double value=i*grid;const int y=axes.y(value);const bool threshold=value==Good||value==Bad||value==WakeBad;
   HPEN pen=CreatePen(threshold?PS_DOT:PS_SOLID,1,threshold?ui::muted:ui::hairline());const auto old=SelectObject(dc,pen);
   MoveToEx(dc,inner.left,y,nullptr);LineTo(dc,inner.right,y);SelectObject(dc,old);DeleteObject(pen);
+  if(i!=0&&i!=4&&(inner.bottom-inner.top<ui::d(30)||(i%2&&inner.bottom-inner.top<ui::d(60))))continue;
   words(dc,i?std::to_wstring(static_cast<int>(value/1000.0))+L" ms":L"0",RECT{plot.left+ui::d(5),y-ui::d(7),inner.left-ui::d(5),y+ui::d(7)},ui::captionFont,ui::muted,DT_RIGHT|DT_VCENTER);
  }
  const int steps=span<4.0?1:4;
@@ -436,7 +445,7 @@ void drawGraph(HDC dc,RECT area){
   drawSelection({graph::series(app.selected->kind),static_cast<std::size_t>(app.selected->peak.at)});
  if(picked.second<samples.size()||inspection.symptom!=graph::none){
   std::vector<std::wstring> lines;
-  const auto mouse=app.pinned?app.pinPoint:app.hoverPoint;
+  auto mouse=app.pinned?app.pinPoint:app.hoverPoint;
   LONG anchor=mouse.x;
   if(inspection.symptom!=graph::none){
    anchor=axes.x(stats.symptoms()[inspection.symptom]);lines={elapsedText(stats.symptoms()[inspection.symptom],true),L"Symptom marked"};
@@ -460,7 +469,10 @@ void drawGraph(HDC dc,RECT area){
    else if(b.wifiDown||b.roamed||(b.cpuLimit>=0.0&&b.cpuLimit<100.0))lines.push_back(details[4]);
    lines.push_back(details[5]);
   }
-  if(app.pinned)lines[0]+=L" · Pinned";
+  if(app.pinned){
+   lines[0]+=L" · Pinned";
+   if(mouse.x<0)mouse=axes.point(picked);
+  }
   HPEN guide=CreatePen(PS_DOT,1,ui::ruleStrong());const auto previous=SelectObject(dc,guide);
   const auto guideX=inspection.episode<app.chart.episodes.size()&&!app.pinned?mouse.x:anchor;
   if(inspection.symptom==graph::none){MoveToEx(dc,guideX,inner.top,nullptr);LineTo(dc,guideX,inner.bottom);}
@@ -471,7 +483,7 @@ void drawGraph(HDC dc,RECT area){
   if(panel.right>panel.left){
    const RECT box{panel.left,panel.top,panel.right,panel.bottom};ui::roundRect(dc,box,ui::d(7),ui::white,ui::hairline());
    RECT row{box.left+ui::d(9),box.top+ui::d(4),box.right-ui::d(9),box.top+ui::d(4)+lineHeight};
-   for(std::size_t i=0;i<lines.size();++i){
+   for(std::size_t i=0;i<lines.size()&&row.bottom<=box.bottom;++i){
     words(dc,lines[i],row,i<2?ui::strong:ui::captionFont,ui::ink,DT_LEFT|DT_VCENTER);OffsetRect(&row,0,lineHeight);
    }
   }
@@ -530,6 +542,11 @@ void drawOverview(HDC dc,RECT area){
  app.adviceMax=std::max(0,top+app.adviceScroll-viewportBottom);
  if(app.adviceScroll>app.adviceMax){app.adviceScroll=app.adviceMax;InvalidateRect(app.advice,nullptr,FALSE);}
 }
+std::wstring driverCheck(const Driver& driver){
+ if(family(driver.file).name==family(L"ndis.sys").name)
+  return L"To check "+driver.file+L", compare Wi-Fi with a run on wired Ethernet.";
+ return L"Check for updates to the driver that provides "+driver.file+L", then repeat the measurement.";
+}
 void drawAdvice(HDC dc,RECT area){
  HBRUSH back=CreateSolidBrush(ui::white);FillRect(dc,&area,back);DeleteObject(back);
  app.findingHits.clear();app.backHit={};
@@ -547,7 +564,7 @@ void drawAdvice(HDC dc,RECT area){
   if(text.empty())return;
   SelectObject(dc,ui::captionFont);SetTextColor(dc,ui::muted);
   RECT row{area.left,top,area.right,std::min(area.bottom,static_cast<LONG>(top+ui::d(16*maxLines)))};
-  if(row.bottom<=row.top)return;
+  if(row.bottom-row.top<ui::d(16))return;
   RECT desired=row;DrawTextW(dc,text.c_str(),-1,&desired,DT_LEFT|DT_WORDBREAK|DT_CALCRECT|DT_NOPREFIX);
   DrawTextW(dc,text.c_str(),-1,&row,DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS|DT_NOPREFIX);
   top=std::min(desired.bottom,row.bottom)+ui::d(6);
@@ -556,7 +573,7 @@ void drawAdvice(HDC dc,RECT area){
  if(app.run.phase!=RunPhase::Ready){app.backHit=RECT{area.left,area.top,area.right,area.top+ui::d(21)};words(dc,L"\u2039 All findings",app.backHit,ui::captionFont,ui::accent,DT_RIGHT|DT_VCENTER);}
  top+=ui::d(6);
  if(driver){
-  title(driver->file.c_str(),ui::strong);
+  para(driverCheck(*driver),3);
   para(driver->device.empty()?family(driver->file).name:driver->device,1);
  }
  const bool compact=area.bottom-area.top<ui::d(225);
@@ -570,11 +587,9 @@ void drawAdvice(HDC dc,RECT area){
   else para(v.observed,2);
  }
  if(!compact&&!v.related.empty()){title(L"Related activity",ui::strong);para(v.related,8);}
- if(!v.next.empty()){
+ if(!v.next.empty()&&!driver){
   title(L"Next check",ui::strong);
-  const auto check=driver&&driver->highest>=Good&&family(driver->file).name==family(L"ndis.sys").name?
-   std::wstring(L"If the symptom occurs during Wi-Fi use, compare with a run on wired Ethernet."):v.next;
-  para(check,3);
+  para(v.next,3);
  }else if(app.run.phase==RunPhase::Ready)para(v.reason,3);
  // The usual fixes for this kind of driver, once it has crossed the 1 ms limit.
  if(driver&&driver->highest>=Good&&top<area.bottom-ui::d(40)){title(L"Fixes to try",ui::strong);for(const auto& step:family(driver->file).advice)para(L"• "+step,2);}
@@ -601,27 +616,52 @@ LRESULT drawRow(NMLVCUSTOMDRAW* c){
  return CDRF_SKIPDEFAULT;
 }
 void layout(){
- RECT c{};GetClientRect(app.window,&c);const int w=MulDiv(c.right,96,static_cast<int>(ui::dpi)),h=MulDiv(c.bottom,96,static_cast<int>(ui::dpi)),pad=16,gap=8;const bool wide=w>=900;
- ui::place(ui::brandControl,16,11,28,28);ui::place(app.heading,52,10,96,30);ui::place(app.start,w-pad-120,10,120,30);ui::place(app.duration,w-pad-120-gap-130,10,130,240);
+ RECT c{};GetClientRect(app.window,&c);const int view=MulDiv(c.bottom,96,static_cast<int>(ui::dpi)),pad=16,gap=8;
+ // Keep the driver list and advice in the page even when the window is short.
+ const int width=MulDiv(c.right+((GetWindowLongW(app.window,GWL_STYLE)&WS_VSCROLL)?ui::scrollbarWidth(app.list):0),96,ui::dpi);
+ const bool wide=width>=900;
+ const int footer=width<1060?114:76;
+ const int page=std::max(view,180+320+(wide?0:290)+10+footer);
+ app.scroll=std::clamp(app.scroll,0,page-view);
+ SCROLLINFO si{sizeof(si),SIF_RANGE|SIF_PAGE|SIF_POS,0,page-1,UINT(view),app.scroll,0};
+ SetScrollInfo(app.window,SB_VERT,&si,TRUE);
+ GetClientRect(app.window,&c);
+ const int w=MulDiv(c.right,96,ui::dpi),y=-app.scroll,h=page+y;
+ ui::place(ui::brandControl,16,y+11,28,28);ui::place(app.heading,52,y+10,96,30);ui::place(app.start,w-pad-120,y+10,120,30);ui::place(app.duration,w-pad-120-gap-130,y+10,130,240);
  // The subtitle shows only when it fits whole; a sentence cut off mid-word says less than none.
  const int subtitleRight=w-pad-120-gap-130-12;SIZE need{};{HDC dc=GetDC(app.subtitle);auto old=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(app.subtitle,WM_GETFONT,0,0)));GetTextExtentPoint32W(dc,Subtitle,static_cast<int>(wcslen(Subtitle)),&need);SelectObject(dc,old);ReleaseDC(app.subtitle,dc);}
- ShowWindow(app.subtitle,ui::d(subtitleRight-156)>=need.cx?SW_SHOWNA:SW_HIDE);ui::place(app.subtitle,156,10,std::max(1,subtitleRight-156),30);
- ui::place(app.summary,pad,48,w-2*pad,50);ui::place(app.banner,pad,106,w-2*pad,64);
- const int bar=h-58,top=180,bottom=bar-10;ui::actionBar(app.window,bar);ui::place(app.save,pad,h-45,112,32);ui::place(app.mark,pad+120,h-45,120,32);ui::place(app.close,w-pad-90,h-45,90,32);
- const int statusX=pad+250,statusWidth=std::max(1,w-pad-100-statusX);
- ui::place(app.status,statusX,h-53,statusWidth,19);ui::place(app.loss,statusX,h-32,statusWidth,19);
+ ShowWindow(app.subtitle,ui::d(subtitleRight-156)>=need.cx?SW_SHOWNA:SW_HIDE);ui::place(app.subtitle,156,y+10,std::max(1,subtitleRight-156),30);
+ ui::place(app.summary,pad,y+48,w-2*pad,50);ui::place(app.banner,pad,y+106,w-2*pad,64);
+ const int bar=h-footer,top=y+180,bottom=bar-10;
+ ui::actionBar(app.window,bar);
+ ui::place(app.save,pad,bar+13,112,32);ui::place(app.mark,pad+120,bar+13,158,32);ui::place(app.close,w-pad-90,bar+13,90,32);
+ const bool stacked=footer>76;
+ const int statusX=stacked?pad:pad+288,statusWidth=w-pad-statusX-(stacked?0:100);
+ ui::place(app.status,statusX,stacked?bar+50:bar+6,statusWidth,36);
+ ui::place(app.loss,statusX,stacked?bar+87:bar+45,statusWidth,22);
  const bool hasFaultSummary=app.run.phase!=RunPhase::Ready;
  const int faultHeight=hasFaultSummary?52:0;
  const int rail=wide?std::min(360,w*30/100):0,cardW=wide?w-2*pad-rail-10:w-2*pad;
- const int cardH=wide?bottom-top:std::max(120,(bottom-top-10)*62/100+faultHeight/2);
+ const int cardH=wide?bottom-top:std::min(bottom-top-290,(bottom-top-10)*62/100);
  ui::clearCards(app.window);ui::card(app.window,pad,top,cardW,cardH);
- const int graphH=std::max(96,std::min({220,std::max(140,cardH*50/100),cardH-faultHeight-65}));
+ const int graphH=std::max(96,std::min({220,std::max(140,cardH*50/100),cardH-faultHeight-142}));
+ ui::place(app.unpin,pad+cardW-82,top+8,70,23);
  ui::place(app.graph,pad+12,top+10,cardW-24,graphH);
  refreshGraph();
  const int chipWidth=(cardW-40)/3;
  for(int i=0;i<3;++i)ui::place(app.evidenceButtons[static_cast<std::size_t>(i)],pad+12+i*(chipWidth+8),top+14+graphH,chipWidth,23);
  const int faultTop=top+cardH-8-faultHeight,linkWidth=118;
- ui::place(app.list,pad+8,top+42+graphH,cardW-16,std::max(1,cardH-50-graphH-faultHeight));
+ const int listTop=graphH+(app.evidence[0]?42:14);
+ ui::place(app.list,pad+8,top+listTop,cardW-16,std::max(1,cardH-listTop-12-faultHeight));
+ RECT row{},client{};
+ if(ListView_GetItemRect(app.list,0,&row,LVIR_BOUNDS)&&row.bottom>row.top){
+  GetClientRect(app.list,&client);
+  const int extra=(client.bottom-row.top)%(row.bottom-row.top);
+  if(extra>0&&ListView_GetCountPerPage(app.list)>=2){
+   RECT bounds{};GetWindowRect(app.list,&bounds);
+   SetWindowPos(app.list,nullptr,0,0,bounds.right-bounds.left,bounds.bottom-bounds.top-extra,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+  }
+ }
  ShowWindow(app.faultHeading,hasFaultSummary?SW_SHOWNA:SW_HIDE);
  ui::place(app.faultHeading,pad+12,faultTop,cardW-24,20);
  ui::place(app.faultProcesses,pad+12,faultTop+23,cardW-28-linkWidth,120);
@@ -680,6 +720,7 @@ void updateFaults(HardFaultSummary fresh){
  refreshFaults();
 }
 void refreshChips(){
+ const bool hadChips=app.evidence[0].has_value();
  std::vector<Evidence> candidates;
  for(const auto kind:Types){
   const Peak* biggest=nullptr;
@@ -706,6 +747,7 @@ void refreshChips(){
   app.evidence[i]=candidates[i];setLabel(button,evidenceName(candidates[i]));ShowWindow(button,SW_SHOWNA);
   if(app.selected&&sameEvidence(*app.selected,candidates[i]))selected=static_cast<int>(i);
  }
+ if(hadChips!=app.evidence[0].has_value())layout();
  ui::choose(app.evidenceButtons.data(),static_cast<int>(app.evidenceButtons.size()),selected);
 }
 void selectDriver(const std::wstring& file){
@@ -722,6 +764,7 @@ void refreshAdviceLabel(){
  if(overview())summary=app.found.empty()?std::wstring(L"Findings: nothing over the limits"):L"Findings: "+app.found.front().title+L". "+app.found.front().evidence;
  if(app.selected)summary=app.selected->symptom?L"Symptom marked at "+elapsedText(app.selected->peak.at,true):elapsedText(app.selected->peak.at,true)+L". "+peakText(app.selected->kind,app.selected->peak);
  else if(const auto* driver=selectedDriver())summary=driver->file+L". Highest "+millis(driver->highest)+L" "+kindName(driver->worst);
+ if(const auto* driver=selectedDriver())summary=driverCheck(*driver)+L" "+summary;
  setLabel(app.advice,summary+L". "+app.analysis.related+L" "+app.analysis.next);InvalidateRect(app.advice,nullptr,FALSE);
 }
 void refreshTable(bool samplesChanged=true){
@@ -804,6 +847,14 @@ std::optional<Summary> readLastRun(){
  if(text.empty()||MultiByteToWideChar(CP_UTF8,0,bytes.data(),static_cast<int>(bytes.size()),text.data(),static_cast<int>(text.size()))!=static_cast<int>(text.size()))return {};
  return parse(text);
 }
+std::optional<Evidence> worstSpike(){
+ std::optional<Evidence> worst;
+ for(const auto& second:app.stats.seconds())for(const auto kind:Types){
+  const auto& peak=second.peak(kind);
+  if(peak.micros>=limit(kind)&&(!worst||peak.micros>worst->peak.micros))worst=Evidence{kind,peak};
+ }
+ return worst;
+}
 void stop(){
  if(!collecting())return;
  app.ended=now();app.run.seconds=static_cast<double>(app.ended-app.began)/frequencyValue;
@@ -811,24 +862,34 @@ void stop(){
  app.run.phase=app.run.seconds>=app.length?RunPhase::Finished:RunPhase::Stopped;
  layout();
  SetWindowTextW(app.start,L"Start");RemovePropW(app.start,L"WaymarkDanger");InvalidateRect(app.start,nullptr,FALSE);
- EnableWindow(app.duration,TRUE);EnableWindow(app.mark,FALSE);
+ EnableWindow(app.duration,TRUE);SetWindowTextW(app.mark,L"Jump to worst spike");
+ EnableWindow(app.mark,worstSpike().has_value());
  refreshTable();status();
  // Thirty seconds or more makes a fair baseline; a run stopped at once does not replace the last one.
  if(!app.preview&&app.run.seconds>=30.0){const auto path=lastRunFile();if(!path.empty())atomic_text_save::save(path,serialize(summarize(app.card,bench_log::now())));}
  if(!app.preview)bench_log::appendToLast({bench_log::now(),L"WayLate",L"Latency check",app.analysis.headline,L"",L"",runLabel(app.stats,app.run)+L" · "+elapsedText(app.run.seconds)});
 }
+void showPin(){
+ app.graphDirty=true;
+ if(!app.pinned&&GetFocus()==app.unpin)SetFocus(app.start);
+ ShowWindow(app.unpin,app.pinned?SW_SHOWNA:SW_HIDE);
+ InvalidateRect(app.graph,nullptr,FALSE);
+}
+void clearPin(){
+ app.pinned.reset();app.hoverPoint={-1,-1};showPin();
+}
 void start(){
  if(collecting()){stop();return;}
  const double lengths[]={60.0,300.0,600.0};const auto pick=SendMessageW(app.duration,CB_GETCURSEL,0,0);app.length=lengths[pick>=0&&pick<3?pick:1];
  selectDriver(L"");app.table.clear();ListView_SetItemCountEx(app.list,0,LVSICF_NOSCROLL);
- app.hoverPoint={-1,-1};app.pinned.reset();app.adviceScroll=0;
+ clearPin();app.adviceScroll=0;
  app.stats.clear();app.feed.clear();updateFaults({});app.selected.reset();app.wakeNow=-1.0;app.run={};app.ended=0;app.messageUntil=0;app.open=0;
  if(!app.preview)app.previous=readLastRun();
  app.began=now();const auto sources=app.engine->start(app.feed);app.run.wakeStarted=sources.wake;app.run.traceStarted=sources.trace;app.run.pingStarted=sources.ping;app.run.gateway=sources.gateway;app.run.internetStarted=sources.internet;app.run.internet=app.engine->internetName();app.run.cpuStarted=sources.cpu;app.run.wifiStarted=sources.wifi;app.run.wifi=sources.wifiName;
  app.run.phase=RunPhase::Collecting;app.wayMon=home::availableConnectedTool(home::WayLateTool,home::WayMonTool);readHealth();layout();
  if(!app.preview&&sources.trace&&wow64()){app.run.driverNames=false;app.message=L"32-bit WayLate on 64-bit Windows cannot name drivers: run the 64-bit WayLate";app.messageUntil=GetTickCount64()+20000;}
  SetWindowTextW(app.start,L"Stop");SetPropW(app.start,L"WaymarkDanger",reinterpret_cast<HANDLE>(1));InvalidateRect(app.start,nullptr,FALSE);
- EnableWindow(app.duration,FALSE);EnableWindow(app.mark,TRUE);EnableWindow(app.save,TRUE);
+ EnableWindow(app.duration,FALSE);SetWindowTextW(app.mark,L"Mark symptom");EnableWindow(app.mark,TRUE);EnableWindow(app.save,TRUE);
  refreshTable();status();
 }
 void chooseEvidence(const Evidence& evidence){
@@ -843,7 +904,7 @@ LRESULT CALLBACK inspectionProc(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR,DWORD
     InvalidateRect(w,nullptr,FALSE);
    app.hoverPoint=mouse;
   }else if(msg==WM_MOUSELEAVE){app.hoverPoint={-1,-1};if(!app.pinned)InvalidateRect(w,nullptr,FALSE);}
- }else if(msg==WM_MOUSEWHEEL){
+ }else if(msg==WM_MOUSEWHEEL&&app.adviceMax>0){
   app.adviceScroll=std::clamp(app.adviceScroll-GET_WHEEL_DELTA_WPARAM(a)*ui::d(54)/WHEEL_DELTA,0,app.adviceMax);
   InvalidateRect(w,nullptr,FALSE);return 0;
  }
@@ -854,7 +915,7 @@ void pickSpike(POINT p){
  const auto point=hit.point;
  if(app.pinned&&app.pinned->point.second==point.second&&app.pinned->point.series==point.series&&
     app.pinned->episode==hit.episode&&app.pinned->symptom==hit.symptom){
-  app.pinned.reset();InvalidateRect(app.graph,nullptr,FALSE);return;
+  clearPin();return;
  }
  app.pinned.reset();app.pinPoint=p;
  if(hit.symptom!=graph::none){
@@ -873,7 +934,7 @@ void pickSpike(POINT p){
   else if(point.series==graph::Wake&&wake.measured())chooseEvidence({Kind::Wake,wake});
   else if(point.series>=graph::Gateway){app.selected.reset();selectDriver(L"");refreshTable(false);}
  }
- InvalidateRect(app.graph,nullptr,FALSE);
+ showPin();
 }
 void pickFinding(){
  POINT p{};GetCursorPos(&p);ScreenToClient(app.advice,&p);
@@ -912,7 +973,9 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   app.duration=CreateWindowExW(0,WC_COMBOBOXW,L"Run length",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,0,0,1,1,w,(HMENU)(INT_PTR)idDuration,nullptr,nullptr);SendMessageW(app.duration,WM_SETFONT,(WPARAM)ui::body,FALSE);
   for(auto item:{L"1 minute",L"5 minutes",L"10 minutes"})SendMessageW(app.duration,CB_ADDSTRING,0,(LPARAM)item);SendMessageW(app.duration,CB_SETCURSEL,1,0);ui::dropdown(app.duration);SendMessageW(app.duration,CB_SETITEMHEIGHT,WPARAM(-1),ui::d(22));
   app.start=ui::button(w,L"Start",idStart,true);
-  for(auto [slot,id]:{std::pair<HWND*,int>{&app.summary,idSummary},{&app.banner,idBanner},{&app.graph,idGraph},{&app.advice,idAdvice}})*slot=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW|(id==idGraph||id==idAdvice?SS_NOTIFY:0),0,0,1,1,w,(HMENU)(INT_PTR)id,nullptr,nullptr);
+  app.unpin=ui::button(w,L"Unpin ×",idUnpin);
+  SetPropW(app.unpin,L"WaymarkLink",reinterpret_cast<HANDLE>(1));ShowWindow(app.unpin,SW_HIDE);
+  for(auto [slot,id]:{std::pair<HWND*,int>{&app.summary,idSummary},{&app.banner,idBanner},{&app.graph,idGraph},{&app.advice,idAdvice}})*slot=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS|SS_OWNERDRAW|(id==idGraph||id==idAdvice?SS_NOTIFY:0),0,0,1,1,w,(HMENU)(INT_PTR)id,nullptr,nullptr);
   SetWindowSubclass(app.graph,inspectionProc,1,0);SetWindowSubclass(app.advice,inspectionProc,1,0);
   app.list=CreateWindowExW(0,WC_LISTVIEWW,L"Drivers",WS_CHILD|WS_VISIBLE|WS_TABSTOP|LVS_REPORT|LVS_OWNERDATA|LVS_SINGLESEL|LVS_SHOWSELALWAYS|LVS_SHAREIMAGELISTS,0,0,1,1,w,(HMENU)(INT_PTR)idList,nullptr,nullptr);SendMessageW(app.list,WM_SETFONT,(WPARAM)ui::body,FALSE);
   ListView_SetExtendedListViewStyle(app.list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);const wchar_t* heads[ColumnCount]={L"Driver",L"Device",L"Highest",L"Over 1 ms",L"Count",L"Total"};
@@ -934,7 +997,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
        0,0,1,1,w,nullptr,GetModuleHandleW(nullptr),nullptr);
   SendMessageW(app.driveLink,WM_SETFONT,reinterpret_cast<WPARAM>(ui::captionFont),FALSE);
   app.save=ui::button(w,L"Save report",idSave);app.mark=ui::button(w,L"Mark symptom",idMark);app.close=ui::button(w,L"Close",idClose);
-  for(auto [slot,id]:{std::pair<HWND*,int>{&app.status,idStatus},{&app.loss,idLoss}}){*slot=ui::text(w,L"",id,ui::captionFont,SS_CENTERIMAGE|SS_ENDELLIPSIS);ui::secondary(*slot);}
+  for(auto [slot,id]:{std::pair<HWND*,int>{&app.status,idStatus},{&app.loss,idLoss}}){*slot=ui::text(w,L"",id,ui::captionFont,SS_LEFT|SS_NOPREFIX);ui::secondary(*slot);}
   EnableWindow(app.save,FALSE);EnableWindow(app.mark,FALSE);
   SetTimer(w,1,250,nullptr);layout();refreshTable();status();return 0;}
  case WM_SIZE:layout();return 0;
@@ -969,11 +1032,19 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
    }
    return 0;
   }break;}
+ case WM_KEYDOWN:if(a==VK_ESCAPE&&app.pinned){clearPin();return 0;}break;
  case WM_COMMAND:{
   const int id=LOWORD(a);
   if(id==idFaults+1&&HIWORD(a)==CBN_SELCHANGE){refreshFaultLink();return 0;}
   if(HIWORD(a)!=BN_CLICKED)return 0;
-  if(id==idStart)start();else if(id==idSave)saveReport();else if(id==idGraph){POINT p{};GetCursorPos(&p);ScreenToClient(app.graph,&p);pickSpike(p);}else if(id==idAdvice)pickFinding();else if(id==idMark)markSymptom();
+  if(id==idUnpin||(id==IDCANCEL&&app.pinned))clearPin();else if(id==idStart)start();else if(id==idSave)saveReport();else if(id==idGraph){POINT p{};GetCursorPos(&p);ScreenToClient(app.graph,&p);pickSpike(p);}else if(id==idAdvice)pickFinding();else if(id==idMark){
+   if(collecting())markSymptom();
+   else if(const auto worst=worstSpike()){
+    app.pinPoint={-1,-1};
+    app.pinned=Inspection{{graph::series(worst->kind),static_cast<std::size_t>(worst->peak.at)}};
+    chooseEvidence(*worst);showPin();
+   }
+  }
   else if(id==idClose)SendMessageW(w,WM_CLOSE,0,0);
   else if(id>=idEvidence&&id<idEvidence+static_cast<int>(app.evidence.size())){const auto& evidence=app.evidence[static_cast<std::size_t>(id-idEvidence)];if(evidence)chooseEvidence(*evidence);}
   return 0;
@@ -983,10 +1054,25 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   if(collecting()){drain();if(GetTickCount64()-app.lastHealth>=1000)readHealth();refreshTable();}
   status();
  }return 0;
+ case WM_VSCROLL:{
+  SCROLLINFO si{sizeof(si),SIF_ALL};GetScrollInfo(w,SB_VERT,&si);
+  switch(LOWORD(a)){
+   case SB_TOP:app.scroll=0;break;
+   case SB_BOTTOM:app.scroll=si.nMax;break;
+   case SB_LINEUP:app.scroll-=32;break;
+   case SB_LINEDOWN:app.scroll+=32;break;
+   case SB_PAGEUP:app.scroll-=int(si.nPage);break;
+   case SB_PAGEDOWN:app.scroll+=int(si.nPage);break;
+   case SB_THUMBPOSITION:case SB_THUMBTRACK:app.scroll=si.nTrackPos;break;
+   default:return 0;
+  }
+  layout();return 0;
+ }
  case WM_MOUSEWHEEL:{
   RECT rail{};GetWindowRect(app.advice,&rail);
   const POINT cursor{static_cast<short>(LOWORD(b)),static_cast<short>(HIWORD(b))};
-  if(PtInRect(&rail,cursor))return ui::forwardWheel(app.advice,m,a,b);
+  if(app.adviceMax>0&&PtInRect(&rail,cursor))return ui::forwardWheel(app.advice,m,a,b);
+  if(GetWindowLongW(w,GWL_STYLE)&WS_VSCROLL){app.scroll-=GET_WHEEL_DELTA_WPARAM(a)*64/WHEEL_DELTA;layout();return 0;}
   return DefWindowProcW(w,m,a,b);
  }
  case WM_CLOSE:stop();DestroyWindow(w);return 0;
@@ -1003,5 +1089,13 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int){
 #endif
  WNDCLASSW cls{};cls.hInstance=instance;cls.lpfnWndProc=windowProc;cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);cls.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));cls.lpszClassName=L"Waymark.WayLate";RegisterClassW(&cls);
  HWND w=CreateWindowExW(WS_EX_CONTROLPARENT,cls.lpszClassName,app.preview?L"Waymark - WayLate (preview, replayed data)":L"Waymark - WayLate",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,1100,760,nullptr,nullptr,instance,nullptr);
- if(!w)return 1;ui::initialSize(w,1100,760);ShowWindow(w,SW_SHOW);MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){if(!IsDialogMessageW(w,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}}return 0;
+ if(!w)return 1;ui::initialSize(w,1100,760);ShowWindow(w,SW_SHOW);
+#ifdef WAYLATE_FORCE_PREVIEW
+ if(wcsstr(GetCommandLineW(),L"--fixture-pin")){
+  start();Sleep(1250);
+  app.feed.push({Kind::Dpc,now(),3200.0,1});stop();
+  SendMessageW(w,WM_COMMAND,idMark,0);
+ }
+#endif
+ MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){if(!IsDialogMessageW(w,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}}return 0;
 }

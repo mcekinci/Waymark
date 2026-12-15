@@ -92,7 +92,10 @@ inline Verdict read(const std::wstring&path,const std::wstring&bus){HANDLE h=Cre
   if(v.level<0&&nvmeLog(h,2,log,sizeof(log)))v=judgeNvme(log);} // an NVMe drive behind RAID/RST may still answer
  CloseHandle(h);if(v.level<0&&v.reason.empty())v.reason=noAnswerFor(bus);return v;}
 // ---- Drive Health window and its plain-text report ----
-struct Drive {std::wstring name,model,serial,bus,size,mounts;Verdict health;};
+struct Drive {std::wstring name,model,serial,bus,size,mounts;Verdict health;
+ std::wstring since,changes,trend,notice;
+ long long newErrors=0;
+};
 // One figure for the card and the report; level as in Verdict (-1: neutral or not reported).
 struct Stat {const wchar_t*label;std::wstring value;int level;};
 inline std::wstring grouped(long long x){std::wstring s=std::to_wstring(x);for(size_t i=s.size();i>3;i-=3)s.insert(i-3,L",");return s;}
@@ -109,23 +112,25 @@ inline std::vector<Stat> stats(const Drive&d,bool window=false){const auto&v=d.h
 inline std::wstring ascii(std::wstring s){for(size_t p;(p=s.find(L'\u00B0'))!=std::wstring::npos;)s.erase(p,1); // the card writes "°C", the report keeps "C"
  for(auto&c:s)if(c<32||c>126)c=c==L'\t'?L' ':L'?';return s;}
 // "  Label:  value" with the value word-wrapped under itself, so no line passes 80 columns.
-inline void line(std::wstring&out,const wchar_t*label,const std::wstring&value){std::wstring head=L"  "+std::wstring(label)+L":",rest=ascii(value.empty()?L"-":value);head.resize(22,L' ');
+inline void line(std::wstring&out,const wchar_t*label,const std::wstring&value){std::wstring head=L"  "+std::wstring(label)+(*label?L":":L""),rest=ascii(value.empty()?L"-":value);head.resize(22,L' ');
  while(!rest.empty()){size_t n=rest.size();if(n>58){n=rest.rfind(L' ',58);if(n==std::wstring::npos||!n)n=58;}out+=head+rest.substr(0,n)+L"\r\n";rest.erase(0,n);while(!rest.empty()&&rest[0]==L' ')rest.erase(0,1);head.assign(22,L' ');}}
 // One disk as plain text: the report section and the card's accessible name.
-inline std::wstring driveBlock(const Drive&d,bool share=false,bool fullSerial=false){
+inline std::wstring driveBlock(const Drive&d,bool share=false){
  const auto scrub=[share](const std::wstring& value){return share?report_privacy::redact(value):value;};
- const auto serial=share&&!fullSerial&&!d.serial.empty()?L"..."+d.serial.substr(d.serial.size()-(std::min)(size_t(4),d.serial.size()-1)):d.serial;
+ const auto serial=share?report_privacy::maskedSerial(d.serial):d.serial;
  std::wstring o=ascii(scrub(d.model.empty()?d.name:d.name+L"  "+d.model)).substr(0,80)+L"\r\n";
  line(o,L"Verdict",drive_health::word(d.health.level));line(o,L"Why",scrub(d.health.reason));line(o,L"Bus",scrub(d.bus));line(o,L"Size",scrub(d.size));line(o,L"Serial",scrub(serial));if(!share)line(o,L"Mounted as",d.mounts);
  if(hasFigures(d.health))for(auto&s:stats(d))line(o,s.label,s.value);
+ if(!d.since.empty())line(o,L"Since last visit",d.since);
+ for(const auto& value:{d.changes,d.trend,d.notice})if(!value.empty())line(o,L"",value);
  for(const auto& [code,count]:{std::pair{144u,d.health.unsafeShutdowns},std::pair{176u,d.health.errorEntries}}){
   if(count<0)continue;
   const auto& field=knowledge::healthField(knowledge::nvmeHealth,code);
   line(o,field.label,grouped(count)+L". "+field.meaning);
  }
  return o;}
-inline std::wstring reportText(const std::vector<Drive>&drives,bool elevated,const std::wstring&stamp,bool fullSerial=false){std::wstring o=L"Waymark Drive Health\r\n";
+inline std::wstring reportText(const std::vector<Drive>&drives,bool elevated,const std::wstring&stamp,bool pe=false){std::wstring o=L"Waymark Drive Health\r\n";
  line(o,L"Version",WAYMARK_VERSION_TEXT);line(o,L"Date",stamp);line(o,L"Administrator",elevated?L"yes":L"no");
- line(o,L"Note",L"Read-only. Health as each drive reports it; nothing was written to any disk.");
- if(drives.empty())o+=L"\r\nNo disks found.\r\n";for(auto&d:drives)o+=L"\r\n"+driveBlock(d,true,fullSerial);return o;}
+ line(o,L"Note",pe?L"Drive settings are unchanged. History is not saved in Waymark PE.":L"Drive settings are unchanged. Health history is saved locally on this PC when available.");
+ if(drives.empty())o+=L"\r\nNo disks found.\r\n";for(auto&d:drives)o+=L"\r\n"+report_privacy::maskKnown(driveBlock(d,true),d.serial);return o;}
 }

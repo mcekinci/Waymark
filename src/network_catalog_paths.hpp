@@ -4,6 +4,8 @@
 #include "waymark_local.hpp"
 #include <windows.h>
 #include <shlobj.h>
+#include <sddl.h>
+#include <aclapi.h>
 #include <filesystem>
 #include <string>
 #include <system_error>
@@ -56,6 +58,75 @@ inline bool pe() {
  const bool found=RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet\\Control\\MiniNT",0,KEY_READ,&key)==ERROR_SUCCESS;
  if(key)RegCloseKey(key);
  return found;
+}
+// The system Windows directory is authoritative even when an inherited SystemDrive was changed.
+inline fs::path sharedRoot(){
+ wchar_t windows[MAX_PATH]{};
+ const auto n=GetSystemWindowsDirectoryW(windows,MAX_PATH);
+ if(!n||n>=MAX_PATH||pe())return {};
+ return fs::path(windows).root_path()/L"Waymark"/L"WayNet"/L"Drivers"/L"Network";
+}
+inline bool plainFolders(const fs::path& path,bool allowMissing=false){
+ if(!path.is_absolute()||path.lexically_normal()!=path)return false;
+ auto current=path.root_path();
+ for(const auto& component:path.relative_path()){
+  if(component==L".."||component==L".")return false;
+  current/=component;
+  const auto attr=GetFileAttributesW(current.c_str());
+  if(attr==INVALID_FILE_ATTRIBUTES){
+   const DWORD error=GetLastError();
+   return allowMissing&&(error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND);
+  }
+  if(!(attr&FILE_ATTRIBUTE_DIRECTORY)||(attr&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+ }
+ return true;
+}
+inline bool trustedDirectory(const fs::path& path);
+inline fs::path sharedSource(){
+ const auto root=sharedRoot();
+ if(!plainFolders(root))return {};
+ auto current=root.root_path();
+ for(const auto& part:root.relative_path()){
+  current/=part;
+  if(!trustedDirectory(current))return {};
+ }
+ for(auto arch:{L"X64",L"X86"}){
+  const auto dir=root/arch;
+  if(!plainFolders(dir,true)||(directoryExists(dir)&&!trustedDirectory(dir)))return {};
+ }
+ return root;
+}
+inline bool trustedDirectory(const fs::path& path){
+ PSID owner=nullptr;PSECURITY_DESCRIPTOR descriptor=nullptr;PACL acl=nullptr;
+ if(GetNamedSecurityInfoW(path.c_str(),SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,
+                          &owner,nullptr,&acl,nullptr,&descriptor)!=ERROR_SUCCESS)return false;
+ const auto trusted=[](PSID sid){return sid&&(IsWellKnownSid(sid,WinBuiltinAdministratorsSid)||IsWellKnownSid(sid,WinLocalSystemSid));};
+ bool ok=trusted(owner)&&acl;
+ for(DWORD i=0;ok&&i<acl->AceCount;++i){
+  void* ace=nullptr;
+  if(!GetAce(acl,i,&ace)){ok=false;break;}
+  auto* entry=static_cast<ACCESS_ALLOWED_ACE*>(ace);
+  if(entry->Header.AceType==ACCESS_DENIED_ACE_TYPE)continue;
+  if(entry->Header.AceType!=ACCESS_ALLOWED_ACE_TYPE||
+     ((entry->Mask&~(FILE_GENERIC_READ|FILE_GENERIC_EXECUTE))&&!trusted(&entry->SidStart)))ok=false;
+ }
+ LocalFree(descriptor);return ok;
+}
+inline bool prepareShared(const fs::path& path,bool create){
+ if(path.empty()||path!=sharedRoot()||!IsUserAnAdmin()||!plainFolders(path,create))return false;
+ PSECURITY_DESCRIPTOR descriptor=nullptr;
+ if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+   L"O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FRFX;;;BU)",SDDL_REVISION_1,&descriptor,nullptr))return false;
+ SECURITY_ATTRIBUTES sa{sizeof(sa),descriptor,FALSE};
+ bool ok=true;
+ auto current=path.root_path();
+ for(const auto& part:path.relative_path()){
+  current/=part;
+  if(create&&!CreateDirectoryW(current.c_str(),&sa)&&GetLastError()!=ERROR_ALREADY_EXISTS){ok=false;break;}
+  if(!plainFolders(current)||!trustedDirectory(current)){ok=false;break;}
+ }
+ LocalFree(descriptor);
+ return ok&&sharedSource()==path;
 }
 inline bool shouldPrompt(bool inPe,bool online,bool hasCatalog,bool decided) {
  return !inPe&&online&&!hasCatalog&&!decided;

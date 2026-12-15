@@ -256,7 +256,8 @@ int main(){
    const auto said=textOf(statusBox);
    if(std::wstring(driver)!=L"24.70.0.3"||std::wstring(action)!=L"Up to date"||
       said.find(L"24.40.0.4, which is older than the installed 24.70.0.3")==std::wstring::npos||
-      textOf(noticeLabel).find(L"52 of 54 verified on the USB")==std::wstring::npos||IsWindowEnabled(installButton)){
+      textOf(noticeLabel).find(L"Pack 52 of 54 verified")==std::wstring::npos||
+      textOf(noticeLabel).find(L"Toolkit")!=std::wstring::npos||packSummary(true).find(L"Toolkit")==std::wstring::npos||IsWindowEnabled(installButton)){
     ++failures;std::cout<<"FAIL healthy BE211 shows the older pack match without an install action\n";
    }
    const auto close=rectIn(real,closeButton),detail=rectIn(real,statusBox);

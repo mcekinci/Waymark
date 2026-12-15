@@ -18,7 +18,9 @@ def files(root):
             if path.name != 'Tests':
                 raise ValueError(f'Unexpected release directory: {path.name}')
             continue
-        if path.name == NAME:
+        if path.name.casefold().endswith('.private'):
+            raise ValueError('Private file in release')
+        if path.name in (NAME, NAME + '.sig'):
             continue
         if path.name == NAME + '.new':
             raise ValueError('Incomplete checksum write remains')

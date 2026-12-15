@@ -11,6 +11,20 @@
 #pragma comment(lib,"advapi32.lib")
 
 namespace report_privacy {
+// Never disclose a complete short serial, even when it fits in the suffix.
+inline std::wstring maskedSerial(const std::wstring& serial){
+ if(serial.empty())return {};
+ return serial.size()<=4?L"...":L"..."+serial.substr(serial.size()-4);
+}
+inline std::wstring maskKnown(std::wstring text,const std::wstring& serial){
+ if(serial.size()<4)return text;
+ const auto mask=maskedSerial(serial);
+ for(size_t i=0;i+serial.size()<=text.size();){
+  if(_wcsnicmp(text.data()+i,serial.c_str(),serial.size())){++i;continue;}
+  text.replace(i,serial.size(),mask);i+=mask.size();
+ }
+ return text;
+}
 inline std::wstring localRoot(){
  wchar_t path[MAX_PATH]{};
  if(FAILED(SHGetFolderPathW(nullptr,CSIDL_LOCAL_APPDATA,nullptr,SHGFP_TYPE_CURRENT,path))||

@@ -39,9 +39,20 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
  const auto label=[](HWND h){wchar_t value[128]{};GetWindowTextW(h,value,128);return std::wstring(value);};
  const auto click=[&](Control id){SendMessageW(w.control(id),BM_CLICK,0,0);};
  assert((GetWindowLongW(w.control(TabNetwork),GWL_STYLE)&WS_TABSTOP)!=0);
- assert(label(w.control(StatusLegend)).find(L"U Unsigned")!=std::wstring::npos);
+ assert(label(w.control(StatusLegend)).find(L"Status key")!=std::wstring::npos);
+ assert(label(w.control(CrashHistory)).find(L"Crash history")!=std::wstring::npos);
+ for(int width:{624,800,900,1024,1280,1366})for(int height:{360,460,720})for(int scale:{96,120,144,168,192}){
+  const auto boxes=surface(width,height,MulDiv(MulDiv(126,scale,96),96,scale),102,96).boxes;
+  for(auto id:{MeasureLatency,CrashHistory,StatusLegend}){
+   const auto& x=boxes[id];assert(x.shown&&x.h>=22);
+   for(const auto& y:boxes)if(&x!=&y&&y.shown)assert(x.x+x.w<=y.x||y.x+y.w<=x.x||x.y+x.h<=y.y||y.y+y.h<=x.y);
+  }
+ }
  assert(ListView_GetColumnWidth(w.control(Entries),5)<ListView_GetColumnWidth(w.control(Entries),3));
  assert(ListView_GetColumnWidth(w.control(Entries),1)>=ui::d(48));
+ assert(statusKey(StatusUnsigned|StatusAttention)==L"U · Unsigned   A · Needs attention");
+ assert(statusKey(StatusStale|StatusSuspended|StatusExited)==L"S · Suspended   O · Out of date   E · Exited");
+ assert(followSelection(true,5,50,2,10)&&!followSelection(true,5,50,20,10)&&!followSelection(true,5,-1,2,10));
  assert(statusLetters(StatusUnsigned|StatusAttention)==L"U A");
  assert(statusLetters(StatusExited|StatusStale|StatusSuspended|StatusUnsigned|StatusAttention)==L"S U A O E");
  assert(memoryBarTone(0.099)==0&&memoryBarTone(0.10)==2&&memoryBarTone(0.249)==2&&memoryBarTone(0.25)==3);
@@ -65,6 +76,7 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
  assert(ListView_GetColumn(w.control(Entries),4,&info)&&std::wstring(header)==L"Connections");
  for(unsigned attempt=0;attempt<100&&w.controller().row(0)->entry.pid!=101;++attempt){w.refresh();drain(w);Sleep(5);}
  assert(w.controller().row(0)->entry.pid==101); // observed established connections lead the Network view
+ assert(compactRateCard(TabDisk,true)&&compactRateCard(TabNetwork,true)&&!compactRateCard(TabCpu,true)&&!compactRateCard(TabDisk,false));
  click(TabAll);assert(ListView_GetColumn(w.control(Entries),4,&info)&&std::wstring(header)==L"I/O now");
  assert(w.controller().count()==8);
  click(ShowAttention);
@@ -98,9 +110,13 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
  {Environment preview;preview.preview=true;Window route;assert(route.create(hooks,preview));
   const auto link=route.control(MeasureLatency);
   wchar_t cls[64]{};GetClassNameW(link,cls,64);assert(!wcscmp(cls,WC_LINK));
+  for(auto id:{MeasureLatency,CrashHistory,StatusLegend})assert(GetWindowLongW(route.control(id),GWL_STYLE)&WS_TABSTOP);
   NMHDR activate{link,0,NM_RETURN};SendMessageW(route.hwnd(),WM_NOTIFY,0,reinterpret_cast<LPARAM>(&activate));
   route.inspectProcess({102,10002});route.refresh();drain(route);
   assert(route.controller().selected()&&route.controller().selected()->pid==102&&route.controller().selected()->creation==10002);
+  route.refresh();drain(route);
+  assert(route.controller().selectedRow()&&ListView_GetNextItem(route.control(Entries),-1,LVNI_SELECTED)==static_cast<int>(*route.controller().selectedRow()));
+  assert(route.controller().selected()->pid==102&&route.controller().selected()->creation==10002);
   assert(!route.controller().selectIdentity({102,99999}));
   SendMessageW(route.hwnd(),WM_CLOSE,0,0);
  }

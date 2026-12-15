@@ -228,7 +228,7 @@ static bool stageMetadata(const std::wstring& stage,const State& state,const std
  const DWORD length=resource?SizeofResource(nullptr,resource):0;
  const auto data=resource?static_cast<const char*>(LockResource(LoadResource(nullptr,resource))):nullptr;
  if(!length||!data||!atomic_text_save::save_bytes(stage+L"\\"+install_plan::uninstaller,{data,length}))return false;
- const std::wstring ini=std::wstring(L"[Waymark]\r\nVersion=")+WAYMARK_VERSION_TEXT+L"\r\nPayload="+payloadIdentity+
+ const std::wstring ini=std::wstring(L"[Waymark]\r\nDistribution=setup\r\nVersion=")+WAYMARK_VERSION_TEXT+L"\r\nPayload="+payloadIdentity+
                         L"\r\nArchitecture="+(native==1?L"x86":L"x64")+L"\r\n";
  return atomic_text_save::save(stage+L"\\"+install_plan::marker,ini)&&
         install_plan::writeList(stage+L"\\"+install_plan::fileList,files);

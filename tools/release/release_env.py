@@ -27,4 +27,4 @@ plain_zip = f'Waymark-Portable-Plain-{version}.zip'
 
 def shipped_files():
     # The PE Builder ships inside Waymark since 0.9.8.5 (Home > Waymark PE), so there is no separate PE Builder ZIP.
-    return {setup_name, suite_zip, files_zip, plain_zip, 'CHANGES.txt', 'SHA256SUMS.txt'}
+    return {setup_name, suite_zip, files_zip, plain_zip, 'CHANGES.txt', 'SHA256SUMS.txt'} | ({'SHA256SUMS.txt.sig'} if public_release() else set())

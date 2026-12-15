@@ -3,7 +3,7 @@
 #include <algorithm>
 namespace processes_ui {
 enum Control {Heading,Subtitle,SearchLabel,Filter,RateLabel,RateCombo,Refresh,ShowExited,Entries,PaneLabel,PaneCombo,Reveal,Copy,End,EndTree,Reset,ClearHistory,FindScope,FindRun,Details,Chart,Status,Close,Cancel,Summary,Selected,Notice,
- TabAll,TabCpu,TabMemory,TabDisk,TabNetwork,TabGpu,OpenFolder,Properties,SaveReport,AttentionCard,ViewTitle,ViewHint,ShowPath,ShowAttention,MeasureLatency,StatusLegend,ControlCount};
+ TabAll,TabCpu,TabMemory,TabDisk,TabNetwork,TabGpu,OpenFolder,Properties,SaveReport,AttentionCard,ViewTitle,ViewHint,ShowPath,ShowAttention,MeasureLatency,CrashHistory,StatusLegend,ControlCount};
 enum Column {NameColumn,PidColumn,CpuColumn,MemoryColumn,IoColumn,StatusColumn,PublisherColumn,PathColumn,UserColumn,ColumnCount};
 inline constexpr int cpuTrendWidth=48,cpuValueWidth=45,cpuGap=5,columnPadding=8;
 inline constexpr wchar_t ioWidthSample[]=L"999.9 KB/s";
@@ -28,7 +28,7 @@ using Layout=std::array<Box,ControlCount>;
 // rows) and the selected-process rail (identity, history graphs, detail view), right of the list when wide and under it when narrow.
 struct Surface {Layout boxes;Box listCard,railCard;int bar=0;bool header=false,wide=false;};
 inline constexpr Control resourceCards[]={TabAll,TabCpu,TabMemory,TabDisk,TabGpu,TabNetwork,AttentionCard};
-inline Surface surface(int w,int h){Surface s;auto& g=s.boxes;const int pad=16,gap=8,row=30;
+inline Surface surface(int w,int h,int latency=120,int history=98,int key=90){Surface s;auto& g=s.boxes;const int pad=16,gap=8,row=30;
  const auto at=[&](Control id,int x,int top,int cw,int ch){g[id]={x,top,std::max(1,cw),std::max(1,ch),true};};
  s.wide=w>=900;s.header=h>=560;
  const bool shortWindow=h<500,tight=!s.wide&&h<430;
@@ -47,28 +47,29 @@ inline Surface surface(int w,int h){Surface s;auto& g=s.boxes;const int pad=16,g
  s.listCard={pad,y,s.wide?w-2*pad-rail-10:w-2*pad,s.wide?bottom-y:tight?bottom-y-66:std::max(124,(bottom-y-10)*56/100),true};
  const int left=s.listCard.x+8,right=s.listCard.x+s.listCard.w-8;int top=y+(tight?6:8);
  const int noticeHeight=shortWindow?22:28,viewHeight=shortWindow?24:30;
- if(tight)at(MeasureLatency,left+8,top,108,viewHeight);
- else{
-  at(Notice,left,top,right-left-192,noticeHeight);
-  at(ShowAttention,right-184,top,64,noticeHeight);
-  at(MeasureLatency,right-108,top+3,108,noticeHeight-3);top+=noticeHeight+4;
-  at(ViewTitle,left+8,top,110,viewHeight);
+ const int links=latency+gap+history;
+ const bool inlineLinks=!tight&&right-left>=links+390;
+ if(!tight){
+  const int end=inlineLinks?right-links-gap:right;
+  at(Notice,left,top,end-left-72,noticeHeight);
+  at(ShowAttention,end-64,top,64,noticeHeight);
  }
- const int pathWidth=126;
- const bool compactSettings=right-left<740;
- at(ShowPath,right-pathWidth,top,pathWidth,viewHeight);
- if(compactSettings){
-  at(ClearHistory,g[ShowPath].x-gap-104,top,104,viewHeight);
-  at(Reset,g[ClearHistory].x-gap-116,top,116,viewHeight);
- }else at(ViewHint,left+122,top,right-pathWidth-130-left,viewHeight);
+ const int linkX=inlineLinks?right-links:left+8;
+ const int linkY=top+(inlineLinks||tight?0:noticeHeight+4);
+ at(MeasureLatency,linkX,linkY,latency,inlineLinks?noticeHeight:viewHeight);
+ at(CrashHistory,linkX+latency+gap,linkY,history,inlineLinks?noticeHeight:viewHeight);
+ if(!tight)top+=noticeHeight+4;
+ if(inlineLinks){
+  at(ViewTitle,left+8,top,110,viewHeight);
+  at(ViewHint,left+122,top,right-256-left,viewHeight);
+ }
+ at(ShowPath,right-126,top,126,viewHeight);
  top+=viewHeight+(tight?3:4);
  const int settings=shortWindow?28:row;
- at(ShowExited,left+8,top,136,settings);at(RateCombo,left+150,top,104,settings);
- at(StatusLegend,left+264,top+1,228,settings-1);
- if(!compactSettings){
-  at(ClearHistory,right-104,top,104,settings);
-  at(Reset,g[ClearHistory].x-gap-116,top,116,settings);
- }
+ at(ShowExited,left+4,top,126,settings);at(RateCombo,left+136,top,96,settings);
+ at(StatusLegend,left+238,top,key,settings);
+ at(ClearHistory,right-106,top,106,settings);
+ at(Reset,right-234,top,120,settings);
  top+=settings+(tight?3:6);
  at(Entries,left,top,right-left,s.listCard.y+s.listCard.h-8-top);
  s.railCard=s.wide?Box{w-pad-rail,y,rail,bottom-y,true}:Box{pad,s.listCard.y+s.listCard.h+10,w-2*pad,bottom-(s.listCard.y+s.listCard.h+10),true};
@@ -81,7 +82,9 @@ inline Surface surface(int w,int h){Surface s;auto& g=s.boxes;const int pad=16,g
  const int reveal=std::min(84,(rr-rl-2*gap)*25/100);
  at(PaneCombo,rl,ty,pane,row);at(Reveal,rl+pane+gap,ty,reveal,row);
  at(Copy,rl+pane+reveal+2*gap,ty,std::min(100,rr-rl-pane-reveal-2*gap),row);
- at(Details,rl,ty+view,rr-rl,details);return s;
+ at(Details,rl,ty+view,rr-rl,details);
+ s.boxes[Details].shown=details>=22;
+ return s;
 }
 inline Layout geometry(int w,int h){return surface(w,h).boxes;}
 }

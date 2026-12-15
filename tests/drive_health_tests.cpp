@@ -76,14 +76,14 @@ void reportTests(){
  check(shared.find(L"Computer:")==shared.npos&&shared.find(L"S5GXNX0T123456")==shared.npos&&
        shared.find(L"...3456")!=shared.npos&&shared.find(L"Smith, Alice")==shared.npos,"default reports omit host and mounts and show partial serials");
  check(drive_health_ui::reportFilename({2026,11,0,13,0,0,0,0})==L"Waymark-drive-health-20261113.txt","report filename uses the date");
- const auto text=reportText(fixture(),true,L"2026-11-13 10:00",true);size_t start=0;
+ const auto text=reportText(fixture(),true,L"2026-11-13 10:00");size_t start=0;
  for(size_t i=0;i<text.size();++i){const wchar_t c=text[i];check(c<127&&c!=L'\t'&&(c>=32||c==L'\r'||c==L'\n'),"report is plain ASCII without tabs");if(c==L'\n'){check(i&&text[i-1]==L'\r',"report lines end in CRLF");check(i-1-start<=80,"report lines fit 80 columns");start=i+1;}}
  check(start==text.size(),"report ends with a line break");
  for(const wchar_t*line:{L"Waymark Drive Health\r\n",L"  Date:               2026-11-13 10:00\r\n",L"  Administrator:      yes\r\n",
-   L"\r\nDisk 0  Samsung SSD 980 PRO 1TB\r\n  Verdict:            Good\r\n  Why:                The drive reports no problems.\r\n  Bus:                NVMe\r\n  Size:               1.0 TB\r\n  Serial:             S5GXNX0T123456\r\n  Temperature:        41 C\r\n  Power-on hours:     12,345\r\n  Wear:               3% used\r\n  Critical warning:   None\r\n  Media errors:       0\r\n  Spare / threshold:  100% / 10%\r\n",
+   L"\r\nDisk 0  Samsung SSD 980 PRO 1TB\r\n  Verdict:            Good\r\n  Why:                The drive reports no problems.\r\n  Bus:                NVMe\r\n  Size:               1.0 TB\r\n  Serial:             ...3456\r\n  Temperature:        41 C\r\n  Power-on hours:     12,345\r\n  Wear:               3% used\r\n  Critical warning:   None\r\n  Media errors:       0\r\n  Spare / threshold:  100% / 10%\r\n",
    L"  Verdict:            Watch\r\n  Why:                8 sectors have been remapped (attribute 5).\r\n",L"  Reallocated:        8\r\n  Pending:            0\r\n  Uncorrectable:      0\r\n",
    L"  Verdict:            Replace\r\n  Why:                16 sectors are waiting to be remapped (attribute 197).\r\n",
-   L"\r\nDisk 3  SanDisk Ultra USB 3.0 ?\r\n  Verdict:            Not available\r\n  Why:                The drive or its adapter did not return health data (USB\r\n                      adapters and RAID/RST often block it).\r\n  Bus:                USB\r\n  Size:               64.0 GB\r\n  Serial:             4C530001\r\n"})
+   L"\r\nDisk 3  SanDisk Ultra USB 3.0 ?\r\n  Verdict:            Not available\r\n  Why:                The drive or its adapter did not return health data (USB\r\n                      adapters and RAID/RST often block it).\r\n  Bus:                USB\r\n  Size:               64.0 GB\r\n  Serial:             ...0001\r\n"})
   check(text.find(line)!=std::wstring::npos,"report has the exact lines for each drive");
  check(text.find(L"Disk 3")<text.size()&&text.substr(text.find(L"Disk 3")).find(L"Temperature")==std::wstring::npos,"a drive without health data lists no figures");
  {const auto empty=reportText({},false,L"x");check(empty.find(L"  Administrator:      no\r\n")!=std::wstring::npos&&empty.size()>19&&empty.compare(empty.size()-19,19,L"\r\nNo disks found.\r\n")==0,"empty report says so");}}
@@ -91,6 +91,29 @@ std::vector<job_findings::Finding> saved;
 void pump(){MSG m;while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}}
 template<class F> bool until(F f){for(int i=0;i<3000;++i){pump();if(f())return true;Sleep(1);}return false;}
 std::wstring text(HWND h){std::wstring s(size_t(GetWindowTextLengthW(h))+1,L'\0');s.resize(size_t(GetWindowTextW(h,s.data(),int(s.size()))));return s;}
+HRESULT WINAPI cancelClear(const TASKDIALOGCONFIG*,int* result,int*,BOOL*){*result=IDCANCEL;return S_OK;}
+HRESULT WINAPI approveClear(const TASKDIALOGCONFIG*,int* result,int*,BOOL*){*result=IDYES;return S_OK;}
+void findingTests(){
+ using namespace drive_health_ui;
+ auto d=fixture()[0];d.health=judgeNvme(health(0,317,98,10,15,4368,9).data());
+ auto old=d;old.health=judgeNvme(health(0,311,100,10,12,4120,2).data());
+ using namespace drive_health_history;
+ auto t=now();
+ compare(d,reading(old,t-day,1),reading(d,t,2));
+ saved.clear();saveFindings({d});
+ auto f=saved.at(0);
+ auto reportOut=job_findings::reportText({},saved,{},L"test",0);
+ for(auto value:{f.summary,reportOut,reportText({d},true,L"test")}){
+  check(value.find(L"7 new media errors")!=value.npos&&value.find(L"248 more power-on hours")!=value.npos,"action and operating change");
+  check(value.find(d.serial)==value.npos&&value.find(d.mounts)==value.npos,"private exports");
+ }
+ check(f.severity==L"warning"&&f.type==L"disk-health","same severity and type");
+ d.since=L"Since yesterday";d.trend=L"Temperature +8 C";saveFindings({d});
+ check(!f.id.empty()&&saved.back().id==f.id,"date and temperature do not affect key");
+ d.newErrors=8;d.changes=L"8 new media errors";saveFindings({d});check(saved.back().id!=f.id,"new errors affect key");
+ d.health.reason=L"Running hot: 80 C.";saveFindings({d});auto hot=saved.back().id;
+ d.health.reason=L"Running hot: 81 C.";saveFindings({d});check(saved.back().id==hot,"hot reading key stable");
+}
 void windowTests(){
  using namespace drive_health_ui;std::atomic<bool> hold{false},inside{false};std::vector<Drive> drives=fixture();
  collect=[&]{inside=true;while(hold)Sleep(1);inside=false;return drives;};
@@ -100,6 +123,8 @@ void windowTests(){
    for(size_t i=0,k=0;i<drives.size();++i){if(drives[i].health.level<0)continue;const auto& f=saved[k++];
     check(f.tool==L"Drive Health"&&f.severity==job_findings::severityOf(drives[i].health.level)&&f.summary.find(drives[i].name)==0,"finding names the drive and its severity");
     check(drives[i].serial.empty()||f.summary.find(drives[i].serial)==std::wstring::npos,"no serial number in a finding");}}
+  check(s.clear&&IsWindowEnabled(s.clear)&&text(s.subtitle).find(L"saved locally")!=std::wstring::npos,"clear and disclosure");
+  check(text(s.cards.front()).find(admin?L"First health":L"Since ")!=std::wstring::npos,"accessible comparison");
   check(s.cards.size()==4,"one card per disk");for(size_t i=0;i<4;++i){const auto t=text(s.cards[i]);check((GetWindowLongW(s.cards[i],GWL_STYLE)&SS_TYPEMASK)==SS_OWNERDRAW&&t.find(std::wstring(L"Verdict:            ")+word(drives[i].health.level))!=std::wstring::npos,"each card names its verdict for Narrator");}
   check(admin?s.bannerLevel==3&&s.bannerText==L"Disk 2 should be replaced. Image it before any repair.":s.bannerLevel==2&&s.bannerText==L"Health needs administrator. Model, serial and size are shown.","banner names the most urgent finding");
   check(IsWindowEnabled(s.copy)&&IsWindowEnabled(s.save)&&IsWindowEnabled(s.refresh),"report buttons ready after the read");
@@ -107,7 +132,7 @@ void windowTests(){
   check(SendMessageW(s.fullSerial,BM_GETCHECK,0,0)==BST_UNCHECKED&&report(s).find(serial)==std::wstring::npos,
         "Save and Copy payload defaults to a partial serial");
   SendMessageW(s.fullSerial,BM_SETCHECK,BST_CHECKED,0);
-  check(report(s).find(serial)!=std::wstring::npos,"the checkbox adds full serials to the shared export payload");
+  check(report(s).find(serial)==std::wstring::npos,"the on-screen checkbox never changes the shared payload");
   SendMessageW(s.fullSerial,BM_SETCHECK,BST_UNCHECKED,0);
   HDC screen=GetDC(nullptr);HDC mem=CreateCompatibleDC(screen);HBITMAP bmp=CreateCompatibleBitmap(screen,1000,300);auto old=SelectObject(mem,bmp);
   for(size_t i=0;i<4;++i){DRAWITEMSTRUCT d{};d.CtlType=ODT_STATIC;d.CtlID=UINT(CardId+i);d.hwndItem=s.cards[i];d.hDC=mem;d.rcItem={0,0,ui::d(860),ui::d(172)};check(SendMessageW(w,WM_DRAWITEM,d.CtlID,LPARAM(&d))==TRUE,"every card draws");
@@ -115,8 +140,22 @@ void windowTests(){
   SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);ReleaseDC(nullptr,screen);
   hold=true;SendMessageW(w,WM_COMMAND,MAKEWPARAM(RefreshId,BN_CLICKED),0);check(until([&]{return inside.load();}),"Refresh starts a read");check(!IsWindowEnabled(s.refresh)&&s.bannerText==L"Reading drives...","Refresh is disabled while the worker runs");
   SendMessageW(w,WM_COMMAND,MAKEWPARAM(RefreshId,BN_CLICKED),0);hold=false;check(until([&]{return IsWindowEnabled(s.refresh)!=FALSE;}),"Refresh returns when the read ends");check(!s.worker.joinable(),"worker joined after its result");
+  if(admin){
+   check(s.drives[0].changes.empty(),"refresh keeps first visit");
+   SendMessageW(w,WM_TIMER,HotplugTimer,0);
+   check(until([&]{return !s.worker.joinable();})&&s.drives[0].changes.empty(),"hotplug keeps first visit");
+  }else{
+   auto dialog=ui::taskDialog;
+   ui::taskDialog=cancelClear;
+   SendMessageW(w,WM_COMMAND,ClearId,0);
+   check(!s.drives[0].changes.empty(),"cancel retains comparison");
+   ui::taskDialog=approveClear;
+   SendMessageW(w,WM_COMMAND,ClearId,0);
+   check(s.drives[0].changes.empty()&&report(s).find(L"History cleared")!=std::wstring::npos,"confirmed clear resets export");
+   ui::taskDialog=dialog;
+  }
   RECT frame{0,0,ui::d(680),ui::d(440)};AdjustWindowRectEx(&frame,WS_OVERLAPPEDWINDOW|WS_VSCROLL,FALSE,0);SetWindowPos(w,nullptr,0,0,frame.right-frame.left,frame.bottom-frame.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
-  RECT client{};GetClientRect(w,&client);for(size_t i=0;i<4;++i){RECT r{};GetWindowRect(s.cards[i],&r);MapWindowPoints(nullptr,w,reinterpret_cast<POINT*>(&r),2);check(r.right>r.left&&r.left>=0&&r.right<=client.right&&r.bottom-r.top==ui::d(i==3?120:262),"680 x 440: cards fit across, figures in two rows, no figures without health data");}
+  RECT client{};GetClientRect(w,&client);for(size_t i=0;i<4;++i){RECT r{};GetWindowRect(s.cards[i],&r);MapWindowPoints(nullptr,w,reinterpret_cast<POINT*>(&r),2);check(r.right>r.left&&r.left>=0&&r.right<=client.right&&r.bottom-r.top==ui::d(i==3?168:316),"680 x 440: cards fit across, figures in two rows, no figures without health data");}
   check(s.content>s.view,"680 x 440 scrolls");
   const auto top=[&](HWND control){RECT r{};GetWindowRect(control,&r);MapWindowPoints(nullptr,w,reinterpret_cast<POINT*>(&r),2);return r.top;};
   const auto bannerTop=top(s.banner),optionTop=top(s.fullSerial);
@@ -133,6 +172,10 @@ void windowTests(){
  elevated=+[]{return true;};for(auto c:{std::make_pair(std::vector<Drive>{first,second},L"Disk 0 and Disk 1 should be replaced. Image it before any repair."),std::make_pair(std::vector<Drive>{first,second,third},L"Disk 0, Disk 1 and Disk 2 should be replaced. Image it before any repair."),std::make_pair(std::vector<Drive>{one(0),one(0)},L"All 2 drives report Good."),std::make_pair(std::vector<Drive>{one(-1)},L"No drive returned health data."),std::make_pair(std::vector<Drive>{one(-1,needsAdmin),one(-1,needsAdmin)},L"Health needs administrator. Model, serial and size are shown."),std::make_pair(std::vector<Drive>{},L"No disks found. Connect the drive, then press Refresh.")}){
   drives=c.first;State s;HWND w=create(GetModuleHandleW(nullptr),s);check(until([&]{return s.read;}),"fixture read");check(s.bannerText==c.second,"banner for all Good, none answered and no disks");DestroyWindow(w);check(!s.worker.joinable(),"clean destroy");}
  collect=[]()->std::vector<Drive>{throw std::runtime_error("Cannot enumerate disk device interfaces.");};{State s;HWND w=create(GetModuleHandleW(nullptr),s);check(until([&]{return s.read;}),"failed read ends");check(s.bannerText==L"Could not read the disk list. Cannot enumerate disk device interfaces.","a failed disk list keeps its reason in the banner");DestroyWindow(w);}
+ collect=[](){return fixture();};
+ {State s;s.pe=true;HWND w=create(GetModuleHandleW(nullptr),s);
+  check(until([&]{return s.read;})&&!s.clear&&!s.visit.started&&report(s).find(L"Waymark PE")!=std::wstring::npos,"PE has no storage or clear action");
+  DestroyWindow(w);}
  collect=nullptr;}
 }
 // WayLog opens WayFix with its repair route plus the finding that led there; the route still reads with it.
@@ -144,13 +187,32 @@ static void routeWithFrom(){
  check(tool_links::route(tool_links::Kind::Repair,L"x.exe --route-repair 9002 --other x")==0&&tool_links::from(L"x.exe --route-repair 9002 --from ABC").empty()&&tool_links::from(L"x.exe --route-repair 9002").empty(),"anything else is refused");
 }
 int wmain(int argc,wchar_t**argv){
+ wchar_t base[32768]{};
+ auto len=GetTempPathW(_countof(base),base);
+ check(len&&len<_countof(base),"scratch base");
+ auto scratch=std::wstring(base)+L"DH9-ui-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
+ check(CreateDirectoryW(scratch.c_str(),nullptr)&&SetEnvironmentVariableW(L"LOCALAPPDATA",scratch.c_str()),"isolated history only");
+ HDC measure=CreateCompatibleDC(nullptr);
+ check(measure&&drive_health_ui::powerHours(measure,L"12,345",514,1)==L"12,345"&&
+       drive_health_ui::powerHours(measure,L"12,345",514,640)==L"12,345  (514 days)","show whole days only when they fit");
+ DeleteDC(measure);
  routeWithFrom();
  job_findings::recorder=[](job_findings::Finding& f){saved.push_back(f);return job_findings::Saved::Stored;}; // never the technician's store
  const auto volume=tool_links::route(tool_links::Kind::Volume);
  if(volume||(argc==2&&!wcscmp(argv[1],L"--show"))){
-  drive_health_ui::collect=fixture;
+  drive_health_ui::historyReader=[]{
+   using namespace drive_history;
+   constexpr Time t=134090954400000000;
+   History h;h.partitionAvailable=h.systemAvailable=true;
+   build(h,{
+    parse(1006,t-43*minute,LR"(<Data Name="Model">Samsung T7</Data><Data Name="SerialNumber">PRIVATE1234</Data><Data Name="BusType">7</Data><Data Name="DiskNumber">2</Data><Data Name="Capacity">1000000000000</Data>)"),
+    parse(1006,t-4*minute,LR"(<Data Name="Model">Samsung SSD 980 PRO</Data><Data Name="SerialNumber">S5GXNX0T123456</Data><Data Name="BusType">17</Data><Data Name="DiskNumber">0</Data><Data Name="Capacity">1000000000000</Data>)"),
+    parse(157,t,LR"(<Data>\Device\Harddisk2\DR4</Data><Data>2</Data>)")});
+   return h;
+  };
+  drive_health_ui::collect=[volume]{auto drives=fixture();if(!volume)drives.resize(1);return drives;};
   drive_health_ui::elevated=+[]{return true;};
   ui::awareness();
   return drive_health_ui::run(GetModuleHandleW(nullptr),SW_SHOW,static_cast<unsigned>(volume));
  } // capture fixture: nothing is read from real disks
- nvmeTests();ataTests();reportTests();windowTests();std::cout<<"PASS Drive Health "<<checks<<" checks"<<(ui::highContrast?" (High Contrast)":"")<<"\n";return 0;}
+ nvmeTests();ataTests();reportTests();findingTests();windowTests();std::cout<<"PASS Drive Health "<<checks<<" checks"<<(ui::highContrast?" (High Contrast)":"")<<"\n";return 0;}

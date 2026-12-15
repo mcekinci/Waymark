@@ -28,7 +28,13 @@ cl /nologo /std:c++17 /utf-8 /EHsc /MT /O1 /Fo"%OUT%\recovery-dpi.obj" tests\rec
 if errorlevel 1 exit /b 1
 "%OUT%\recovery-dpi-tests.exe"
 if errorlevel 1 exit /b 1
-for %%T in (pe_builder_reconnect windows_fixes_control_set network_catalog_space) do (
+for %%T in (feedback_waynet feedback_sense) do (
+ cl /nologo /std:c++17 /utf-8 /EHsc /MT /O1 /Fo"%OUT%\%%T.obj" tests\%%T_tests.cpp /link /subsystem:console /out:"%OUT%\%%T-tests.exe"
+ if errorlevel 1 exit /b 1
+ "%OUT%\%%T-tests.exe"
+ if errorlevel 1 exit /b 1
+)
+for %%T in (pe_builder_reconnect windows_fixes_control_set network_catalog_destination network_catalog_space) do (
  cl /nologo /std:c++17 /utf-8 /EHsc /MT /O1 /Fo"%OUT%\%%T.obj" tests\%%T_tests.cpp /link /out:"%OUT%\%%T-tests.exe"
  if errorlevel 1 exit /b 1
  "%OUT%\%%T-tests.exe"

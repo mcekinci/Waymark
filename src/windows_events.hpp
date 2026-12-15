@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <winevt.h>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cwctype>
 #include <map>
@@ -19,7 +20,7 @@ enum Group {Crashes,ProgramCrashes,Storage,Hardware,Updates,Network,Services,App
 // WayLog has two tabs: Windows itself (System events) and programs (App events).
 inline bool appGroup(int g){return g==ProgramCrashes||g==Apps||g==Other;}
 inline const wchar_t* groupName(int g){static const wchar_t* n[]={L"Windows crashes and unexpected shutdowns",L"Program crashes",L"Disks and storage",L"Hardware and drivers",L"Windows Update",L"Network",L"Services",L"Apps",L"Other"};return n[std::clamp(g,0,GroupCount-1)];}
-struct Event {std::int64_t time=0;int level=0;unsigned id=0;std::wstring log,provider,message;unsigned times=1;std::wstring bugcheckCode,classGuid,installResult,updateName,updateCode,updateGuid,corruptionState,appName,dumpName;}; // time: FILETIME ticks (UTC), the newest when times>1
+struct Event {std::int64_t time=0;int level=0;unsigned id=0;std::wstring log,provider,message;unsigned times=1;std::wstring bugcheckCode,classGuid,installResult,updateName,updateCode,updateGuid,corruptionState,appName,dumpName;std::array<std::uint64_t,4> parameters{};std::wstring storageXml,driveName,driveDetail;}; // time: FILETIME ticks (UTC), the newest when times>1
 
 inline std::wstring lower(std::wstring s){for(auto& c:s)c=wchar_t(std::towlower(c));return s;}
 inline bool has(const std::wstring& s,const wchar_t* part){return lower(s).find(lower(part))!=std::wstring::npos;}
@@ -64,6 +65,31 @@ inline bool oneCause(const Event& e){return e.id==225&&has(e.provider,L"Kernel-P
 // "Installation Failure: Windows failed to install the following update with error 0x80073D02: 9MZ95KL8MR0L-Microsoft.ScreenSketch."
 // becomes "Microsoft.ScreenSketch update failed (0x80073D02)": the part that tells the rows apart comes first.
 struct UpdateFailure {std::wstring name,code;};
+// Keep the original event for matching. Only display complete, readable insertions.
+inline bool usableText(const std::wstring& value){
+ auto s=lower(value);
+ if(s.empty()||s.size()>4096||s.find_first_of(L"{}<>")!=s.npos)return false;
+ for(auto marker:{L"%%",L"%s",L"%d",L"&lt;",L"&gt;",L"&amp;",L"&#",L"\\r\\n",L"microsoft-windows-",L"/operational",L"bla bla",L"placeholder",L"debug:",L"kernel-power",L"whea-logger",L"bugcheckcode",L"eventdata",L"error_bad_format",L"the description for event id"})
+  if(s.find(marker)!=s.npos)return false;
+ std::wstring last;
+ for(size_t i=0;i<s.size();){
+  if(s[i]==L'%'&&i+1<s.size()&&iswdigit(s[i+1]))return false;
+  if(!iswalpha(s[i])){if(!iswspace(s[i]))last.clear();++i;continue;}
+  auto start=i;
+  while(i<s.size()&&iswalpha(s[i]))++i;
+  auto word=s.substr(start,i-start);
+  if(word==last)return false;
+  last=std::move(word);
+ }
+ auto end=s.find_last_not_of(L" \t\r\n");
+ return end!=s.npos&&s[end]!=L':'&&s[end]!=L'\x2026'&&(end<2||s.compare(end-2,3,L"...")!=0);
+}
+inline std::wstring genericEvent(const Event& e){
+ return L"Windows recorded event "+std::to_wstring(e.id)+L". Review the event in Event Viewer.";
+}
+inline std::wstring displayMessage(const Event& e){
+ return usableText(e.message)?e.message:genericEvent(e);
+}
 inline std::wstring readableUpdateName(std::wstring name){
  const auto dash=name.find(L'-');
  if(dash==12&&std::all_of(name.begin(),name.begin()+12,[](wchar_t c){return iswalnum(c)!=0;}))name.erase(0,13);
@@ -91,7 +117,7 @@ inline std::wstring driverPath(const Event& e){
  const auto end=e.message.find_first_of(L" \r\n\t,.;\"'",start);
  return e.message.substr(start,end==e.message.npos?end:end-start);
 }
-inline std::wstring title(const Event& e){if(auto driver=driverPath(e);!driver.empty())return L"A driver didn't load: "+driver;if(oneCause(e))return L"A program blocked the removal of a device";if(auto u=updateTitle(e.message);!u.empty())return u;const wchar_t* lead=L"Faulting application name: ";const auto n=wcslen(lead);if(e.message.compare(0,n,lead)==0){const auto end=e.message.find(L',',n);if(end!=std::wstring::npos)return e.message.substr(n,end-n)+L" crashed";}
+inline std::wstring title(const Event& e){if(!e.message.empty()&&!usableText(e.message))return genericEvent(e);if(auto driver=driverPath(e);!driver.empty())return L"A driver didn't load: "+driver;if(oneCause(e))return L"A program blocked the removal of a device";if(auto u=updateTitle(e.message);!u.empty())return u;const wchar_t* lead=L"Faulting application name: ";const auto n=wcslen(lead);if(e.message.compare(0,n,lead)==0){const auto end=e.message.find(L',',n);if(end!=std::wstring::npos)return e.message.substr(n,end-n)+L" crashed";}
  const auto first=e.message.find_first_not_of(L" \t\r\n:;,.-");if(first==std::wstring::npos)return L"";const auto end=e.message.find_first_of(L"\r\n",first);return end==std::wstring::npos?e.message.substr(first):e.message.substr(first,end-first);}
 inline const wchar_t* levelName(int level){return level==1?L"Critical":level==2?L"Error":level==3?L"Warning":L"Information";}
 inline int tone(int level){return level<=2?3:level==3?2:0;} // ui::chip tones: 3 problem, 2 warning
@@ -135,11 +161,13 @@ inline std::int64_t repeatInterval(const Row& row,const std::vector<Event>& all)
  // Use the average for frequent events spread across the window, including irregular schedules.
  return row.members.size()>=12&&periods>=3?span/std::int64_t(gaps.size()):0;
 }
-inline std::vector<Row> groupRows(const std::vector<Event>& all,const std::vector<bool>& timelineMembers={}){
+inline std::vector<Row> groupRows(const std::vector<Event>& all,const std::vector<bool>& timelineMembers={},const std::wstring& query={}){
  std::vector<Row> rows;
  std::map<std::tuple<int,std::wstring,std::wstring,unsigned,int>,std::size_t> byKey;
  for(std::size_t i=0;i<all.size();++i){
   const auto& e=all[i];
+  if(!query.empty()&&!has(e.provider,query.c_str())&&!has(e.message,query.c_str())&&
+     !has(title(e),query.c_str())&&!has(std::to_wstring(e.id),query.c_str())&&!has(levelName(e.level),query.c_str()))continue;
   auto [at,added]=byKey.emplace(std::make_tuple(classify(e),lower(e.log),lower(e.provider),e.id,e.level),rows.size());
   if(added)rows.push_back({{},i,0});
   auto& row=rows[at->second];row.members.push_back(i);row.times+=e.times;
@@ -168,22 +196,62 @@ inline std::wstring repeatCadence(const Row& row,const std::vector<Event>& all,s
 inline std::wstring repeatText(const Row& row,const std::vector<Event>& all,std::int64_t now){
  return entryCount(row.times)+L" \x00B7 "+repeatCadence(row,all,now)+L" \x00B7 last "+whenText(all[row.newest].time,now);
 }
+inline constexpr auto restartReportWindow=2*ticksPerMinute;
+// Chronological, anchored at the first record. A second report of the same
+// kind is a new restart, even if Windows reused the same dump name.
+struct RestartRecord {std::size_t index;std::int64_t time;unsigned id,code;std::array<std::uint64_t,4> params{};};
+inline std::vector<std::vector<std::size_t>> correlate(std::vector<RestartRecord> records){
+ std::stable_sort(records.begin(),records.end(),[](const auto& a,const auto& b){return a.time<b.time;});
+ std::vector<std::vector<std::size_t>> result;
+ std::int64_t start=0;unsigned code=0;std::set<unsigned> seen;
+ const std::array<std::uint64_t,4> unknown{};auto params=unknown;
+ for(const auto& r:records){
+  const unsigned stop=r.code&~0x10000000u;
+  if(!start||r.time-start>restartReportWindow||seen.count(r.id)||(code&&stop&&code!=stop)||
+     (params!=unknown&&r.params!=unknown&&params!=r.params)){
+   result.emplace_back();start=r.time;seen.clear();code=0;params=unknown;
+  }
+  if(stop)code=stop;
+  if(r.params!=unknown)params=r.params;
+  seen.insert(r.id);result.back().push_back(r.index);
+ }
+ return result;
+}
+inline unsigned stopCode(const Event& e){return wcstoul(e.bugcheckCode.c_str(),nullptr,0);}
+inline bool isCrashGroup(const std::vector<Event>& all,const std::vector<std::size_t>& group){
+ return std::any_of(group.begin(),group.end(),[&](auto i){return blueScreen(all[i])||stopCode(all[i])!=0;});
+}
+inline auto restartGroups(const std::vector<Event>& all){
+ std::vector<RestartRecord> records;
+ for(std::size_t i=0;i<all.size();++i){
+  const auto& e=all[i];
+  if(unexpectedShutdown(e)||blueScreen(e))records.push_back({i,e.time,e.id,stopCode(e),e.parameters});
+ }
+ return correlate(std::move(records));
+}
 inline std::wstring summary(const std::vector<Event>& all,int days,const std::vector<Row>* rows=nullptr){
  if(all.empty())return L"Windows recorded no errors or warnings in the last "+std::to_wstring(days)+L" days.";
- std::size_t crashes=0,errors=0,warnings=0,repeats=0,patterns=0,information=0;
+ std::size_t blue=0,restarts=0,reports=0,errors=0,warnings=0,repeats=0,information=0;
+ for(const auto& group:restartGroups(all)){
+  for(auto i:group)reports+=all[i].times;
+  if(isCrashGroup(all,group))++blue;else ++restarts;
+ }
  for(const auto& e:all){
-  if(e.level<=2){errors+=e.times;if(classify(e)==Crashes)crashes+=e.times;}
+  if(e.level<=2)errors+=e.times;
   else if(e.level==3)warnings+=e.times;
   else information+=e.times;
  }
- if(rows)for(const auto& row:*rows)if(row.repeatEvery&&all[row.newest].level==3){
-  repeats+=row.times-1;++patterns;
- }
+ if(rows)for(const auto& row:*rows)if(row.repeatEvery&&all[row.newest].level==3)repeats+=row.times-1;
  const auto n=[](std::size_t v,const wchar_t* one,const wchar_t* many){return std::to_wstring(v)+L" "+(v==1?one:many);};
- const auto folded=repeats?L" ("+n(repeats,L"repeat",L"repeats")+L" folded from "+n(patterns,L"repeating event",L"repeating events")+L")":L"";
- return (crashes?n(crashes,L"Windows crash or unexpected shutdown, ",L"Windows crashes or unexpected shutdowns, "):L"")+
-  n(errors,L"error",L"errors")+(information?L", ":L" and ")+n(warnings-repeats,L"warning",L"warnings")+folded+
-  (information?L" and "+n(information,L"context entry",L"context entries"):L"")+L" in the last "+std::to_wstring(days)+L" days.";
+ std::wstring line;
+ if(blue)line+=n(blue,L"blue screen",L"blue screens")+L"  ·  ";
+ if(restarts)line+=n(restarts,L"unexpected restart",L"unexpected restarts")+L"  ·  ";
+ line+=n(errors,L"error",L"errors")+L"  ·  "+n(warnings-repeats,L"warning",L"warnings");
+ line+=L"\nLast "+std::to_wstring(days)+L" days";
+ if(reports)line+=L"  ·  "+n(reports,L"restart report",L"restart reports");
+ if(information)line+=L"  ·  "+n(information,L"context event",L"context events");
+ if(repeats)line+=L"  ·  "+n(repeats,L"repeat grouped",L"repeats grouped");
+ return line;
 }
 
 struct StorageTarget {std::wstring label,file;};
@@ -304,13 +372,14 @@ struct Finding {std::wstring label;Action action=Action::None;std::size_t times=
  std::wstring meaning,advice;
  std::vector<std::size_t> members;
  std::vector<std::wstring> lines;
+ std::vector<std::wstring> related;
+ std::wstring driveName,driveDetail;
 };
 
 inline constexpr auto writeBurstWindow=3*ticksPerMinute; // Buffered writes fail together when storage becomes unavailable.
 inline constexpr auto corruptionWindow=24*ticksPerHour; // Give the next file-system check time to run.
 inline constexpr auto hardwareCrashWindow=5*ticksPerMinute; // Associate hardware reports close to the restart.
 inline constexpr auto resetCrashWindow=10*ticksPerMinute; // Storage retries can run for several minutes before a crash.
-inline constexpr auto restartReportWindow=2*ticksPerMinute; // Group different reports written during the same restart.
 inline constexpr auto driverErrorWindow=48*ticksPerHour; // Allow time to use the device after installation.
 inline constexpr auto powerContextWindow=5*ticksPerMinute; // Only use power changes close to the shutdown.
 inline constexpr auto updateRetryWindow=72*ticksPerHour; // Daily automatic retries can skip a day.
@@ -360,29 +429,39 @@ inline bool storageReset(const Event& e){
  return (is(e.provider,L"disk")&&(e.id==129||e.id==153))||
   (e.id==129&&(classify(e)==Storage||has(e.provider,L"storport")));
 }
+inline std::wstring volumeName(const std::wstring& label){
+ if(label.size()==2&&iswalpha(label[0])&&label[1]==L':')return label;
+ if(!usableText(label))return L"an unidentified volume";
+ if(lower(label).rfind(L"harddiskvolume",0)==0)return L"volume "+label.substr(14);
+ if(lower(label).rfind(L"harddisk",0)==0)return L"disk "+label.substr(8);
+ return label;
+}
 inline std::wstring eventLine(const Event& e){
  if(delayedWrite(e))return L"Delayed write failed"+(has(e.message,L"$Mft")?std::wstring(L" (file table)"):L"");
  if(flushFailed(e))return L"NTFS transaction-log flush failed";
  if(ntfsCorruption(e)){
   const auto volume=storageTarget(e.message).label;
-  return L"NTFS reported corruption"+(volume.empty()?L"":L" on "+volume);
+  return L"NTFS reported corruption"+(volume.empty()?L"":L" on "+volumeName(volume));
  }
- if(kernelPower(e,41)&&e.bugcheckCode==L"0")return L"Unexpected shutdown (BugcheckCode 0)";
+ if(kernelPower(e,41)&&e.bugcheckCode==L"0")return L"Unexpected shutdown without a recorded crash code";
  if(kernelPower(e,524))return L"Critical battery event";
  if(kernelPower(e,105))return L"Power source changed";
  if(unexpectedShutdown(e))return L"Unexpected shutdown ("+std::to_wstring(e.id)+L")";
  if(blueScreen(e))return L"Blue screen report (1001)";
- if(storageReset(e))return e.provider+L" "+std::to_wstring(e.id)+L" storage reset or retry";
+ if(storageReset(e))return L"Storage reset or retry (event "+std::to_wstring(e.id)+L")";
  if(driverInstall(e))return L"Driver installation or update";
  if(is(e.provider,L"Display")&&e.id==4101)return L"Graphics driver stopped responding (4101)";
  if(failedUpdate(e)){
   auto failure=updateFailure(e.message);
   if(!e.updateCode.empty())failure.code=e.updateCode;
+  if(!usableText(failure.code)||failure.code.find_first_not_of(L"0123456789abcdefABCDEFxX")!=failure.code.npos)return L"Update failed (event "+std::to_wstring(e.id)+L")";
   return L"Update attempt failed ("+(failure.code.empty()?std::wstring(L"code unavailable"):failure.code)+L")";
  }
- auto provider=e.provider;
- if(provider.rfind(L"Microsoft-Windows-",0)==0)provider.erase(0,18);
- return provider+L" "+std::to_wstring(e.id);
+ if(wheaError(e))return L"Hardware error (event "+std::to_wstring(e.id)+L")";
+ if(driverProblem(e))return L"Device driver problem (event "+std::to_wstring(e.id)+L")";
+ if(classify(e)==Storage)return L"Storage problem (event "+std::to_wstring(e.id)+L")";
+ if(classify(e)==ProgramCrashes)return L"Application crash (event "+std::to_wstring(e.id)+L")";
+ return genericEvent(e);
 }
 inline std::vector<Finding> timelineFindings(const std::vector<Event>& all){
  std::vector<std::size_t> ordered;
@@ -435,7 +514,7 @@ inline std::vector<Finding> timelineFindings(const std::vector<Event>& all){
    while(last<records.size()&&all[records[last]].time-time<=writeBurstWindow)++last;
    if(last-first<minimumRepeat){++first;continue;}
    std::vector<std::size_t> members(records.begin()+first,records.begin()+last);
-   const auto volume=volumeFor(all[members.front()]);
+   const auto volume=volumeName(volumeFor(all[members.front()]));
    const auto end=all[members.back()].time;
    std::size_t failed=0,flushes=0,corruption=0;
    bool fileTable=false;
@@ -449,7 +528,7 @@ inline std::vector<Finding> timelineFindings(const std::vector<Event>& all){
     if(e.time<=end||!ntfsCorruption(e))return;
     members.push_back(i);++corruption;
     auto target=volumeFor(e);
-    if(!target.empty())volumes.insert(std::move(target));
+    if(!target.empty())volumes.insert(volumeName(target));
    });
    auto meaning=volume+L" likely became unavailable while Windows was writing. "+timeText(time)+L" to "+timeText(end)+L": "+
     std::to_wstring(failed)+L" delayed-write "+(failed==1?L"failure":L"failures")+(fileTable?L" (including the file table)":L"")+
@@ -465,12 +544,7 @@ inline std::vector<Finding> timelineFindings(const std::vector<Event>& all){
   }
  }
 
- std::vector<std::vector<std::size_t>> restarts;
- for(auto i:ordered)if(unexpectedShutdown(all[i])||blueScreen(all[i])){
-  if(restarts.empty()||all[i].time-all[restarts.back().front()].time>restartReportWindow||
-     std::any_of(restarts.back().begin(),restarts.back().end(),[&](auto j){return all[i].id==all[j].id;}))restarts.push_back({});
-  restarts.back().push_back(i);
- }
+ const auto restarts=restartGroups(all);
  std::vector<std::size_t> resetMembers;
  std::size_t resetRestarts=0,resetCount=0;
  std::int64_t previousRestart=0;
@@ -543,7 +617,7 @@ inline std::vector<Finding> timelineFindings(const std::vector<Event>& all){
    if(e.time<shutdown.time&&powerContext(e))power.push_back(i);
   });
   if(dump)continue;
-  auto meaning=L"Power interruption is likely. At "+timeText(shutdown.time)+L" Windows recorded BugcheckCode 0 with no crash dump reported nearby.";
+  auto meaning=L"Power interruption is likely. At "+timeText(shutdown.time)+L" Windows recorded a shutdown without a crash code with no crash dump reported nearby.";
   if(!power.empty()){
    const auto& last=all[power.back()];
    meaning+=L" "+entryCount(power.size())+L" about battery or power, last at "+timeText(last.time)+L" ("+eventLine(last)+L").";
@@ -558,7 +632,7 @@ inline std::vector<Finding> timelineFindings(const std::vector<Event>& all){
   if(attempts.size()>=minimumRepeat){
    const auto& first=all[attempts.front()];const auto& last=all[attempts.back()];
    auto name=first.updateName.empty()?updateFailure(first.message).name:readableUpdateName(first.updateName);
-   if(name.empty())name=first.updateGuid;
+   if(!usableText(name)||name==first.updateGuid||name.size()>160||name.find_first_of(L"\r\n")!=name.npos)name=L"Windows Update (event "+std::to_wstring(first.id)+L")";
    auto meaning=L"The same update likely got stuck retrying. "+std::to_wstring(attempts.size())+L" failed attempts from "+
     timeText(first.time)+L" to "+timeText(last.time)+L".";
    add(L"Repeated update failures: "+name,Action::Fix,std::move(meaning),
@@ -591,30 +665,87 @@ inline std::vector<Finding> timelineFindings(const std::vector<Event>& all){
 
 inline std::vector<Finding> findings(const std::vector<Event>& all){
  std::map<std::pair<FindingKind,std::wstring>,Finding> found;
- for(const auto& e:all){
+ std::vector<bool> crashReports(all.size());
+ for(const auto& group:restartGroups(all))if(isCrashGroup(all,group))for(auto i:group)crashReports[i]=true;
+ for(std::size_t index=0;index<all.size();++index){
+  const auto& e=all[index];
   FindingKind kind;std::wstring key,label;Action action=Action::None;
-  if(blueScreen(e)){kind=BlueScreen;label=L"Windows recorded blue-screen reports";action=Action::BlueScreens;}
+  if(crashReports[index]){kind=BlueScreen;label=L"Windows recorded blue-screen reports";action=Action::BlueScreens;}
   else if(unexpectedShutdown(e)){kind=Shutdown;label=L"Windows recorded unexpected-shutdown entries";action=Action::BlueScreens;}
   else if(failedUpdate(e)){kind=Update;label=L"Windows Update recorded failures";action=Action::Fix;}
   else if(is(e.provider,L"Application Error")&&e.id==1000&&e.message.rfind(L"Faulting application name: ",0)==0){
-   kind=Program;key=title(e);label=key+L" repeatedly";
+   kind=Program;key=title(e);label=usableText(e.message)?key+L" repeatedly":L"Repeated application crashes (event 1000)";
   }else if(classify(e)==Storage&&(!has(e.provider,L"volmgr")||help(e).action!=Action::BlueScreens)&&
            (e.level<=2||((e.id==153||e.id==157||delayedWrite(e))&&*help(e).meaning))){
    kind=has(e.provider,L"Ntfs")||delayedWrite(e)?FileSystem:Disk;
    key=storageTarget(e.message).label;
    label=kind==FileSystem?L"Windows reported file-system problems":L"Windows reported storage problems";
-   label+=key.empty()?L" (disk or volume not named)":L" on "+key;
+   label+=key.empty()?L" (disk or volume not named)":L" on "+volumeName(key);
    action=kind==FileSystem?Action::Recovery:Action::DriveHealth;
   }else continue;
   auto [at,added]=found.try_emplace({kind,lower(key)},Finding{label,action,0,e.time,e.time,{},{},{},{}});
-  auto& f=at->second;f.times+=e.times;f.first=(std::min)(f.first,e.time);f.last=(std::max)(f.last,e.time);
+  auto& f=at->second;f.members.push_back(index);f.times+=e.times;f.first=(std::min)(f.first,e.time);f.last=(std::max)(f.last,e.time);
  }
  auto result=timelineFindings(all);
  for(auto& entry:found)if(entry.first.first!=Program||entry.second.times>1)result.push_back(std::move(entry.second));
  return result;
 }
+// A broad weekly summary can span several incidents. Only timeline evidence
+// joins incidents. Leave any unmatched records on a separate summary card.
+inline std::vector<Finding> incidents(const std::vector<Event>& all,std::vector<Finding> patterns){
+ const auto none=patterns.size();
+ std::vector<std::size_t> owner(all.size(),none),parent(none);
+ const auto root=[&](std::size_t i){
+  while(parent[i]!=i){parent[i]=parent[parent[i]];i=parent[i];}
+  return i;
+ };
+ for(std::size_t i=0;i<none;++i){
+  parent[i]=i;
+  if(patterns[i].lines.empty())continue;
+  for(auto m:patterns[i].members){
+   if(owner[m]==none)owner[m]=i;
+   else{
+    const auto a=root(i),b=root(owner[m]);
+    parent[(std::max)(a,b)]=(std::min)(a,b);
+   }
+  }
+ }
+ for(auto& i:owner)if(i!=none)i=root(i);
+ for(std::size_t i=0;i<none;++i){
+  auto& f=patterns[i];
+  if(!f.lines.empty()&&root(i)==i){f.members.clear();f.lines.clear();continue;}
+  std::map<std::size_t,std::size_t> shared;
+  for(auto m:f.members)if(owner[m]!=none)shared[owner[m]]+=all[m].times;
+  for(const auto& link:shared)
+   patterns[link.first].related.push_back(f.label+L" · "+entryCount(link.second));
+  f.members.erase(std::remove_if(f.members.begin(),f.members.end(),[&](auto m){return owner[m]!=none;}),f.members.end());
+ }
+ for(std::size_t m=0;m<owner.size();++m)if(owner[m]!=none)patterns[owner[m]].members.push_back(m);
+ std::vector<Finding> result;
+ for(auto& f:patterns)if(!f.members.empty()){
+  const bool timeline=owner[f.members.front()]!=none;
+  std::stable_sort(f.members.begin(),f.members.end(),[&](auto a,auto b){return all[a].time<all[b].time;});
+  f.first=all[f.members.front()].time;f.last=all[f.members.back()].time;f.times=0;
+  for(auto m:f.members){
+   f.times+=all[m].times;
+   // Later corruption on another volume can be context for a write burst,
+   // but it must never supply the identity of the disconnected drive.
+   if(usableText(all[m].driveDetail)&&usableText(all[m].driveName)&&(f.label.rfind(L"Likely drive loss while writing:",0)!=0||delayedWrite(all[m])||flushFailed(all[m]))){
+    if(f.driveDetail.empty())f.driveName=all[m].driveName;
+    else if(f.driveName!=all[m].driveName)f.driveName=L"Multiple drive records";
+    if(f.driveDetail.find(all[m].driveDetail)==std::wstring::npos){
+     if(!f.driveDetail.empty())f.driveDetail+=L" ";
+     f.driveDetail+=all[m].driveDetail;
+    }
+   }
+   if(timeline)f.lines.push_back(timeText(all[m].time)+L"  "+eventLine(all[m]));
+  }
+  result.push_back(std::move(f));
+ }
+ return result;
+}
 inline std::wstring findingText(const Finding& f){
- if(!f.members.empty())return f.label+L" \x00B7 "+entryCount(f.times);
+ if(!f.lines.empty())return f.label+L" \x00B7 "+entryCount(f.times);
  const auto start=timeText(f.first).substr(0,10),end=timeText(f.last).substr(0,10);
  return f.label+L" \x00B7 "+std::to_wstring(f.times)+(f.times==1?L" entry":L" entries")+
   (start.empty()?L"":L" \x00B7 "+start+(end==start?L"":L" to "+end));
@@ -657,11 +788,12 @@ inline void readTimelineFields(EVT_HANDLE context,EVT_HANDLE event,Event& e){
  EvtRender(context,event,EvtRenderEventValues,0,nullptr,&used,&count);
  if(!used||used>65536)return;
  std::vector<BYTE> data(used);
- if(!EvtRender(context,event,EvtRenderEventValues,used,data.data(),&used,&count)||count!=12)return;
+ if(!EvtRender(context,event,EvtRenderEventValues,used,data.data(),&used,&count)||count!=17)return;
  const auto values=reinterpret_cast<const EVT_VARIANT*>(data.data());
  const auto field=[&](std::size_t i,bool hex=false)->std::wstring{
   const auto& v=values[i];
   if(v.Type==EvtVarTypeString&&v.StringVal)return v.StringVal;
+  if(v.Type==EvtVarTypeUInt64||v.Type==EvtVarTypeHexInt64)return std::to_wstring(v.UInt64Val);
   if(v.Type==EvtVarTypeUInt32||v.Type==EvtVarTypeHexInt32){
    if(!hex)return std::to_wstring(v.UInt32Val);
    wchar_t code[11]{};swprintf_s(code,L"0x%08X",v.UInt32Val);return code;
@@ -680,6 +812,17 @@ inline void readTimelineFields(EVT_HANDLE context,EVT_HANDLE event,Event& e){
  if(e.classGuid.empty())e.classGuid=field(6);
  e.updateName=field(4);e.updateCode=field(5,true);e.updateGuid=field(7);e.corruptionState=field(8);e.appName=field(9);e.dumpName=field(10);
  if(e.dumpName.empty()&&classify(e)==Crashes)e.dumpName=field(11);
+ if(blueScreen(e)){
+  e.bugcheckCode=field(12);
+  const auto text=lower(e.bugcheckCode);
+  auto pos=text.find(L'(');
+  for(auto& param:e.parameters){
+   if(pos==text.npos||(pos=text.find(L"0x",pos))==text.npos)break;
+   param=wcstoull(text.c_str()+pos,nullptr,16);pos+=2;
+  }
+ }else if(kernelPower(e,41)){
+  for(std::size_t i=0;i<4;++i)e.parameters[i]=wcstoull(field(13+i).c_str(),nullptr,0);
+ }
 }
 // The logs read, in order: crashesOnly reads the System log alone.
 inline std::vector<const wchar_t*> logsRead(bool crashesOnly){return crashesOnly?std::vector<const wchar_t*>{L"System"}:std::vector<const wchar_t*>{L"System",L"Application"};}
@@ -693,39 +836,59 @@ inline std::wstring defenderQuery(int days){
  return L"*[System[("+ids+L") and TimeCreated[timediff(@SystemTime) <= "+
   std::to_wstring(std::uint64_t(days)*86400000ull)+L"]]]";
 }
-inline bool read(std::vector<Event>& out,int days=7,size_t cap=1000,DWORD* error=nullptr,bool crashesOnly=false,bool* truncated=nullptr,bool timelineEvidence=false){out.clear();bool opened=false;std::map<std::wstring,EVT_HANDLE> publishers;if(truncated)*truncated=false;
+inline std::wstring logPath(const std::wstring& root,std::wstring channel){
+ if(root.empty())return channel;
+ const auto slash=channel.find(L'/');
+ if(slash!=channel.npos)channel.replace(slash,1,L"%4");
+ return root+L"\\System32\\winevt\\Logs\\"+channel+L".evtx";
+}
+inline std::wstring eventXml(EVT_HANDLE event){
+ DWORD bytes=0,count=0;
+ EvtRender(nullptr,event,EvtRenderEventXml,0,nullptr,&bytes,&count);
+ if(!bytes||bytes>512*1024)return {};
+ std::wstring xml(bytes/sizeof(wchar_t),0);
+ if(!EvtRender(nullptr,event,EvtRenderEventXml,bytes,xml.data(),&bytes,&count))return {};
+ xml.resize(wcsnlen(xml.c_str(),xml.size()));return xml;
+}
+inline bool read(std::vector<Event>& out,int days=7,size_t cap=1000,DWORD* error=nullptr,bool crashesOnly=false,bool* truncated=nullptr,bool timelineEvidence=false,const std::wstring& root={}){out.clear();bool opened=false;std::map<std::wstring,EVT_HANDLE> publishers;if(truncated)*truncated=false;
  const wchar_t* paths[]={L"Event/EventData/Data[@Name='BugcheckCode']",L"Event/EventData/Data[@Name='ClassGuid']",
   L"Event/EventData/Data[@Name='Status']",L"Event/EventData/Data[@Name='InstallStatus']",
   L"Event/EventData/Data[@Name='updateTitle']",L"Event/EventData/Data[@Name='errorCode']",L"Event/EventData/Data[@Name='SetupClass']",
   L"Event/EventData/Data[@Name='updateGuid']",L"Event/EventData/Data[@Name='CorruptionActionState']",
   L"Event/EventData/Data[@Name='AppName']",L"Event/EventData/Data[@Name='DumpFile']",
-  L"Event/EventData/Data[@Name='param2']"};
+  L"Event/EventData/Data[@Name='param2']",L"Event/EventData/Data[@Name='param1']",
+  L"Event/EventData/Data[@Name='BugcheckParameter1']",L"Event/EventData/Data[@Name='BugcheckParameter2']",
+  L"Event/EventData/Data[@Name='BugcheckParameter3']",L"Event/EventData/Data[@Name='BugcheckParameter4']"};
  Handle eventData(timelineEvidence?EvtCreateRenderContext(DWORD(std::size(paths)),paths,EvtRenderContextValues):nullptr);
+ if(timelineEvidence&&!eventData.h&&error)*error=GetLastError();
  Handle context(EvtCreateRenderContext(0,nullptr,EvtRenderContextSystem));
+ if(!context.h){if(error)*error=GetLastError();return false;}
  auto logs=logsRead(crashesOnly);
  if(timelineEvidence&&!crashesOnly)logs.push_back(defenderLog);
  for(const wchar_t* log:logs){
   const bool defender=log==defenderLog;
   const auto query=defender?defenderQuery(days):queryText(days,crashesOnly,timelineEvidence&&is(log,L"System"),timelineEvidence&&is(log,L"Application"));
-  Handle results(EvtQuery(nullptr,log,query.c_str(),EvtQueryChannelPath|EvtQueryReverseDirection));
+  Handle results(EvtQuery(nullptr,logPath(root,log).c_str(),query.c_str(),(root.empty()?EvtQueryChannelPath:EvtQueryFilePath)|EvtQueryReverseDirection));
   if(!results.h){if(error&&!defender)*error=GetLastError();continue;}
   if(!defender)opened=true;
   size_t taken=0;
   EVT_HANDLE batch[32];DWORD got=0;std::vector<BYTE> buffer(4096);
   while(taken<cap&&EvtNext(results.h,32,batch,2000,0,&got)){for(DWORD i=0;i<got;++i){Handle event(batch[i]);if(taken>=cap||!context.h)continue;DWORD used=0,count=0;
-    if(!EvtRender(context.h,event.h,EvtRenderEventValues,DWORD(buffer.size()),buffer.data(),&used,&count)){if(GetLastError()!=ERROR_INSUFFICIENT_BUFFER)continue;buffer.resize(used);if(!EvtRender(context.h,event.h,EvtRenderEventValues,DWORD(buffer.size()),buffer.data(),&used,&count))continue;}
+    if(!EvtRender(context.h,event.h,EvtRenderEventValues,DWORD(buffer.size()),buffer.data(),&used,&count)){if(GetLastError()!=ERROR_INSUFFICIENT_BUFFER){if(error&&!defender)*error=GetLastError();continue;}
+     buffer.resize(used);if(!EvtRender(context.h,event.h,EvtRenderEventValues,DWORD(buffer.size()),buffer.data(),&used,&count)){if(error&&!defender)*error=GetLastError();continue;}}
     auto v=reinterpret_cast<PEVT_VARIANT>(buffer.data());Event e;e.log=log;
     if(v[EvtSystemProviderName].Type==EvtVarTypeString&&v[EvtSystemProviderName].StringVal)e.provider=v[EvtSystemProviderName].StringVal;
     e.id=v[EvtSystemEventID].Type==EvtVarTypeUInt16?v[EvtSystemEventID].UInt16Val:0;e.level=v[EvtSystemLevel].Type==EvtVarTypeByte?v[EvtSystemLevel].ByteVal:0;
     if(v[EvtSystemTimeCreated].Type==EvtVarTypeFileTime)e.time=std::int64_t(v[EvtSystemTimeCreated].FileTimeVal);
-    if(e.level<1||(!timelineEvidence&&e.level>3))continue;if(!crashesOnly){e.message=describe(event.h,e.provider,publishers);/* Windows renders some messages with an empty first insertion (ACPI 15 starts ": The embedded ...") */e.message.erase(0,(std::min)(e.message.size(),e.message.find_first_not_of(L" \t\r\n:;")));if(e.message.empty())e.message=L"No description is installed for this event (ID "+std::to_wstring(e.id)+L").";}
+    if(e.level<1||(!timelineEvidence&&e.level>3))continue;if(!crashesOnly){e.message=describe(event.h,e.provider,publishers);/* Windows renders some messages with an empty first insertion (ACPI 15 starts ": The embedded ...") */e.message.erase(0,(std::min)(e.message.size(),e.message.find_first_not_of(L" \t\r\n:;")));if(e.message.empty())e.message=genericEvent(e);}
     if(timelineEvidence){
      readTimelineFields(eventData.h,event.h,e);
+     if(classify(e)==Storage||oneCause(e)||(e.id==219&&has(e.provider,L"Kernel-PnP")))e.storageXml=eventXml(event.h);
      if(e.level>3&&!defender&&!(driverInstall(e)||powerContext(e)||delayedWrite(e)||ntfsCorruption(e)||
         (e.id==162&&has(e.provider,L"volmgr"))||knowledgeEntry(e)))continue;
     }
     out.push_back(std::move(e));++taken;}}
-  if(truncated&&taken>=cap)*truncated=true;const DWORD stop=GetLastError();if(!defender&&stop!=ERROR_NO_MORE_ITEMS&&stop!=ERROR_SUCCESS&&error)*error=stop;}
+  if(taken>=cap){if(truncated)*truncated=true;continue;}const DWORD stop=GetLastError();if(!defender&&stop!=ERROR_NO_MORE_ITEMS&&stop!=ERROR_SUCCESS&&error)*error=stop;}
  for(auto& p:publishers)if(p.second)EvtClose(p.second);
  std::stable_sort(out.begin(),out.end(),[](const Event& a,const Event& b){return a.time>b.time;});return opened;}
 }

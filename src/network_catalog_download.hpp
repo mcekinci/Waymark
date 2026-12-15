@@ -329,8 +329,10 @@ inline void verifyCab(const fs::path& path,const Row& row,const Cancel& cancel){
 }
 inline bool installed(const fs::path& target,const Row& row,const Cancel& cancel,
                       std::set<std::wstring,install_plan::PathLess>* files=nullptr){
+ if(!plainFolders(target))return false;
  const auto attributes=GetFileAttributesW(target.c_str());
  if(attributes==INVALID_FILE_ATTRIBUTES||!(attributes&FILE_ATTRIBUTE_DIRECTORY)||(attributes&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+ if(GetFileAttributesW((target/L"PROVENANCE.json").c_str())&FILE_ATTRIBUTE_REPARSE_POINT)return false;
  const auto bytes=readBounded(target/L"PROVENANCE.json",2*1024*1024);
  Json json(bytes);
  std::string origin,sha;
@@ -348,7 +350,8 @@ inline bool installed(const fs::path& target,const Row& row,const Cancel& cancel
    }))return false;
    std::replace(name.begin(),name.end(),'/','\\');
    const auto path=fs::u8path(name);
-   if(++count>8192||!safePath(path.native())||!hexString(expected,64)||digest(target/path,cancel)!=expected)return false;
+   if(++count>8192||!safePath(path.native())||!hexString(expected,64)||!plainFolders((target/path).parent_path())||
+      (GetFileAttributesW((target/path).c_str())&FILE_ATTRIBUTE_REPARSE_POINT)||digest(target/path,cancel)!=expected)return false;
    return !files||files->insert(path.native()).second;
   });
  })&&json.end()&&count&&origin=="catalog"&&sha==row.digest;
@@ -395,9 +398,9 @@ struct PackEntry {
  fs::path folder;
  bool portable=false;
 };
-inline PackEntry inspectPackage(const Row& row,const fs::path& portable,const fs::path& local,const Cancel& cancel){
+inline PackEntry inspectPackage(const Row& row,const fs::path& portable,const fs::path& local,const Cancel& cancel,const fs::path& shared={}){
  PackEntry result{row};
- for(const auto& base:{portable,local}){
+ for(const auto& base:{portable,local,shared}){
   if(base.empty())continue;
   const auto folder=base/packagePath(row);
   const auto flags=GetFileAttributesW(folder.c_str());
@@ -416,15 +419,15 @@ inline std::string packageFamily(const std::string& name){
  return name;
 }
 inline std::vector<PackEntry> inspectPack(const std::vector<Row>& rows,const fs::path& portable,const fs::path& local,
-                                          const Cancel& cancel){
+                                          const Cancel& cancel,const fs::path& shared={}){
  std::vector<PackEntry> result;
  std::set<fs::path> pinned;
  for(const auto& row:rows){
   active(cancel);
   pinned.insert(packagePath(row));
-  result.push_back(inspectPackage(row,portable,local,cancel));
+  result.push_back(inspectPackage(row,portable,local,cancel,shared));
  }
- for(const auto& base:{portable,local}){
+ for(const auto& base:{portable,local,shared}){
   if(base.empty())continue;
   for(auto arch:{"X64","X86"}){
    std::error_code error;
@@ -486,7 +489,7 @@ inline bool copyInstalled(const fs::path& source,const fs::path& base,const fs::
  std::set<std::wstring,install_plan::PathLess> files;
  if(!installed(source,row,cancel,&files))return false;
  fs::create_directories(target.parent_path());
- Staging work(base.parent_path());
+ Staging work(base);
  const auto staged=work.root/L"package";
  fs::create_directory(staged);
  fs::copy_file(source/L"PROVENANCE.json",staged/L"PROVENANCE.json");
@@ -504,7 +507,7 @@ inline void publish(const Row& row,const fs::path& base,const fs::path& target,
                     const Cancel& cancel,const ByteProgress& bytes,const std::function<void()>& expanding){
  const auto url=resolve(row,cancel);
  fs::create_directories(target.parent_path());
- Staging work(base.parent_path());
+ Staging work(base);
  const auto cabinet=work.root/L"package.cab";
  std::ofstream out(cabinet,std::ios::binary);
  check(bool(out),"Could not create the Catalog CAB.");
@@ -578,8 +581,9 @@ template<class Publish> void downloadAll(const std::vector<std::pair<const Row*,
  progress(state);
 }
 // Where the technician asked WayNet to keep the pack; Auto prefers the USB folder next to a portable Waymark.
-enum class Where{Auto,Usb,ThisPc};
-template<class Writable> fs::path writeRoot(const fs::path& portable,const fs::path& local,Writable write,Where where=Where::Auto){
+enum class Where{Auto,Usb,ThisPc,Shared};
+template<class Writable> fs::path writeRoot(const fs::path& portable,const fs::path& local,Writable write,Where where=Where::Auto,const fs::path& shared={}){
+ if(where==Where::Shared)return !shared.empty()&&write(shared)?shared:fs::path{};
  if(where!=Where::ThisPc&&!portable.empty()&&write(portable))return portable;
  if(where!=Where::Usb&&!local.empty()&&write(local))return local;
  return {};
@@ -594,7 +598,7 @@ struct PackPlan {
  std::vector<std::pair<const Row*,fs::path>> pending;
 };
 inline PackPlan planPack(const std::vector<Row>& rows,const std::set<std::string>& only,
-                         const fs::path& base,const fs::path& other,Where where,const Cancel& cancel){
+                         const fs::path& base,const fs::path& other,Where where,const Cancel& cancel,const fs::path& third={}){
  PackPlan plan;
  const auto add=[](std::uint64_t& total,std::uint64_t amount){total+=(std::min)(amount,UINT64_MAX-total);};
  for(const auto& row:rows){
@@ -604,25 +608,60 @@ inline PackPlan planPack(const std::vector<Row>& rows,const std::set<std::string
   const auto target=base/relative;
   add(plan.total,row.bytes);
   ++plan.count;
-  if(installed(target,row,cancel)||(where==Where::Auto&&!fs::exists(target)&&!other.empty()&&
-                                   installed(other/relative,row,cancel))){
+  const bool here=installed(target,row,cancel);
+  const bool elsewhere=!here&&((!other.empty()&&installed(other/relative,row,cancel))||
+                                (!third.empty()&&installed(third/relative,row,cancel)));
+  if(here||(where==Where::Auto&&!fs::exists(target)&&elsewhere)){
    add(plan.reusedBytes,row.bytes);
    ++plan.reused;
    continue;
   }
   plan.pending.emplace_back(&row,target);
   add(plan.space.required,row.extracted);
-  if(where==Where::Auto||other.empty()||!installed(other/relative,row,cancel)){
+  if(where==Where::Auto||!elsewhere){
    add(plan.space.download,row.bytes);
    add(plan.space.required,row.bytes);
   }
  }
  return plan;
 }
+// Only remove a pack with our lock and catalog layout. Leave unrelated files alone.
+inline bool removeCatalogTree(const fs::path& root){
+ if(!plainFolders(root))return false;
+ const auto lockPath=root/L".waymark-catalog.lock";
+ secure_launch::Handle lock(CreateFileW(lockPath.c_str(),GENERIC_WRITE|DELETE,0,nullptr,OPEN_EXISTING,
+                                         FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+ if(!lock)return false;
+ std::error_code error;
+ std::vector<fs::path> folders;
+ for(fs::recursive_directory_iterator it(root,error),end;!error&&it!=end;it.increment(error)){
+  const auto path=it->path();
+  if(GetFileAttributesW(path.c_str())&FILE_ATTRIBUTE_REPARSE_POINT)return false;
+  if(path==lockPath)continue;
+  if(path.parent_path()==root){
+   if((path.filename()!=L"X64"&&path.filename()!=L"X86")||!directoryExists(path))return false;
+  }else if(path.parent_path().parent_path()==root){
+   if(path.filename().wstring().rfind(L"Catalog-",0)!=0||!fs::is_regular_file(path/L"PROVENANCE.json",error))return false;
+   folders.push_back(path);
+  }
+ }
+ if(error)return false;
+ for(const auto& dir:folders)if(!fs::remove_all(dir,error)||error)return false;
+ for(auto arch:{L"X64",L"X86"}){fs::remove(root/arch,error);if(error)return false;}
+ FILE_DISPOSITION_INFO disposition{TRUE};
+ if(!SetFileInformationByHandle(lock.value,FileDispositionInfo,&disposition,sizeof(disposition)))return false;
+ lock.reset();
+ return fs::remove(root,error)&&!error;
+}
 inline bool build(const std::vector<Row>& rows,const std::set<std::string>& only,const Cancel& cancel,const Progress& progress,Where where=Where::Auto){
  const auto portable=packRoot(portableData()),local=packRoot(localData());
- const auto base=writeRoot(portable,local,writable,where);
- check(!base.empty(),where==Where::Usb?"The Waymark-Data folder next to Waymark cannot be written. Choose This PC instead.":
+ active(cancel);
+ const auto shared=where==Where::Shared?sharedRoot():sharedSource();
+ const auto base=writeRoot(portable,local,[&](const fs::path& path){
+  if(where==Where::Shared)return prepareShared(path,true);
+  return plainFolders(path,true)&&writable(path);
+ },where,shared);
+ check(!base.empty(),where==Where::Shared?"Shared storage requires administrator permission and a safe, writable folder.":where==Where::Usb?"The Waymark-Data folder next to Waymark cannot be written. Choose This PC instead.":
                      where==Where::ThisPc?"The Waymark folder on this PC cannot be written.":"No writable network driver pack folder is available.");
  const auto lockPath=base/L".waymark-catalog.lock";
  const auto lock=CreateFileW(lockPath.c_str(),GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,
@@ -632,13 +671,15 @@ inline bool build(const std::vector<Row>& rows,const std::set<std::string>& only
  BY_HANDLE_FILE_INFORMATION lockInfo{};
  check(GetFileInformationByHandle(lock,&lockInfo)&&!(lockInfo.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT),
        "The driver pack lock is not a regular file.");
- const bool fallback=!portable.empty()&&base!=portable;
+ const bool fallback=where==Where::Auto&&!portable.empty()&&base!=portable;
  Download state;
  state.destination=base;
  state.portable=base==portable;
  progress(state);
  const auto other=base==portable?local:portable;
- const auto plan=planPack(rows,only,base,other,where,cancel);
+ const auto third=where==Where::Shared?local:shared;
+ for(const auto& row:rows)check(plainFolders(base/packagePath(row),true),"The driver pack contains an inaccessible or redirected folder.");
+ const auto plan=planPack(rows,only,base,other,where,cancel,third);
  check(plan.count!=0,"The verified Catalog inventory has no matching package.");
  check(fs::space(base).available>=plan.space.required,"Insufficient free space for the driver pack.");
  state.total=plan.total;
@@ -648,7 +689,8 @@ inline bool build(const std::vector<Row>& rows,const std::set<std::string>& only
  state.checking=false;
  state.started=GetTickCount64();
  downloadAll(plan.pending,state,cancel,progress,[&](const Row& row,const fs::path& target,const ByteProgress& bytes,const std::function<void()>& expanding){
-  if(where!=Where::Auto&&!other.empty()&&copyInstalled(other/packagePath(row),base,target,row,cancel))return;
+  if(where!=Where::Auto)for(const auto& source:{other,third})
+   if(!source.empty()&&copyInstalled(source/packagePath(row),base,target,row,cancel))return;
   const auto available=fs::space(base).available;
   check(available>=row.extracted&&available-row.extracted>=row.bytes,"Insufficient free space for the driver pack.");
   publish(row,base,target,cancel,bytes,expanding);

@@ -329,7 +329,7 @@ static void spoolerCleanupStopsDeletesStarts(){fresh();const auto dir=sysPath(L"
  fresh();fake::serviceStates()[L"Spooler"]=SERVICE_RUNNING;fake::hangingServices().insert(L"Spooler");fake::files()[dir+L"\\1.spl"]="x";session.clear();
  CHECK(!run(*f,session).ok&&fake::files().count(dir+L"\\1.spl")==1);}
 
-static void restartNeededFlagged(){fresh();const std::set<unsigned> restart{9014u,9015u,9016u,kSafeModeFix,kCheckDiskFix,9027u,9037u,kProfileFix,9040u};
+static void restartNeededFlagged(){fresh();const std::set<unsigned> restart{9014u,9015u,9016u,kSafeModeFix,kCheckDiskFix,9027u,9037u,kProfileFix,9040u,kCrashDumpFix};
  for(unsigned id:restart){auto f=findP(id);CHECK(f&&f->restartNeeded);}
  for(auto&f:catalog())if(!restart.count(f.id))CHECK(!f.restartNeeded);}
 
@@ -987,9 +987,9 @@ static void timeSync(){fresh();const auto*f=findP(9039);fake::serviceStates()[L"
 static void pageFileReset(){fresh();const auto*f=findP(9040);const std::wstring mm=L"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
  auto multi=[](const wchar_t*x){return stepVal({StepKind::RegistrySet,L"",L"",0,x,0,REG_MULTI_SZ});};
  fake::keys()[mm][L"PagingFiles"]=multi(L"?:\\pagefile.sys");CHECK(checkFix(*f).health==Health::Healthy);
- fake::keys()[mm][L"PagingFiles"]=multi(L"");CHECK(checkFix(*f).health==Health::Problem&&has(checkFix(*f).why,L"no paging file"));
- fake::keys()[mm][L"PagingFiles"]=multi(L"D:\\pagefile.sys 2048 4096");CHECK(checkFix(*f).health==Health::Warning&&has(checkFix(*f).why,L"D:\\pagefile.sys 2048 4096"));
- std::vector<journal::Entry> s;CHECK(run(*f,s).ok&&checkFix(*f).health==Health::Healthy&&undoAll(s)==0&&has(checkFix(*f).why,L"D:\\pagefile.sys"));}
+ fake::keys()[mm][L"PagingFiles"]=multi(L"");CHECK(checkFix(*f).health==Health::Warning&&has(checkFix(*f).why,L"no paging file"));
+ fake::keys()[mm][L"PagingFiles"]=multi(L"D:\\pagefile.sys 2048 4096");CHECK(checkFix(*f).health==Health::Warning&&has(checkFix(*f).why,L"D: 2,048-4,096 MB"));
+ std::vector<journal::Entry> s;CHECK(run(*f,s).ok&&checkFix(*f).health==Health::Healthy&&undoAll(s)==0&&has(checkFix(*f).why,L"D: 2,048-4,096 MB"));}
 static void groupPolicyReset(){fresh();const auto*f=findP(kGroupPolicyFix);const auto gp=sysPath(L"%SystemRoot%\\System32\\GroupPolicy");
  CHECK(checkFix(*f).health==Health::Healthy);fake::files()[gp+L"\\Machine\\Registry.pol"]="p";CHECK(checkFix(*f).health==Health::Warning);
  std::vector<journal::Entry> s;
@@ -1085,7 +1085,36 @@ static void winlogonRestore(){fresh();const auto*f=findP(9027);const std::wstrin
  std::vector<journal::Entry> session;CHECK(run(*f,session).ok&&valText(fake::keys()[L"HKLM"+wl][L"Userinit"])==L"C:\\Windows\\system32\\userinit.exe,"&&!fake::keys()[L"HKCU"+wl].count(L"Shell"));
  CHECK(undoAll(session)==0&&has(valText(fake::keys()[L"HKLM"+wl][L"Userinit"]),L"bad.exe")&&valText(fake::keys()[L"HKCU"+wl][L"Shell"])==L"C:" L"\\Users\\x\\AppData\\run.exe");}
 
-int main(){offlineWindows();savedRunMatchesInstallation();hiveMountsAreOwned();undoAgeLimit();c4Flags();ghostScan();bluetoothAndAudio();cameraMicPrivacy();c3Flags();wmiRepair();storeFixes();searchIndexRebuild();iconCacheAtRestart();temporaryProfile();timeSync();pageFileReset();groupPolicyReset();c2Flags();proxyReset();dnsAndNcsi();firewallReset();bitsAndDeliveryOptimization();c1Flags();fastStartupOff();stuckInSafeMode();checkDiskNextStart();unblockTools();defenderLeftovers();imageHijack();winlogonRestore();repairText();repairOnline();repairNeedsMedia();repairOffline();repairStopsAndFailures();recordsRoundTrip();undoAfterClosing();undoRefusesLaterChange();undoRefusesRecreatedValue();pendingRecords();fileUndoAcrossSavedRuns();storeKeepsThirtyDays();successiveFileUndo();fileUndoOnScratch();guardedFilePublication();undoRefusesChangedRegistryValue();desktopFollowsKnownFolder();associationsKeepUserChoice();commandFailureKeepsOutput();attributeContainmentUsesNormalizedBoundaries();attributeParentSwapIsRefused();undoBackupLivesInMemory();expandIsStrict();attributeWalkRefusesRedirectedRoot();startThatStaysStoppedFails();commandsUseFullPaths();userFoldersIgnoreEnvironment();nativePathNeedsLeftBoundary();pendingServiceIsPolled();reviewWarnsOfRunningDependents();reviewSaysMissingHostsCopyIsSkipped();windowsFolderIgnoresEnvironment();ffsRowsMatchChecklist();combinationsConcatenate();filterScanFindsInvalid();filterScanIgnoresCaseAndAutocheck();noInvalidFiltersCannotRun();hostsResetBacksUpThenWrites();renameTwiceUsesNextFreeName();hostsBackupNeverOverwritten();hostsResetWithNoHostsFile();spoolerCleanupStopsDeletesStarts();restartNeededFlagged();noLeaveOutItems();
+static void crashSetup(){
+ fresh();auto f=*findP(kCrashDumpFix);std::vector<journal::Entry> session;
+ auto& cc=fake::keys()[crashKey];auto& mode=cc[L"CrashDumpEnabled"];
+ mode=dwordVal(0);cc[L"AutoReboot"]=dwordVal(1);
+ auto& paging=fake::keys()[pagingKey][L"PagingFiles"];
+ paging=multiSzVal({L"D:\\pagefile.sys 512 1024",L"C:\\pagefile.sys 0 0"});
+ const auto original=paging.bytes;
+ fakeCapacity={4096,70};
+ CHECK(checkFix(f).health==Health::Problem&&undoable(f));
+ f.steps=scan(f.id,&f.scanNotice);
+ CHECK(f.steps.size()==2&&matchesReview(f)&&has(f.scanNotice,L"4096 MB")&&has(f.scanNotice,L"D: 512-1,024 MB, C: system managed"));
+ CHECK(run(f,session).ok&&mode.bytes==dwordVal(3).bytes&&cc.at(L"MinidumpDir").type==REG_EXPAND_SZ);
+ CHECK(cc.at(L"MinidumpDir").bytes==szVal(crash_dump::standard).bytes&&checkFix(f).health==Health::Healthy);
+ CHECK(paging.bytes==original&&cc.at(L"AutoReboot").bytes==dwordVal(1).bytes);
+ CHECK(undoAll(session)==0&&!cc.count(L"MinidumpDir")&&mode.bytes==dwordVal(0).bytes);
+ session.clear();
+ cc[L"MinidumpDir"]=szVal(L"");f.steps=scan(f.id);
+ CHECK(run(f,session).ok&&undoAll(session)==0&&cc.at(L"MinidumpDir").type==REG_SZ&&cc.at(L"MinidumpDir").bytes==szVal(L"").bytes);
+ session.clear();
+ cc[L"MinidumpDir"]=szVal(L"D:\\Custom");f.steps=scan(f.id,&f.scanNotice);
+ CHECK(f.steps.size()==1&&has(f.scanNotice,L"D:\\Custom"));
+ paging=multiSzVal({});CHECK(!matchesReview(f)&&!run(f,session).ok&&session.empty());
+ paging.bytes=original;
+ for(auto name:{L"DumpFile",L"DedicatedDumpFile",L"FilterPages"}){
+  cc[name]=szVal(L"D:\\new");CHECK(!matchesReview(f)&&!run(f,session).ok&&session.empty());cc.erase(name);
+ }
+ mode=dwordVal(7);CHECK(!matchesReview(f)&&!run(f,session).ok&&session.empty());
+ fakeCapacity={};
+}
+int main(){crashSetup();offlineWindows();savedRunMatchesInstallation();hiveMountsAreOwned();undoAgeLimit();c4Flags();ghostScan();bluetoothAndAudio();cameraMicPrivacy();c3Flags();wmiRepair();storeFixes();searchIndexRebuild();iconCacheAtRestart();temporaryProfile();timeSync();pageFileReset();groupPolicyReset();c2Flags();proxyReset();dnsAndNcsi();firewallReset();bitsAndDeliveryOptimization();c1Flags();fastStartupOff();stuckInSafeMode();checkDiskNextStart();unblockTools();defenderLeftovers();imageHijack();winlogonRestore();repairText();repairOnline();repairNeedsMedia();repairOffline();repairStopsAndFailures();recordsRoundTrip();undoAfterClosing();undoRefusesLaterChange();undoRefusesRecreatedValue();pendingRecords();fileUndoAcrossSavedRuns();storeKeepsThirtyDays();successiveFileUndo();fileUndoOnScratch();guardedFilePublication();undoRefusesChangedRegistryValue();desktopFollowsKnownFolder();associationsKeepUserChoice();commandFailureKeepsOutput();attributeContainmentUsesNormalizedBoundaries();attributeParentSwapIsRefused();undoBackupLivesInMemory();expandIsStrict();attributeWalkRefusesRedirectedRoot();startThatStaysStoppedFails();commandsUseFullPaths();userFoldersIgnoreEnvironment();nativePathNeedsLeftBoundary();pendingServiceIsPolled();reviewWarnsOfRunningDependents();reviewSaysMissingHostsCopyIsSkipped();windowsFolderIgnoresEnvironment();ffsRowsMatchChecklist();combinationsConcatenate();filterScanFindsInvalid();filterScanIgnoresCaseAndAutocheck();noInvalidFiltersCannotRun();hostsResetBacksUpThenWrites();renameTwiceUsesNextFreeName();hostsBackupNeverOverwritten();hostsResetWithNoHostsFile();spoolerCleanupStopsDeletesStarts();restartNeededFlagged();noLeaveOutItems();
  catalogMatchesChecklist();reviewNamesEveryChange();runJournalsBeforeChange();failureStopsAndUndoesOnlyRun();commandMarkedPermanent();benchLogLine();optionalStepsSkippedUnlessChosen();affectedCountAndAttributeUndo();hiddenSubfoldersAreUnhidden();undoRestoresEveryKind();protectedServiceIsSkippedNotFailed();fileWriteUndoUsesBackupCopy();nativePathMapsSystem32WhenWow64();quotedSystem32CommandMapped();deleteValidatesAllDirsFirst();deleteRefusesUnsafeTargets();reviewListsFilesThatWouldChange();
  presetsExact();unsupportedRefusedBeforeChange();revertsWithoutInput();keepCancels();keepPersists();
  stopThenStartUndo();stopTimeoutStopsTheFix();renameUndoAfterRebuild();failedStepStillRestartsServices();alreadyStoppedRecordsNothing();missingServiceSkippedWithNote();copyStepUndo();subkeysFromFake();

@@ -8,6 +8,8 @@ import sys
 from types import SimpleNamespace
 from release_env import suite, stage, packed, previous_packed
 
+if any(p.suffix.lower() == '.private' for p in (stage / 'Runtime').rglob('*')):
+    raise ValueError('Private file in stage')
 os.environ['WAYMARK_RUNTIME_STAGE'] = str(stage / 'Runtime')
 os.environ['WAYMARK_PACKED_STAGE'] = str(packed)
 sys.path.insert(0, str(suite / 'tools'))
@@ -41,4 +43,4 @@ expected = json.loads((stage / 'payload-manifest.json').read_text(encoding='utf-
 actual = json.loads((packed / 'payload-manifest.json').read_text(encoding='utf-8'))
 if actual != expected:
     raise ValueError('Packed payload does not match the verified staged runtime')
-sign([packed / 'Waymark.exe'])
+sign([packed / 'Waymark.exe', packed / 'Suite Files.exe'])

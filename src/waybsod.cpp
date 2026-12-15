@@ -5,6 +5,8 @@
 #define _UNICODE
 #define NOMINMAX
 #include "waybsod_core.hpp"
+#include "crash_dump_readiness.hpp"
+#include "offline_windows.hpp"
 #include "tool_links.hpp"
 #include "native_ui.hpp"
 #include "home_model.hpp"
@@ -20,7 +22,7 @@
 #pragma comment(lib,"wevtapi.lib")
 namespace {
 using namespace waybsod;
-enum {idHeading=10,idSubtitle,idWindows,idRescan,idSummary,idBanner,idCrashTitle,idCrashes,idDriverTitle,idDrivers,idDetail,idSave,idCopy,idStatus,idClose,idSuggested};
+enum {idHeading=10,idSubtitle,idWindows,idRescan,idSummary,idBanner,idCrashTitle,idCrashes,idDriverTitle,idDrivers,idDetail,idSave,idCopy,idStatus,idClose,idSuggested,idRelated,idScanDetails};
 enum CrashColumn {WhenColumn,CodeColumn,CauseColumn,ConfidenceColumn,SourceColumn,CrashColumns};
 enum DriverColumn {NameColumn,PublisherColumn,VersionColumn,InstalledColumn,StackColumn,DriverColumns};
 constexpr UINT ScanDone=WM_APP+1;
@@ -29,7 +31,9 @@ const wchar_t* const Subtitle=L"See why Windows blue-screened and what to try.";
 // What the driver file on disk says about itself. found=false: not on this Windows (removed since, or another PC's dump).
 struct DriverInfo {bool found=false;std::wstring company,version;std::uint64_t installed=0;};
 struct Scan {
- std::wstring windows;std::vector<Crash> crashes;std::vector<std::wstring> found;std::size_t restarts=0,files=0,denied=0;bool eventsRead=false;DWORD eventError=0;
+ crash_dump::Assessment readiness;bool offline=false;
+ DWORD dumpMode=MAXDWORD;bool pathIssue=false;
+ std::wstring windows;std::vector<Crash> crashes;std::vector<std::wstring> found;std::size_t restarts=0,files=0;bool eventsRead=false,limited=false,partialDumps=false;std::vector<std::wstring> issues;DWORD eventError=0;
  std::map<std::wstring,DriverInfo> drivers;
 };
 std::uint64_t ticks(FILETIME t){return static_cast<std::uint64_t>(t.dwHighDateTime)<<32|t.dwLowDateTime;}
@@ -66,44 +70,160 @@ std::wstring textOf(const EVT_VARIANT& v){return v.Type==EvtVarTypeString&&v.Str
 // with no stop code. Offline: that Windows' own System.evtx. wevtapi.dll may be missing in a trimmed WinPE.
 void readEvents(Scan& s,bool local,std::vector<Logged>& logged){
  if(!LoadLibraryExW(L"wevtapi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32)){s.eventError=GetLastError();return;}
- const wchar_t* query=L"*[System[(EventID=1001 and Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting']) or (EventID=41 and Provider[@Name='Microsoft-Windows-Kernel-Power'])]]";
- const auto file=s.windows+L"\\System32\\winevt\\Logs\\System.evtx";
+ const wchar_t* query=L"*[System[(EventID=1001 and (Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] or Provider[@Name='BugCheck'])) or (EventID=6008 and Provider[@Name='EventLog']) or (EventID=41 and Provider[@Name='Microsoft-Windows-Kernel-Power'])]]";
+ const auto file=systemLog(s.windows);
  EVT_HANDLE q=local?EvtQuery(nullptr,L"System",query,EvtQueryChannelPath|EvtQueryReverseDirection):EvtQuery(nullptr,file.c_str(),query,EvtQueryFilePath|EvtQueryReverseDirection);
  if(!q){s.eventError=GetLastError();return;}
  const wchar_t* paths[]={L"Event/System/EventID",L"Event/System/TimeCreated/@SystemTime",L"Event/EventData/Data[@Name='param1']",L"Event/EventData/Data[@Name='param2']",
-  L"Event/EventData/Data[@Name='BugcheckCode']",L"Event/EventData/Data[@Name='BugcheckParameter1']",L"Event/EventData/Data[@Name='BugcheckParameter2']",L"Event/EventData/Data[@Name='BugcheckParameter3']",L"Event/EventData/Data[@Name='BugcheckParameter4']"};
+  L"Event/EventData/Data[@Name='BugcheckCode']",L"Event/EventData/Data[@Name='BugcheckParameter1']",L"Event/EventData/Data[@Name='BugcheckParameter2']",L"Event/EventData/Data[@Name='BugcheckParameter3']",L"Event/EventData/Data[@Name='BugcheckParameter4']",L"Event/System/EventRecordID"};
  EVT_HANDLE context=EvtCreateRenderContext(static_cast<DWORD>(std::size(paths)),paths,EvtRenderContextValues);
  if(!context){s.eventError=GetLastError();EvtClose(q);return;}
  s.eventsRead=true;EVT_HANDLE events[32];DWORD got=0;std::size_t seen=0;std::vector<BYTE> buffer(4096);
- while(seen<2000&&EvtNext(q,32,events,2000,0,&got)){
-  for(DWORD i=0;i<got;++i,++seen){
-   DWORD used=0,count=0;
-   if(!EvtRender(context,events[i],EvtRenderEventValues,static_cast<DWORD>(buffer.size()),buffer.data(),&used,&count)&&GetLastError()==ERROR_INSUFFICIENT_BUFFER){buffer.resize(used);EvtRender(context,events[i],EvtRenderEventValues,static_cast<DWORD>(buffer.size()),buffer.data(),&used,&count);}
-   if(count>=9){const auto* v=reinterpret_cast<const EVT_VARIANT*>(buffer.data());const auto id=number(v[0]);const auto time=v[1].Type==EvtVarTypeFileTime?v[1].FileTimeVal:0;
-    if(id==1001){const auto text=textOf(v[2]),dump=textOf(v[3]);
-     if(auto l=parseBugcheck(text)){l->time=time;l->dump=dump;logged.push_back(*l);}}
-    else if(id==41){const auto code=number(v[4]);if(!code)++s.restarts;else{Logged l;l.time=time;l.code=static_cast<std::uint32_t>(code);for(std::size_t p=0;p<4;++p)l.params[p]=number(v[5+p]);logged.push_back(l);}}
-   }
-   EvtClose(events[i]);
+ EVT_HANDLE user=EvtCreateRenderContext(0,nullptr,EvtRenderContextUser);
+ const auto render=[&](EVT_HANDLE ctx,EVT_HANDLE event,DWORD& count)->const EVT_VARIANT*{
+  DWORD used=0;count=0;
+  if(!ctx)return nullptr;
+  if(!EvtRender(ctx,event,EvtRenderEventValues,DWORD(buffer.size()),buffer.data(),&used,&count)){
+   if(GetLastError()!=ERROR_INSUFFICIENT_BUFFER||used>1024*1024)return nullptr;
+   buffer.resize(used);
+   if(!EvtRender(ctx,event,EvtRenderEventValues,DWORD(buffer.size()),buffer.data(),&used,&count))return nullptr;
   }
+  return reinterpret_cast<const EVT_VARIANT*>(buffer.data());
+ };
+ while(true){
+  if(!EvtNext(q,static_cast<DWORD>(std::min<std::size_t>(32,2001-seen)),events,2000,0,&got)){
+   const auto error=GetLastError();if(error!=ERROR_NO_MORE_ITEMS)s.eventError=error;break;
+  }
+  for(DWORD i=0;i<got;++i,++seen){
+   win_events::Handle handle(events[i]);
+   if(seen>=2000){s.limited=true;break;}
+   DWORD count=0;const auto* v=render(context,events[i],count);
+   if(!v||count<10||v[1].Type!=EvtVarTypeFileTime){s.eventError=ERROR_INVALID_DATA;continue;}
+   Logged l;l.time=v[1].FileTimeVal;l.record=number(v[9]);l.id=static_cast<unsigned>(number(v[0]));
+   if(l.id==1001){
+    auto text=textOf(v[2]);l.dump=textOf(v[3]);
+    if(text.empty()){
+     // Classic BugCheck providers use unnamed insertion strings.
+     const auto* values=render(user,events[i],count);
+     if(values&&count)text=textOf(values[0]);
+     if(values&&count>1)l.dump=textOf(values[1]);
+    }
+    const auto parsed=parseBugcheck(text);
+    if(!parsed||!parsed->code){s.eventError=ERROR_INVALID_DATA;continue;}
+    l.code=parsed->code;l.params=parsed->params;
+   }else if(l.id==41){
+    l.code=static_cast<std::uint32_t>(number(v[4]));
+    for(std::size_t p=0;p<4;++p)l.params[p]=number(v[5+p]);
+   }
+   logged.push_back(std::move(l));
+  }
+  if(s.limited||!got)break;
  }
+ if(user)EvtClose(user);
  EvtClose(context);EvtClose(q);
 }
 std::wstring ownWindows(){wchar_t b[MAX_PATH]{};const UINT n=GetWindowsDirectoryW(b,MAX_PATH);return n&&n<MAX_PATH?std::wstring(b):L"C:\\Windows";}
+struct Locations {std::wstring dump,mini;wchar_t original=0;};
+Locations configured(Scan& s,bool local){
+ Locations paths;
+ const auto read=[&](HKEY root,const std::wstring& key,const wchar_t* name){
+  wchar_t value[32768]{};DWORD bytes=sizeof(value);
+  const auto result=RegGetValueW(root,key.c_str(),name,RRF_NOEXPAND|RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ,nullptr,value,&bytes);
+  if(result==ERROR_FILE_NOT_FOUND||(!result&&!*value))return std::wstring{};
+  if(result!=ERROR_SUCCESS){s.partialDumps=true;return std::wstring{};}
+  auto path=resolvePath(value,s.windows,local,paths.original);
+  if(path.empty())s.partialDumps=true;
+  return path;
+ };
+ const auto load=[&](HKEY root,const std::wstring& control){
+  crash_dump::Snapshot snapshot;snapshot.windows=s.windows;snapshot.offline=s.offline=!local;
+  for(size_t i=0;i<crash_dump::Count;++i){
+   const auto subkey=control+(i==crash_dump::Paging?crash_dump::memory:crash_dump::key);
+   auto& value=snapshot.values[i];HKEY k=nullptr;
+   value.error=DWORD(RegOpenKeyExW(root,subkey.c_str(),0,KEY_QUERY_VALUE,&k));
+   if(value.error)continue;
+   DWORD bytes=0;
+   value.error=DWORD(RegQueryValueExW(k,crash_dump::names[i],nullptr,&value.type,nullptr,&bytes));
+   if(!value.error){
+    if(bytes>65536)value.error=ERROR_MORE_DATA;
+    else{
+     value.bytes.resize(bytes);
+     value.error=DWORD(RegQueryValueExW(k,crash_dump::names[i],nullptr,&value.type,reinterpret_cast<BYTE*>(value.bytes.data()),&bytes));
+     if(!value.error)value.bytes.resize(bytes);
+    }
+   }
+   RegCloseKey(k);
+  }
+  s.readiness=crash_dump::assess(snapshot,crash_dump::liveCapacity);
+  s.dumpMode=s.readiness.mode;
+  paths.dump=read(root,control+L"\\Control\\CrashControl",L"DumpFile");
+  paths.mini=read(root,control+L"\\Control\\CrashControl",L"MinidumpDir");
+ };
+ if(local)load(HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet");
+ else{
+  const auto config=s.windows+L"\\System32\\config\\";
+  {
+   offline_windows::HiveCopy software(config+L"SOFTWARE");
+   if(software.key){
+    const auto root=offline_windows::text(software.key,L"Microsoft\\Windows NT\\CurrentVersion",L"SystemRoot");
+    if(root.size()>2&&root[1]==L':')paths.original=root[0];
+   }
+  }
+  offline_windows::HiveCopy system(config+L"SYSTEM");DWORD current=0;
+  if(system.key&&offline_windows::number(system.key,L"Select",L"Current",current)&&current>0&&current<=999){
+   wchar_t control[48]{};swprintf_s(control,L"ControlSet%03lu",current);load(system.key,control);
+  }else s.partialDumps=true;
+ }
+ return paths;
+}
 std::unique_ptr<Scan> scan(const std::wstring& windows){
  auto s=std::make_unique<Scan>();s->windows=windows;const bool local=lower(windows)==lower(ownWindows());const auto store=driverStore(windows);
  const auto info=[&](const std::wstring& name)->const DriverInfo&{const auto key=lower(name);auto it=s->drivers.find(key);if(it==s->drivers.end())it=s->drivers.emplace(key,readDriver(windows,name,store)).first;return it->second;};
  const auto microsoft=[&](const std::wstring& name){const auto& d=info(name);return d.found&&!d.company.empty()?d.company.find(L"Microsoft")!=std::wstring::npos:windowsDriver(name);};
- for(const auto& place:dumpFiles(windows)){
-  std::wstring error;const auto d=readDump(place.path,&error);++s->files;
-  if(!error.empty()){++s->denied;continue;}
+ std::vector<Logged> logged;readEvents(*s,local,logged);
+ const auto paths=configured(*s,local);s->pathIssue=s->partialDumps;
+ auto places=dumpFiles(windows,paths.mini,&s->partialDumps);
+ const auto add=[&](const std::wstring& path){
+  if(path.empty())return;
+  const auto attr=GetFileAttributesW(path.c_str());const auto error=GetLastError();
+  if(attr!=INVALID_FILE_ATTRIBUTES||(error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PATH_NOT_FOUND))
+   places.push_back({path,lower(path).find(L"\\livekernelreports\\")!=std::wstring::npos});
+ };
+ add(paths.dump);add(windows+L"\\MEMORY.DMP");
+ for(auto& event:logged)if(!event.dump.empty()){
+  auto path=resolvePath(event.dump,windows,local,paths.original);
+  if(path.empty()||path.size()<5||lower(path.substr(path.size()-4))!=L".dmp"){
+   event.problem=L"The recorded dump location could not be mapped safely.";continue;
+  }
+  event.dump=path;add(path);
+ }
+ std::map<std::wstring,std::wstring> inspected;
+ for(const auto& place:places){
+  const auto key=lower(place.path);
+  if(inspected.count(key))continue;
+  auto& error=inspected[key];const auto d=readDump(place.path,&error);++s->files;
+  if(!d.valid||(!place.live&&!d.code)){
+   if(error.empty())error=d.problem.empty()?L"No stop code in the dump.":d.problem;
+   s->issues.push_back(place.path.substr(place.path.find_last_of(L"\\/")+1)+L" — "+error);continue;
+  }
   auto c=fromDump(d,place.path,place.live,microsoft);
-  if(!d.valid||!c.time){WIN32_FILE_ATTRIBUTE_DATA a{};if(GetFileAttributesExW(place.path.c_str(),GetFileExInfoStandard,&a))c.time=ticks(a.ftLastWriteTime);}
+  if(!c.time){WIN32_FILE_ATTRIBUTE_DATA a{};if(GetFileAttributesExW(place.path.c_str(),GetFileExInfoStandard,&a))c.time=ticks(a.ftLastWriteTime);}
   for(const auto& m:c.modules)info(m.name);
   s->crashes.push_back(std::move(c));
  }
- std::vector<Logged> logged;readEvents(*s,local,logged);merge(s->crashes,logged);
+ for(auto& event:logged)if(!event.dump.empty()&&event.problem.empty()){
+  const auto it=inspected.find(lower(event.dump));
+  event.problem=it==inspected.end()?openProblem(ERROR_FILE_NOT_FOUND):it->second;
+ }
+ s->restarts=merge(s->crashes,logged);
  s->found=patterns(s->crashes,[&](const std::wstring& name){return info(name).installed;});
+ const auto warning=eventWarning(s->eventsRead,s->eventError,s->limited);
+ if(!warning.empty())s->issues.insert(s->issues.begin(),warning);
+ if(s->partialDumps)s->issues.push_back(L"Some dump locations could not be checked.");
+ if(!s->issues.empty()){
+  if(s->crashes.empty())s->found.front()=L"No blue screens confirmed in the available evidence.";
+  s->found.insert(s->found.begin()+1,s->issues.begin(),s->issues.end());
+ }
  return s;
 }
 // Other Windows installations on this PC's drives (WinPE: the one that no longer starts).
@@ -121,7 +241,7 @@ std::vector<std::wstring> installs(){
 std::wstring askedWindows(){int n=0;std::wstring out;if(auto** args=CommandLineToArgvW(GetCommandLineW(),&n)){if(n==3&&!_wcsicmp(args[1],L"--windows"))out=args[2];LocalFree(args);}
  while(!out.empty()&&(out.back()==L'\\'||out.back()==L'/'))out.pop_back();return out;}
 struct App {
- HWND window=nullptr,heading=nullptr,subtitle=nullptr,windowsBox=nullptr,rescan=nullptr,summary=nullptr,banner=nullptr,crashTitle=nullptr,crashes=nullptr,driverTitle=nullptr,drivers=nullptr,detail=nullptr,suggested=nullptr,save=nullptr,copy=nullptr,status=nullptr,close=nullptr;
+ HWND window=nullptr,heading=nullptr,subtitle=nullptr,windowsBox=nullptr,rescan=nullptr,summary=nullptr,banner=nullptr,crashTitle=nullptr,crashes=nullptr,driverTitle=nullptr,drivers=nullptr,detail=nullptr,scanDetails=nullptr,related=nullptr,suggested=nullptr,save=nullptr,copy=nullptr,status=nullptr,close=nullptr;
  HIMAGELIST rows=nullptr;std::vector<std::wstring> places;std::unique_ptr<Scan> scan;bool busy=false,preview=false;std::size_t current=0;
  std::vector<std::size_t> driverRows; // the selected crash's modules: stack ones first, in stack order, then by name
  std::wstring message;ULONGLONG messageUntil=0;std::uint64_t dumpRoute=0;
@@ -137,31 +257,56 @@ std::wstring causeText(const Crash& c){return c.cause.driver.empty()?std::wstrin
 
 void drawSummary(HDC dc,RECT area){
  HBRUSH ground=CreateSolidBrush(ui::ground);FillRect(dc,&area,ground);DeleteObject(ground);
- std::size_t live=0,logOnly=0;std::uint64_t last=0;std::map<std::wstring,std::size_t> named;
- if(app.scan)for(const auto& c:app.scan->crashes){if(c.source==Source::Live){++live;continue;}if(c.source==Source::LogOnly)++logOnly;last=std::max(last,c.time);if(c.cause.confidence>=Confidence::Medium)++named[c.cause.driver];}
- std::wstring top=L"—";std::size_t most=0;for(const auto& [n,k]:named)if(k>most){most=k;top=n;}
+ std::size_t logOnly=0;
+ if(app.scan)for(const auto& c:app.scan->crashes)if(c.source==Source::LogOnly)++logOnly;
  const auto blue=blueScreens();
  struct Cell {wchar_t glyph;std::wstring value,label;int tone;};
  const Cell cells[]={{0xE7BA,app.busy?L"…":std::to_wstring(blue),blue==1?L"blue screen":L"blue screens",blue?3:1},
-  {0xE787,last?when(last).substr(0,10):L"—",L"most recent blue screen",0},
-  {0xE90F,top,most>1?L"named in "+std::to_wstring(most)+L" blue screens":L"driver named most",most>1?3:0},
-  {0xE946,std::to_wstring(live)+L" / "+std::to_wstring(logOnly),L"live reports / log only",0}};
+  {0xE787,std::to_wstring(blue-logOnly),L"with dump",0},
+  {0xE90F,std::to_wstring(logOnly),L"event log only",0},
+  {0xE946,app.scan&&app.scan->eventsRead?std::to_wstring(app.scan->restarts):L"—",L"unexpected restarts",0}};
  const int count=4,gap=ui::d(8),width=std::max(1,(static_cast<int>(area.right-area.left)-gap*(count-1))/count);
  for(int i=0;i<count;++i){const auto& c=cells[i];RECT t{area.left+i*(width+gap),area.top,i==count-1?area.right:area.left+i*(width+gap)+width,area.bottom};ui::roundRect(dc,t,ui::d(8),ui::white,ui::hairline());
-  COLORREF tint,strong;ui::tone(c.tone,tint,strong);RECT disc{t.left+ui::d(10),t.top+ui::d(10),t.left+ui::d(42),t.top+ui::d(42)};ui::roundRect(dc,disc,ui::d(16),c.tone?tint:ui::tintSoft(),CLR_NONE);ui::glyph(dc,disc,c.glyph,c.tone?strong:ui::muted,14);
+  COLORREF tint,strong;ui::tone(c.tone,tint,strong);const int size=width<ui::d(200)?22:32;RECT disc{t.left+ui::d(10),t.top+ui::d(6),t.left+ui::d(10+size),t.top+ui::d(6+size)};ui::roundRect(dc,disc,ui::d(16),c.tone?tint:ui::tintSoft(),CLR_NONE);ui::glyph(dc,disc,c.glyph,c.tone?strong:ui::muted,14);
   words(dc,c.value,RECT{disc.right+ui::d(9),t.top+ui::d(7),t.right-ui::d(8),t.top+ui::d(28)},ui::strong,c.tone==3?strong:ui::ink,DT_LEFT|DT_BOTTOM);
-  words(dc,c.label,RECT{disc.right+ui::d(9),t.top+ui::d(28),t.right-ui::d(8),t.bottom-ui::d(6)},ui::captionFont,ui::muted,DT_LEFT|DT_TOP);}
+  words(dc,c.label,RECT{width<ui::d(200)?t.left+ui::d(8):disc.right+ui::d(9),t.top+ui::d(28),t.right-ui::d(8),t.bottom-ui::d(6)},ui::captionFont,ui::muted,DT_LEFT|DT_TOP);}
 }
 void drawBanner(HDC dc,RECT area){
- const auto blue=blueScreens();const int level=app.busy||!app.scan?0:blue==0?1:blue==1?2:3;
+ const auto blue=blueScreens();const int level=app.busy||!app.scan?0:(!app.scan->issues.empty()||app.scan->dumpMode==0)?2:blue==0?1:blue==1?2:3;
  std::wstring headline=app.busy?L"Reading crash dumps and the event log…":app.scan?app.scan->found.front():L"";std::wstring rest;
  if(app.scan&&!app.busy){for(std::size_t i=1;i<app.scan->found.size();++i)rest+=(rest.empty()?L"":L" ")+app.scan->found[i];
   if(app.scan->restarts)rest+=(rest.empty()?L"":L" ")+std::to_wstring(app.scan->restarts)+(app.scan->restarts==1?L" restart":L" restarts")+L" without a clean shutdown and no stop code.";
-  if(rest.empty())rest=blue?L"Select a crash to see what it means and what to try.":L"Nothing to fix here; if the PC still freezes or restarts, check WayLate and Drive Health.";}
+  if(!app.scan->issues.empty())rest=app.scan->issues.front()+L"  Select Scan details below.";
+  else if(app.scan->dumpMode==0)rest=L"Crash dumps are disabled. Select Dumps off below to review the settings.";
+  else if(rest.empty()&&!blue)rest=L"Select the dump setting below to check what Windows can save at the next blue screen.";
+  if(rest.empty())rest=L"Select a crash to see what it means and what to try.";}
  ui::banner(dc,area,level,headline,ui::ground,ui::d(30));
  words(dc,rest,RECT{area.left+ui::d(50),area.top+ui::d(28),area.right-ui::d(12),area.bottom-ui::d(6)},ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
 }
 void layout();
+// Use Home's checked window handoff. Only send the selection to the verified WayFix image.
+void reviewDumps(HWND owner,const std::wstring& target){
+ const auto args=L"--fix "+std::to_wstring(crash_dump::fixId);
+ std::vector<secure_launch::Pin> held;std::wstring image;
+ if(HWND open=FindWindowW(L"WaymarkWindowsFixes",nullptr);open&&checked_tools::pin(checked_tools::root(),target,held,image)){
+  DWORD pid=0;GetWindowThreadProcessId(open,&pid);
+  HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+  if(process){
+   wchar_t path[32768]{};DWORD length=32768;
+   const bool same=QueryFullProcessImageNameW(process,0,path,&length)&&!_wcsicmp(path,target.c_str());
+   CloseHandle(process);
+   if(same){
+    COPYDATASTRUCT copy{0x57465831,DWORD((args.size()+1)*sizeof(wchar_t)),const_cast<wchar_t*>(args.c_str())};
+    DWORD_PTR selected=0;
+    if(!SendMessageTimeoutW(open,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&copy),SMTO_ABORTIFHUNG,2000,&selected)||!selected)
+     ui::notify(owner,L"WayBSOD",L"WayFix could not select the repair",L"Choose Crash Dump Setup in WayFix when it is ready.",TD_WARNING_ICON);
+    if(IsIconic(open))ShowWindow(open,SW_RESTORE);
+    SetForegroundWindow(open);return;
+   }
+  }
+ }
+ tool_links::open(owner,target,args,L"WayFix");
+}
 void setLabel(HWND w,const std::wstring& value);
 const home::Tool* suggestedRoute(const std::wstring& name){
  for(const auto& tool:home::tools)if(name==tool.name)return &tool;
@@ -203,7 +348,10 @@ std::wstring suggestionMarkup(const std::wstring& name){
 }
 void refreshSuggestion(){
  std::wstring text;
- if(const auto* c=selected()){
+ const auto* current=selected();
+ const bool related=current&&!current->related.empty();
+ ShowWindow(app.related,related?SW_SHOWNA:SW_HIDE);
+ if(const auto* c=current;c&&!related){
   const auto name=tipName(recommendation(*c));
   const auto markup=suggestionMarkup(name);
   if(markup!=name)text=L"Open "+markup;
@@ -213,7 +361,8 @@ void refreshSuggestion(){
  }
  const bool shown=(GetWindowLongPtrW(app.suggested,GWL_STYLE)&WS_VISIBLE)!=0;
  setLabel(app.suggested,text);
- if(shown!=!text.empty()){ShowWindow(app.suggested,text.empty()?SW_HIDE:SW_SHOWNA);layout();}
+ if(shown!=!text.empty())ShowWindow(app.suggested,text.empty()?SW_HIDE:SW_SHOWNA);
+ layout();
 }
 void drawDetail(HDC dc,RECT area){
  HBRUSH back=CreateSolidBrush(ui::white);FillRect(dc,&area,back);DeleteObject(back);
@@ -223,14 +372,27 @@ void drawDetail(HDC dc,RECT area){
   if(text.empty()||top>=area.bottom)return;RECT row{area.left+indent,top,area.right,std::min(area.bottom,static_cast<LONG>(top+ui::d(16*lines)))};
   SelectObject(dc,ui::captionFont);SetTextColor(dc,colour);RECT want=row;DrawTextW(dc,text.c_str(),-1,&want,DT_LEFT|DT_WORDBREAK|DT_CALCRECT|DT_NOPREFIX);
   DrawTextW(dc,text.c_str(),-1,&row,DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS|DT_NOPREFIX);top=std::min(want.bottom,row.bottom)+ui::d(5);};
- if(!c){title(L"Crash details",ui::section,ui::ink);para(app.busy?L"Reading…":app.scan&&app.scan->crashes.empty()?L"No crash dumps or blue-screen events on this Windows.":L"Select a crash in the list.",3,ui::muted,0);SelectObject(dc,old);return;}
+ if(!c){title(L"Crash details",ui::section,ui::ink);para(app.busy?L"Reading…":app.scan&&app.scan->crashes.empty()?L"No crashes confirmed in the available evidence.":L"Select a crash in the list.",3,ui::muted,0);SelectObject(dc,old);return;}
  const auto* k=lookup(c->code);
  words(dc,hex(c->code,c->code>0xFF?0:2),RECT{area.left,top,area.right,top+ui::d(24)},ui::captionFont,ui::muted,DT_RIGHT|DT_VCENTER);
  {RECT row{area.left,top,area.right-ui::d(56),top+ui::d(24)};words(dc,k?k->name:L"Unknown stop code",row,ui::section,ui::ink,DT_LEFT|DT_VCENTER);top=row.bottom+ui::d(2);}
  para(when(c->time)+L" · "+sourceName(c->source),1,ui::muted,0);
+ if(c->source==Source::LogOnly){
+  para(c->problem.empty()?c->cause.why:c->problem,3,ui::ink,0);
+  title(L"Driver could not be determined",ui::strong,ui::ink);
+  para(L"Next step   Review crash dump settings so the next crash can be investigated.",3,ui::ink,0);
+  top+=ui::d(6);
+  para(k?k->plain:L"",4,ui::muted,0);
+  SelectObject(dc,old);return;
+ }
  para(k?k->plain:L"No plain explanation for this code yet; search the code name on Microsoft Learn.",4,ui::ink,0);top+=ui::d(4);
  {RECT row{area.left,top,area.right,top+ui::d(24)};const auto chip=ui::chip(dc,row,std::wstring(confidenceName(c->cause.confidence))+(c->cause.confidence>Confidence::None?L" confidence":L""),confidenceTone(c->cause.confidence),false,true);
-  words(dc,L"Likely driver  "+causeText(*c),RECT{row.left,row.top,(chip.right>chip.left?chip.left:row.right)-ui::d(6),row.bottom},ui::strong,ui::ink,DT_LEFT|DT_VCENTER);top=row.bottom+ui::d(3);}
+  row.right=(chip.right>chip.left?chip.left:row.right)-ui::d(6);
+  auto label=datedDriver(*c);
+  if(ui::textPx(app.detail,ui::strong,(L"Likely driver  "+label).c_str())<=row.right-row.left)label=L"Likely driver  "+label;
+  else if(ui::textPx(app.detail,ui::strong,label.c_str())>row.right-row.left&&!c->cause.driver.empty())
+   label=when(c->time).substr(0,10)+L" · "+c->cause.driver;
+  words(dc,label,row,ui::strong,ui::ink,DT_LEFT|DT_VCENTER);top=row.bottom+ui::d(3);}
  if(const auto* known=knowledge::driver(c->cause.driver))para(known->meaning,1,ui::muted,0);
  if(const auto* d=c->cause.driver.empty()?nullptr:infoOf(c->cause.driver);d&&d->found)para((d->company.empty()?std::wstring(L"Unknown publisher"):d->company)+(d->version.empty()?L"":L" · version "+d->version)+(d->installed?L" · installed "+when(d->installed).substr(0,10):L""),1,ui::muted,0);
  para(c->cause.why,3,ui::muted,0);top+=ui::d(4);
@@ -282,7 +444,10 @@ void status(){
  if(!app.message.empty()&&GetTickCount64()<app.messageUntil)s=app.message;
  else if(app.busy)s=L"Reading "+(app.places.empty()?ownWindows():app.places[static_cast<std::size_t>(std::max<LRESULT>(0,SendMessageW(app.windowsBox,CB_GETCURSEL,0,0)))])+L"…";
  else if(app.scan){s=std::to_wstring(app.scan->files)+(app.scan->files==1?L" dump file":L" dump files")+L" in "+app.scan->windows+(app.scan->eventsRead?std::wstring(L" · System event log read"):L" · event log not available (error "+std::to_wstring(app.scan->eventError)+L")");
-  if(app.scan->denied)s+=L" · "+std::to_wstring(app.scan->denied)+L" could not be opened: run WayBSOD as administrator";}
+ }
+ const bool scanned=app.scan&&!app.busy;
+ if(scanned)setLabel(app.scanDetails,app.scan->issues.empty()?dumpSetting(app.scan->dumpMode):L"Scan details");
+ ShowWindow(app.scanDetails,scanned?SW_SHOWNA:SW_HIDE);
  setLabel(app.status,s);
 }
 void showDrivers(){
@@ -292,25 +457,33 @@ void showDrivers(){
   std::sort(rest.begin(),rest.end(),[&](std::size_t a,std::size_t b){return _wcsicmp(c->modules[a].name.c_str(),c->modules[b].name.c_str())<0;});app.driverRows.insert(app.driverRows.end(),rest.begin(),rest.end());}
  ListView_SetItemCountEx(app.drivers,static_cast<int>(app.driverRows.size()),0);InvalidateRect(app.drivers,nullptr,FALSE);
  setLabel(app.driverTitle,c?(c->modules.empty()?L"Drivers: none in this record":L"Drivers loaded at the crash ("+std::to_wstring(c->modules.size())+L")"):L"Drivers");
- setLabel(app.detail,c?shortCode(c->code)+L". Likely driver "+causeText(*c)+L". "+(lookup(c->code)?lookup(c->code)->plain:L""):L"");InvalidateRect(app.detail,nullptr,FALSE);refreshSuggestion();
+ setLabel(app.detail,c?shortCode(c->code)+L". Likely driver "+datedDriver(*c)+L". "+(lookup(c->code)?lookup(c->code)->plain:L""):L"");InvalidateRect(app.detail,nullptr,FALSE);refreshSuggestion();
 }
 void refresh(){
  const auto count=app.scan?static_cast<int>(app.scan->crashes.size()):0;ListView_SetItemCountEx(app.crashes,count,0);
  if(count){ListView_SetItemState(app.crashes,-1,0,LVIS_SELECTED|LVIS_FOCUSED);const int pick=static_cast<int>(std::min<std::size_t>(app.current,static_cast<std::size_t>(count-1)));ListView_SetItemState(app.crashes,pick,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);}
- setLabel(app.crashTitle,app.scan?L"Crashes, newest first ("+std::to_wstring(count)+L")":L"Crashes");
+ const auto live=static_cast<std::size_t>(count)-blueScreens();
+ setLabel(app.crashTitle,L"Newest first"+(live?L"   ·   Live kernel reports  "+std::to_wstring(live):std::wstring{}));
  setLabel(app.banner,app.scan&&!app.busy?app.scan->found.front():L"Reading");
  EnableWindow(app.save,app.scan&&!app.busy);std::size_t copyable=0;if(app.scan)for(const auto& c:app.scan->crashes)copyable+=c.source!=Source::LogOnly;
  EnableWindow(app.copy,app.scan&&!app.busy&&copyable&&!bench_log::lastFolder().empty());EnableWindow(app.rescan,!app.busy);
  showDrivers();for(HWND w:{app.summary,app.banner,app.crashes})InvalidateRect(w,nullptr,FALSE);status();
 }
 #ifdef WAYBSOD_PREVIEW
-bool knowledgePreview=false;
+bool knowledgePreview=false,evidencePreview=false;
 #endif
 void startScan(){
 #ifdef WAYBSOD_PREVIEW
+ if(evidencePreview){
+  app.scan=std::make_unique<Scan>();app.scan->windows=app.places.front();app.scan->eventsRead=true;app.scan->files=1;app.scan->dumpMode=7;
+  Crash old;old.code=0x18B;old.time=134415973800000000ull;old.cause={L"sample.sys",Confidence::Medium,L"Named in this older dump."};
+  app.scan->crashes.push_back(old);
+  merge(app.scan->crashes,{{old.time+1158*Minute,0xEF,{},L"",41,312},{old.time+1159*Minute,0xEF,{},L"",1001,315}});
+  app.scan->found=patterns(app.scan->crashes,{});refresh();return;
+ }
  if(knowledgePreview){
   app.scan=std::make_unique<Scan>();app.scan->found.push_back(L"Synthetic crash record");app.scan->eventsRead=true;
-  Crash c;c.code=0x154;c.source=Source::LogOnly;c.cause={L"stornvme.sys",Confidence::Medium,L"Driver named in the preview record."};
+  Crash c;c.code=0x154;c.source=Source::Dump;c.cause={L"stornvme.sys",Confidence::Medium,L"Driver named in the preview record."};
   FILETIME now{};GetSystemTimeAsFileTime(&now);c.time=ticks(now);
   app.scan->crashes.push_back(std::move(c));refresh();return;
  }
@@ -350,14 +523,19 @@ void layout(){
  ShowWindow(app.subtitle,ui::d(subtitleRight-164)>=need.cx?SW_SHOWNA:SW_HIDE);ui::place(app.subtitle,164,10,std::max(1,subtitleRight-164),30);
  ui::place(app.summary,pad,48,w-2*pad,52);ui::place(app.banner,pad,108,w-2*pad,56);
  const int bar=h-58,top=174,bottom=bar-10;ui::actionBar(app.window,bar);ui::place(app.save,pad,h-45,112,32);ui::place(app.copy,pad+120,h-45,112,32);ui::place(app.close,w-pad-90,h-45,90,32);
- ui::place(app.status,pad+244,h-45,std::max(1,w-pad-100-(pad+244)),32);
- const int rail=wide?std::min(400,w*34/100):0,cardW=wide?w-2*pad-rail-10:w-2*pad,cardH=wide?bottom-top:std::max(220,(bottom-top-10)*58/100);
+ ui::place(app.scanDetails,pad+244,h-45,156,32);
+ ui::place(app.status,pad+408,h-46,std::max(1,w-pad-100-(pad+408)),40);
+ const bool compact=!wide&&bottom-top<460&&(!selected()||selected()->modules.empty());
+ ShowWindow(app.drivers,compact?SW_HIDE:SW_SHOWNA);ShowWindow(app.driverTitle,compact?SW_HIDE:SW_SHOWNA);
+ const int rail=wide?std::min(400,w*34/100):0,cardW=wide?w-2*pad-rail-10:w-2*pad,cardH=wide?bottom-top:compact?124:std::max(220,(bottom-top-10)*58/100);
  ui::clearCards(app.window);ui::card(app.window,pad,top,cardW,cardH);
- const int crashH=std::max(90,(cardH-64)*45/100);
+ const int crashH=compact?cardH-40:std::max(90,(cardH-64)*45/100);
  ui::place(app.crashTitle,pad+14,top+8,cardW-28,22);ui::place(app.crashes,pad+8,top+32,cardW-16,crashH);
  ui::place(app.driverTitle,pad+14,top+40+crashH,cardW-28,22);ui::place(app.drivers,pad+8,top+64+crashH,cardW-16,std::max(1,cardH-72-crashH));
- const int rx=wide?w-pad-rail:pad,ry=wide?top:top+cardH+10,rw=wide?rail:w-2*pad,rh=wide?bottom-top:bottom-(top+cardH+10);ui::card(app.window,rx,ry,rw,rh);const bool suggested=(GetWindowLongPtrW(app.suggested,GWL_STYLE)&WS_VISIBLE)!=0;
- ui::place(app.detail,rx+14,ry+12,rw-28,std::max(1,rh-(suggested?48:24)));
+ const int rx=wide?w-pad-rail:pad,ry=wide?top:top+cardH+10,rw=wide?rail:w-2*pad,rh=wide?bottom-top:bottom-(top+cardH+10);ui::card(app.window,rx,ry,rw,rh);const bool suggested=((GetWindowLongPtrW(app.suggested,GWL_STYLE)|GetWindowLongPtrW(app.related,GWL_STYLE))&WS_VISIBLE)!=0;
+ const int inset=compact?8:12;
+ ui::place(app.detail,rx+14,ry+inset,rw-28,std::max(1,rh-(suggested?50:2*inset)));
+ ui::place(app.related,rx+14,ry+rh-36,174,30);
  ui::place(app.suggested,rx+14,ry+rh-30,rw-28,22);
  const auto fit=[](HWND list,std::initializer_list<int> fixed,int width){const int room=width-16-MulDiv(ui::scrollbarWidth(list),96,static_cast<int>(ui::dpi))-6;int used=0;for(int i:fixed)used+=i;int col=0;
   ListView_SetColumnWidth(list,col++,ui::d(std::max(140,room-used)));for(int i:fixed)ListView_SetColumnWidth(list,col++,ui::d(i));};
@@ -379,7 +557,11 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
  case WM_CREATE:{app.window=w;SetPropW(w,L"WaymarkCanvas",(HANDLE)1);ui::init(w);ui::surface(w);ui::symbolSize(ui::brandControl,28);
   app.heading=ui::canvasText(w,L"WayBSOD",idHeading,ui::section);app.subtitle=ui::canvasText(w,Subtitle,idSubtitle,nullptr,SS_CENTERIMAGE|SS_ENDELLIPSIS);ui::secondary(app.subtitle);
   app.windowsBox=CreateWindowExW(0,WC_COMBOBOXW,L"Windows to read",WS_CHILD|WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,0,0,1,1,w,(HMENU)(INT_PTR)idWindows,nullptr,nullptr);SendMessageW(app.windowsBox,WM_SETFONT,(WPARAM)ui::body,FALSE);
-  app.places=installs();if(const auto asked=askedWindows();!asked.empty()){app.places.erase(std::remove_if(app.places.begin(),app.places.end(),[&](const std::wstring& p){return lower(p)==lower(asked);}),app.places.end());app.places.insert(app.places.begin(),asked);}
+#ifdef WAYBSOD_PREVIEW
+  if(evidencePreview||knowledgePreview)app.places={L"C:\\Windows"};else
+#endif
+  app.places=installs();
+  if(const auto asked=askedWindows();!asked.empty()){app.places.erase(std::remove_if(app.places.begin(),app.places.end(),[&](const std::wstring& p){return lower(p)==lower(asked);}),app.places.end());app.places.insert(app.places.begin(),asked);}
   for(const auto& p:app.places)SendMessageW(app.windowsBox,CB_ADDSTRING,0,(LPARAM)p.c_str());SendMessageW(app.windowsBox,CB_SETCURSEL,0,0);ui::dropdown(app.windowsBox);SendMessageW(app.windowsBox,CB_SETITEMHEIGHT,WPARAM(-1),ui::d(22));
   app.rescan=ui::button(w,L"Read again",idRescan,true);
   for(auto [slot,id]:{std::pair<HWND*,int>{&app.summary,idSummary},{&app.banner,idBanner},{&app.detail,idDetail}})*slot=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,w,(HMENU)(INT_PTR)id,nullptr,nullptr);
@@ -388,7 +570,9 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   app.crashes=makeList(w,idCrashes,L"Crashes",{L"When",L"Stop code",L"Likely driver",L"Confidence",L"Source"});
   app.drivers=makeList(w,idDrivers,L"Drivers",{L"Driver",L"Publisher",L"Version",L"Installed",L"On the stack"});
   app.save=ui::button(w,L"Save report",idSave);app.copy=ui::button(w,L"Copy dumps",idCopy);app.close=ui::button(w,L"Close",idClose);
-  app.status=ui::text(w,L"",idStatus,ui::captionFont,SS_CENTERIMAGE|SS_ENDELLIPSIS);ui::secondary(app.status);
+  app.related=ui::button(w,L"View related events",idRelated);SetPropW(app.related,L"WaymarkLink",(HANDLE)1);ShowWindow(app.related,SW_HIDE);
+  app.scanDetails=ui::button(w,L"Scan details",idScanDetails);SetPropW(app.scanDetails,L"WaymarkLink",(HANDLE)1);ShowWindow(app.scanDetails,SW_HIDE);
+  app.status=ui::text(w,L"",idStatus,ui::captionFont,SS_LEFT|SS_NOPREFIX);ui::secondary(app.status);
   app.suggested=CreateWindowExW(0,WC_LINK,L"",WS_CHILD|WS_TABSTOP|LWS_TRANSPARENT,0,0,1,1,w,(HMENU)(INT_PTR)idSuggested,nullptr,nullptr);
   SendMessageW(app.suggested,WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),FALSE);
   SetTimer(w,1,1000,nullptr);layout();startScan();return 0;}
@@ -455,6 +639,25 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   const int id=LOWORD(a);
   if(id==idWindows&&HIWORD(a)==CBN_SELCHANGE){startScan();return 0;}
   if(HIWORD(a)!=BN_CLICKED)return 0;
+  if(id==idRelated){
+   if(const auto* c=selected())ui::notify(w,L"WayBSOD",L"Related System events",c->related.c_str(),TD_INFORMATION_ICON);
+   return 0;
+  }
+  if(id==idScanDetails&&app.scan){
+   const auto& assessment=app.scan->readiness;
+   std::wstring details=(assessment.setting.empty()?dumpReadiness(app.scan->dumpMode,app.scan->pathIssue):assessment.details())+L"\r\n\r\n"+app.scan->windows+L"\r\n"+std::to_wstring(app.scan->files)+(app.scan->files==1?L" dump file":L" dump files")+(app.scan->eventsRead?L" · System event log read":L" · Event log unavailable")+L"\r\n";for(const auto& line:app.scan->issues)details+=line+L"\r\n";
+   const auto target=tool_links::path(L"Support",L"WaymarkWayFix.exe");
+   if(assessment.repair){
+    details+=L"\r\nThe next blue screen may leave no driver information. In Startup and Recovery, choose Small memory dump.";
+    if(app.scan->offline)details+=L" Confirm the same Windows installation in WayFix.";
+    if(app.scan->offline==job_findings::detail::winPE()&&GetFileAttributesW(target.c_str())!=INVALID_FILE_ATTRIBUTES){
+     if(ui::ask(w,L"WayBSOD",L"Crash dump readiness",details.c_str(),L"",{201,L"&Review in WayFix"},L"Close")==201)
+      reviewDumps(w,target);
+     return 0;
+    }
+   }
+   ui::notify(w,L"WayBSOD",L"Crash dump readiness",details.c_str(),app.scan->issues.empty()?TD_INFORMATION_ICON:TD_WARNING_ICON);return 0;
+  }
   if(id==idRescan)startScan();else if(id==idSave)saveReport();else if(id==idCopy)copyDumps();else if(id==idClose)SendMessageW(w,WM_CLOSE,0,0);
   return 0;}
  case WM_TIMER:status();return 0;
@@ -468,6 +671,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR command,int){
  ui::awareness();INITCOMMONCONTROLSEX common{sizeof(common),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES|ICC_LINK_CLASS};InitCommonControlsEx(&common);
 #ifdef WAYBSOD_PREVIEW
  app.preview=true;
+#ifdef WAYBSOD_FIXTURE
+ evidencePreview=true;
+#else
+ evidencePreview=wcsstr(GetCommandLineW(),L"--fixture-feedback")!=nullptr;
+#endif
  knowledgePreview=command&&!wcscmp(command,L"--fixture-knowledge");
 #else
  (void)command;

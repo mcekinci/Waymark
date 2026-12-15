@@ -1,6 +1,12 @@
 #include "publisher_identity.hpp"
 #include "build_version.hpp"
 #include <windows.h>
+#ifdef WAYMARK_PE_STARTER
+STRINGTABLE
+BEGIN
+ 4901 "pe"
+END
+#endif
 #ifndef WAYMARK_APP_NAME
 #define WAYMARK_APP_NAME "Waymark"
 #endif

@@ -172,6 +172,15 @@ int main(){
  WritePrivateProfileStringW(L"Findings",L"Job",jobA.c_str(),ini.c_str());
  check(keyId(L"a")==keyId(L"a")&&detail::hexId(keyId(L"a"))&&keyId(L"a")!=keyId(L"b"),"key ids are stable and distinct");
  scratchRoot=root;
+ {
+  static std::wstring received;
+  const auto original=recorder;
+  recorder=[](Finding& f){received=f.id;return Saved::Invalid;};
+  const std::wstring pattern=L"Windows Update recorded failures|12345";
+  recordForJob(jobA,L"WayLog",L"event-pattern",L"warning",L"2 entries",L"Update failed",pattern);
+  check(received==keyId(jobA+L"|WayLog|event-pattern|"+pattern),"WayLog return link matches the recorded finding");
+  recorder=original;
+ }
  recorder=[](Finding& x){return Store(scratchRoot).save(x);};
  check(record(L"Drive Health",L"disk-health",L"problem",L"Replace",L"Disk 0: Replace.",L"disk0|2")==Saved::Stored,"keyed record stored");
  check(record(L"Drive Health",L"disk-health",L"problem",L"Replace",L"Disk 0: Replace.",L"disk0|2")==Saved::Duplicate,"same key saved once");

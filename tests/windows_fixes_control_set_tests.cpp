@@ -12,6 +12,19 @@ int main(){
  fake::keys()[hive+L"\\ControlSet001"];
  fake::keys()[hive+L"\\ControlSet002"];
  CHECK(offline::open(windows)==0);
+ const auto target=offline::map(crashKey);
+ fake::keys()[target][L"CrashDumpEnabled"]=dwordVal(0);
+ auto dump=*findP(kCrashDumpFix);dump.steps=scan(dump.id,&dump.scanNotice);
+ CHECK(offered(dump,true)&&dump.steps.size()==2&&has(dump.scanNotice,L"D:\\Windows\\Minidump")&&has(dump.scanNotice,L"until Waymark PE restarts"));
+ auto dumpRun=newRunFor();dumpRun->pe=true;dumpRun->hiveIdentity=offline::currentIdentity();
+ const auto mountedSelect=L"HKLM\\"+offline::state().systemMount+L"\\Select";
+ fake::keys()[mountedSelect][L"Current"]=dwordVal(2);CHECK(!matchesReview(dump)&&scan(dump.id).empty());
+ fake::keys()[mountedSelect][L"Current"]=dwordVal(1);
+ {Saver sv{dumpRun,store};std::vector<journal::Entry> changes;CHECK(run(dump,changes,0,&sv).ok);}
+ CHECK(dumpRun->changes.size()==2&&has(dumpRun->changes.front()->target,L"ControlSet001"));
+ CHECK(fake::keys()[target][L"MinidumpDir"].bytes==szVal(crash_dump::standard).bytes);
+ dumpRun->hiveIdentity+=L"wrong";CHECK(entriesFor(dumpRun,store).empty());dumpRun->hiveIdentity=offline::currentIdentity();
+ store.clear();
  auto runRecord=newRunFor();runRecord->pe=true;runRecord->hiveIdentity=offline::currentIdentity();
  fake::keys()[offline::map(key)][L"v"]=fake::dword(1);
  Fix fix{9107,L"Offline test",L"",{{StepKind::RegistrySet,key,L"v",0}}};
@@ -31,6 +44,12 @@ int main(){
  const auto first=root+L"\\ControlSet001\\Fixture",second=root+L"\\ControlSet002\\Fixture";
  fake::keys()[first][L"v"]=fake::dword(0);
  fake::keys()[second][L"v"]=fake::dword(7);
+ CHECK(!matchesReview(dump));
+ auto& restoredCC=fake::keys()[root+L"\\ControlSet001\\Control\\CrashControl"];
+ restoredCC=fake::keys()[target];
+ auto dumpUndo=entriesFor(dumpRun,store);
+ CHECK(dumpUndo.size()==2&&!undoAll(dumpUndo)&&!restoredCC.count(L"MinidumpDir")&&restoredCC[L"CrashDumpEnabled"].bytes==dwordVal(0).bytes);
+ store.clear();CHECK(store.save(runRecord));
  auto legacy=newRunFor();legacy->pe=true;legacy->hiveIdentity=runRecord->hiveIdentity;
  auto old=std::make_shared<Change>(*runRecord->changes[0]);old->target=key;
  legacy->changes.push_back(old);CHECK(store.save(legacy));
@@ -48,6 +67,7 @@ int main(){
  // A valid Current value can still point at a control set that has disappeared.
  fake::keys()[select][L"Current"]=fake::dword(3);
  CHECK(offline::open(windows)==0);
+ CHECK(!offered(dump,true)&&scan(dump.id).empty());
  const auto missing=L"HKLM\\"+offline::state().systemMount+L"\\ControlSet003\\Fixture";
  std::vector<journal::Entry> refused;
  CHECK(!run(fix,refused).ok&&refused.empty()&&!fake::keys().count(missing));

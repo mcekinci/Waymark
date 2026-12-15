@@ -31,6 +31,21 @@ inline std::wstring statusLetters(unsigned flags){
  }
  return result;
 }
+inline std::wstring statusKey(unsigned flags){
+ constexpr const wchar_t* meanings[]={L"S · Suspended",L"U · Unsigned",L"A · Needs attention",L"O · Out of date",L"E · Exited"};
+ std::wstring result;
+ for(unsigned i=0;i<5;++i)if(flags&(1u<<i)){
+  if(!result.empty())result+=L"   ";
+  result+=meanings[i];
+ }
+ return result;
+}
+inline bool followSelection(bool read,int before,int after,int top,int page){
+ return read&&after>=0&&before!=after&&before>=top&&before<top+page;
+}
+inline bool compactRateCard(Control id,bool narrow){
+ return narrow&&(id==TabDisk||id==TabNetwork);
+}
 class Window {
  // Up to 15 minutes of each process (the findings read it; the screen draws the last minute), one point per sample;
  // -1 marks a sample that could not be read. The PC series keep the last minute.
@@ -284,9 +299,11 @@ class Window {
  }
  void layout(){
   RECT r{};GetClientRect(window_,&r);const int dpi=static_cast<int>(ui::dpi);
-  const auto s=surface(MulDiv(r.right,96,dpi),MulDiv(r.bottom,96,dpi));
+  const auto width=[&](const wchar_t* caption){return MulDiv(ui::textPx(window_,ui::captionFont,caption),96,dpi)+14;};
+  const auto s=surface(MulDiv(r.right,96,dpi),MulDiv(r.bottom,96,dpi),
+   width(wayLate_.empty()&&!environment_.preview?L"WayLate unavailable":L"Measure latency"),width(L"Crash history"),width(L"Status key"));
   for(int i=0;i<ControlCount;++i){const auto& b=s.boxes[static_cast<std::size_t>(i)];ShowWindow(controls_[i],b.shown?SW_SHOWNA:SW_HIDE);
-   if(b.shown)ui::place(controls_[i],b.x,b.y,b.w,i==RateCombo||i==PaneCombo||i==FindScope?240:b.h);}
+   if(b.shown||i==Details)ui::place(controls_[i],b.x,b.y,b.w,i==RateCombo||i==PaneCombo||i==FindScope?240:b.h);}
   const auto& identity=s.boxes[Selected];
   if(identity.shown)ui::place(controls_[Selected],identity.x,identity.y,identity.w,identity.h+4);
   const auto& pane=s.boxes[PaneCombo];
@@ -317,19 +334,22 @@ class Window {
   for(std::size_t i=0;i<controller_->lines();++i)if(const auto* l=controller_->line(i);folded(l)){if(const auto io=ioSum(*l))largestIo_=std::max(largestIo_,*io);}
   else if(const auto* d=controller_->row(i)){if(const auto* t=trace(*d))largestIo_=std::max(largestIo_,static_cast<double>(t->rate));}
   const auto list=controls_[Entries];const auto count=static_cast<int>(controller_->lines());
+  const int before=ListView_GetNextItem(list,-1,LVNI_SELECTED);
+  const int first=ListView_GetTopIndex(list),page=ListView_GetCountPerPage(list);
   if(ListView_GetItemCount(list)!=count)ListView_SetItemCountEx(list,count,LVSICF_NOSCROLL|LVSICF_NOINVALIDATEALL);
   const auto selection=controller_->selectedRow();const auto selected=selection?static_cast<int>(*selection):-1;
   if(ListView_GetNextItem(list,-1,LVNI_SELECTED)!=selected||ListView_GetNextItem(list,-1,LVNI_FOCUSED)!=selected){
    ListView_SetItemState(list,-1,0,LVIS_SELECTED|LVIS_FOCUSED);
    if(selected>=0)ListView_SetItemState(list,selected,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
   }
-  if(selectedProcess&&selected>=0)ListView_EnsureVisible(list,selected,FALSE);
+  if((selectedProcess&&selected>=0)||followSelection(read,before,selected,first,page))ListView_EnsureVisible(list,selected,FALSE);
   std::wstring prefix;if(!controller_->showingSearch())if(const auto* d=controller_->current())if(const auto* t=trace(*d);t&&needsAttention(*d)){prefix=L"Needs attention\r\n";for(const auto& finding:t->findings)prefix+=L"•  "+finding.reason+L"\r\n";prefix+=L"\r\n";}
   if(!controller_->showingSearch()){
    if(const auto* d=controller_->current()){
     const auto selectedRow=controller_->selectedRow();
     const auto look=rowLook(*d,selectedRow?controller_->line(*selectedRow):nullptr);
-    if(!look.label.empty())prefix=L"Status: "+look.label+L"\r\n\r\n"+prefix;
+    if(look.flags)prefix=statusKey(look.flags)+L"\r\n\r\n"+prefix;
+    else if(!look.label.empty())prefix=L"Status: "+look.label+L"\r\n\r\n"+prefix;
    }
    if(const auto* path=selectedPath();path&&(!controller_->selected()||controller_->pane()!=Pane::Details))prefix+=L"Path: "+*path+L"\r\n\r\n";
    if(!controller_->current()&&!pcFindings_.empty()){
@@ -363,15 +383,20 @@ class Window {
   child(Notice,L"STATIC",L"Attention",SS_OWNERDRAW);button(ShowAttention,L"Show");
   wayLate_=environment_.preview?std::wstring{}:home::availableConnectedTool(home::WayMonTool,home::WayLateTool);
   if(!wayLate_.empty()||environment_.preview){
-   auto measure=child(MeasureLatency,WC_LINK,L"<a id=\"latency\">Measure latency</a>  <a id=\"crashes\">Crash history</a>",WS_TABSTOP|LWS_TRANSPARENT);
+   auto measure=child(MeasureLatency,WC_LINK,L"<a id=\"latency\">Measure latency</a>",WS_TABSTOP|LWS_TRANSPARENT);
+   SetPropW(measure,L"WaymarkFont",(HANDLE)3);
    SendMessageW(measure,WM_SETFONT,reinterpret_cast<WPARAM>(ui::captionFont),FALSE);
   }else ui::secondary(label(MeasureLatency,L"WayLate unavailable",ui::captionFont));
+  for(auto id:{CrashHistory,StatusLegend}){
+   auto link=child(id,WC_LINK,id==CrashHistory?L"<a>Crash history</a>":L"<a>Status key</a>",WS_TABSTOP|LWS_TRANSPARENT);
+   SetPropW(link,L"WaymarkFont",(HANDLE)3);
+   SendMessageW(link,WM_SETFONT,reinterpret_cast<WPARAM>(ui::captionFont),FALSE);
+  }
   label(ViewTitle,L"All processes",ui::strong);ui::secondary(label(ViewHint,L""));
   button(TabAll,L"All processes");
   auto exited=child(ShowExited,L"BUTTON",L"Show exited",WS_TABSTOP|BS_AUTOCHECKBOX);ui::toggle(exited);
   auto path=child(ShowPath,L"BUTTON",L"Show path",WS_TABSTOP|BS_AUTOCHECKBOX);ui::toggle(path);
   label(RateLabel,L"Rate");dropdown(RateCombo,L"Refresh rate",{L"Every 0.5 s",L"Every 1 s",L"Every 5 s",L"Paused"});SendMessageW(controls_[RateCombo],CB_SETCURSEL,1,0);
-  ui::secondary(keep(StatusLegend,ui::text(window_,L"U Unsigned   S Suspended   O Out of date\r\nA Needs attention   E Exited",Base+StatusLegend,ui::captionFont)));
   button(Reset,L"Reset counters");button(ClearHistory,L"Clear history");
   auto list=child(Entries,WC_LISTVIEWW,L"Processes",WS_TABSTOP|LVS_REPORT|LVS_OWNERDATA|LVS_SINGLESEL|LVS_SHOWSELALWAYS|LVS_SHAREIMAGELISTS);ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);
   const wchar_t* columns[ColumnCount]={L"Process",L"PID",L"CPU",L"Memory",L"I/O now",L"Status",L"Publisher",L"Path",L"User"};for(int i=0;i<ColumnCount;++i){LVCOLUMNW c{};c.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT;c.fmt=i==StatusColumn?LVCFMT_CENTER:i>=PidColumn&&i<=IoColumn?LVCFMT_RIGHT:LVCFMT_LEFT;c.pszText=const_cast<wchar_t*>(columns[i]);c.cx=100;ListView_InsertColumn(list,i,&c);}ui::modern(list);ui::polishList(list);
@@ -431,7 +456,8 @@ class Window {
    else{ui::roundRect(dc,visual,visualSide/2,chosen?fill:ui::tintFill(),CLR_NONE);ui::glyph(dc,visual,glyph,tone,14);}
   }
   const int x=narrow?left:left+visualSide+ui::d(7),right=r.right-ui::d(8);
-  words(dc,value,RECT{x,r.top+ui::d(2),right-ui::d(12),mid+ui::d(1)},ui::strong,ink,DT_LEFT|DT_BOTTOM);
+  const bool compactRate=compactRateCard(id,narrow);
+  words(dc,value,RECT{x,r.top+ui::d(2),compactRate?right:right-ui::d(12),mid+ui::d(1)},compactRate?ui::captionFont:ui::strong,ink,DT_LEFT|DT_BOTTOM);
   auto caption=RECT{x,mid+ui::d(1),right,r.bottom-ui::d(3)};
   if(line&&!shortCard){
    const int lineWidth=std::min(ui::d(52),static_cast<int>(caption.right-caption.left)-ui::d(60));
@@ -439,7 +465,7 @@ class Window {
     if(at->size()>=8)spark(dc,RECT{right-lineWidth,mid+ui::d(4),right,r.bottom-ui::d(6)},*at,*line,top,tone);} /* no stray dash before there is a trend */
   }
   words(dc,label,caption,ui::captionFont,muted,DT_LEFT|DT_TOP);
-  ui::glyph(dc,RECT{right-ui::d(12),r.top+ui::d(4),right,r.top+ui::d(17)},chosen?0xE73E:0xE76C,tone,10);
+  if(!compactRate)ui::glyph(dc,RECT{right-ui::d(12),r.top+ui::d(4),right,r.top+ui::d(17)},chosen?0xE73E:0xE76C,tone,10);
   if(state&ODS_FOCUS){InflateRect(&r,-ui::d(4),-ui::d(4));DrawFocusRect(dc,&r);}
  }
  std::size_t visibleAttentionCount()const{std::size_t n=0;controller_->eachVisible([&](const Display& d){if(needsAttention(d))++n;});return n;}
@@ -658,7 +684,7 @@ class Window {
  std::wstring cellText(std::size_t row,int column,bool compactStatus=false)const{const auto* d=controller_->row(row);
   if(!d){const auto* l=controller_->line(row);return l&&column==NameColumn?std::wstring(l->open?L"▾ ":L"▸ ")+groupSummary(*l):std::wstring();}
   if(column<0||column>=ColumnCount)return {};if(column==PathColumn)return verdicts::pathLabel(controller_->cell(row,4));
-  if(column==PublisherColumn){const auto* t=trace(*d);return t&&t->trusted?verdicts::publisherLabel(t->trust):L"—";}if(source[column]>=0)return controller_->cell(row,static_cast<unsigned>(source[column]));if(column==StatusColumn){const auto state=rowLook(*d,controller_->line(row));return compactStatus?statusLetters(state.flags):state.label;}const Trace* t=trace(*d);if(tab_==4)return t&&t->connections>=0?std::to_wstring(t->connections)+L" connections"+(t->listening?L" · "+std::to_wstring(t->listening)+L" listening":L""):L"—";if(tab_==5){const auto g=t?latest(t->gpu):std::optional<float>{};return g?percent(*g):L"—";}return t&&t->rate>=0.f?rate(t->rate):L"—";}
+  if(column==PublisherColumn){const auto* t=trace(*d);return t&&t->trusted?verdicts::publisherLabel(t->trust):L"—";}if(source[column]>=0)return controller_->cell(row,static_cast<unsigned>(source[column]));if(column==StatusColumn){const auto state=rowLook(*d,controller_->line(row));return compactStatus?statusLetters(state.flags):state.flags?statusKey(state.flags):state.label;}const Trace* t=trace(*d);if(tab_==4)return t&&t->connections>=0?std::to_wstring(t->connections)+L" connections"+(t->listening?L" · "+std::to_wstring(t->listening)+L" listening":L""):L"—";if(tab_==5){const auto g=t?latest(t->gpu):std::optional<float>{};return g?percent(*g):L"—";}return t&&t->rate>=0.f?rate(t->rate):L"—";}
  LRESULT message(UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::paintSurface(window_,m,painted))return painted;switch(m){
   case WM_CREATE:SetPropW(window_,L"WaymarkCanvas",(HANDLE)1);ui::init(window_);ui::surface(window_);controls();if(!SetWindowSubclass(controls_[Details],editGuard,31,reinterpret_cast<DWORD_PTR>(this)))throw std::bad_alloc{};contrast();layout();lastTick_=GetTickCount64();if(!(environment_.armTimer?environment_.armTimer(window_):SetTimer(window_,Timer,50,nullptr))){error_=ERROR_NOT_ENOUGH_MEMORY;return -1;}render();return 0;
   case WM_SIZE:layout();return 0;
@@ -673,8 +699,12 @@ class Window {
    if(owner==Notice){ui::buffered(item,[this](DRAWITEMSTRUCT* q){notice(q->hDC,q->rcItem);});return TRUE;}
    if(ui::drawButton(b))return TRUE;break;}
   case WM_NOTIFY:{if(LRESULT drawn=0;ui::customDraw(b,drawn))return drawn;auto header=reinterpret_cast<NMHDR*>(b);
-   if(header->hwndFrom==controls_[MeasureLatency]&&(header->code==NM_CLICK||header->code==NM_RETURN)){
-    if(!wcscmp(reinterpret_cast<NMLINK*>(b)->item.szID,L"crashes")){
+   if((header->hwndFrom==controls_[MeasureLatency]||header->hwndFrom==controls_[CrashHistory]||header->hwndFrom==controls_[StatusLegend])&&(header->code==NM_CLICK||header->code==NM_RETURN)){
+    if(header->hwndFrom==controls_[StatusLegend]){
+     ui::notify(window_,L"WayMon",L"Process status key",L"U   Unsigned\nS   Suspended\nO   Out of date\nA   Needs attention\nE   Exited",TD_INFORMATION_ICON);
+     return 0;
+    }
+    if(header->hwndFrom==controls_[CrashHistory]){
      if(!environment_.preview){
       const auto* selected=controller_->current();
       if(selected){
@@ -743,10 +773,21 @@ class Window {
  }
  static LRESULT CALLBACK cellHover(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR data){
   auto& self=*reinterpret_cast<Window*>(data);
+  if(w==self.controls_[Entries]&&(m==WM_SETFOCUS||m==WM_KEYUP)){
+   const auto result=DefSubclassProc(w,m,a,b);
+   const int row=ListView_GetNextItem(w,-1,LVNI_FOCUSED);
+   RECT r{};
+   if(row>=0&&(m==WM_SETFOCUS||a!=VK_ESCAPE)&&
+      !self.cellText(static_cast<std::size_t>(row),StatusColumn,true).empty()&&
+      ListView_GetSubItemRect(w,row,StatusColumn,LVIR_BOUNDS,&r))
+    self.showCellTip(w,{(r.left+r.right)/2,(r.top+r.bottom)/2},true);
+   else self.showCellTip(w,{},false);
+   return result;
+  }
   if(m==WM_MOUSEMOVE){
    TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,w,0};TrackMouseEvent(&track);
    self.showCellTip(w,{static_cast<short>(LOWORD(b)),static_cast<short>(HIWORD(b))},true);
-  }else if(m==WM_MOUSELEAVE||m==WM_MOUSEWHEEL||m==WM_VSCROLL||m==WM_LBUTTONDOWN)self.showCellTip(w,{},false);
+  }else if(m==WM_KILLFOCUS||m==WM_KEYDOWN||m==WM_MOUSELEAVE||m==WM_MOUSEWHEEL||m==WM_VSCROLL||m==WM_LBUTTONDOWN)self.showCellTip(w,{},false);
   return DefSubclassProc(w,m,a,b);
  }
  static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){auto self=reinterpret_cast<Window*>(GetWindowLongPtrW(w,GWLP_USERDATA));if(m==WM_NCCREATE){self=reinterpret_cast<Window*>(reinterpret_cast<CREATESTRUCTW*>(b)->lpCreateParams);self->window_=w;SetWindowLongPtrW(w,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));}if(!self)return DefWindowProcW(w,m,a,b);try{return self->message(m,a,b);}catch(...){if(self->controls_[Status])SetWindowTextW(self->controls_[Status],L"The view could not be updated. Readings so far are kept; choose Refresh or Close.");return m==WM_CREATE?-1:m==WM_NCCREATE?FALSE:0;}}

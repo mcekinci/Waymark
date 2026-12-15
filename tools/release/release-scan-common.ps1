@@ -36,6 +36,22 @@ function Assert-ReleaseDirectory([string]$Path) {
   }
 }
 
+function Assert-UpdateSignature([string]$Directory, [string]$Suite) {
+  $text = [IO.File]::ReadAllText("$Suite\resources\update_public_key.inc")
+  if ($text -cnotmatch 'waymarkUpdateKey\[\]=\{([0-9,]+)\};') { throw 'Invalid update public key' }
+  [byte[]]$blob = $Matches[1].TrimEnd(',').Split(',')
+  $key = [Security.Cryptography.CngKey]::Import($blob, [Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+  try {
+    $verifier = [Security.Cryptography.ECDsaCng]::new($key)
+    try {
+      $verifier.HashAlgorithm = [Security.Cryptography.CngAlgorithm]::Sha256
+      if ($verifier.KeySize -ne 256 -or !$verifier.VerifyData(
+          [IO.File]::ReadAllBytes("$Directory\SHA256SUMS.txt"),
+          [IO.File]::ReadAllBytes("$Directory\SHA256SUMS.txt.sig"))) { throw 'Invalid update signature' }
+    } finally { $verifier.Dispose() }
+  } finally { $key.Dispose() }
+}
+
 function Get-LockedReleaseHashes([string]$Directory, [string[]]$Names, [Collections.IList]$Streams, [string]$Suite) {
   Assert-ReleaseDirectory $Directory
   $hashes = @{}
@@ -50,6 +66,7 @@ function Get-LockedReleaseHashes([string]$Directory, [string[]]$Names, [Collecti
   }
   python -B "$Suite\tools\release_checksums.py" $Directory --verify | Out-Host
   if ($LASTEXITCODE -ne 0) { throw 'checksums do not match locked release files' }
+  if ($env:WAYMARK_PUBLIC_RELEASE -eq '1') { Assert-UpdateSignature $Directory $Suite }
   $hashes
 }
 

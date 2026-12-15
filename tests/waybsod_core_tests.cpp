@@ -1,5 +1,6 @@
 #include "../src/waybsod_core.hpp"
 #include <iostream>
+#include "../src/crash_dump_readiness.hpp"
 using namespace waybsod;
 namespace {
 int failures=0;
@@ -29,7 +30,55 @@ const std::uint64_t Day=24ull*60*Minute,T0=133800000000000000ull;
 bool microsoft(const std::wstring& n){return windowsDriver(n);}
 Crash crash(std::uint64_t t,std::uint32_t code,const std::wstring& driver,Confidence c=Confidence::High,Source s=Source::Dump){Crash x;x.time=t;x.code=code;x.cause={driver,c,L""};x.source=s;return x;}
 }
+static void readinessCases(){
+ using namespace crash_dump;
+ Snapshot s;s.windows=L"C:\\Windows";
+ auto number=[](DWORD n){return Value{0,REG_DWORD,std::string(reinterpret_cast<char*>(&n),4)};};
+ auto text=[](std::wstring x,DWORD type=REG_EXPAND_SZ){return Value{0,type,std::string(reinterpret_cast<const char*>(x.c_str()),(x.size()+1)*2)};};
+ Capacity c{2,64};int queries=0;
+ auto test=[&]{return assess(s,[&](auto,auto){++queries;return c;});};
+ auto& v=s.values;
+ check(test().mode==MAXDWORD&&!test().repair,"missing mode");
+ v[Mode]=text(L"0");check(!test().repair,"bad mode type");
+ v[Mode]=number(0);v[Mode].bytes.pop_back();check(!test().repair,"short dword");
+ v[Mode]=number(0);v[Paging]=text(std::wstring(L"?:\\pagefile.sys")+L'\0',REG_MULTI_SZ);
+ check(test().repair&&test().confirmed&&test().destination==L"C:\\Windows\\Minidump","disabled and ready");
+ c.invalidDestination=true;check(!test().repair,"unknown drive");c.invalidDestination=false;
+ check(resolve(L"\\??\\C:\\Dumps",s.windows)==L"C:\\Dumps"&&resolve(L"\\SystemRoot\\Dumps",s.windows)==L"C:\\Windows\\Dumps","native paths");
+ v[Mode]=number(3);
+ check(!test().restartNeeded&&assess(s,[&](auto,auto){return c;},true).restartNeeded,"restart only after apply");
+ check(!test().repair&&!test().warning,"small healthy");
+ c={1,63};check(test().shortage&&has(test().space,L"64 MB"),"small thresholds");
+ v[Main]=text(L"%SystemRoot%\\MEMORY.DMP");
+ for(DWORD n:{1u,2u,7u}){
+  v[Mode]=number(n);auto a=test();
+  check(!a.repair&&!a.shortage&&a.destination==L"C:\\Windows\\MEMORY.DMP"&&!has(a.space,L"64 MB"),"preserve larger mode");
+ }
+ v[Mode]=number(1);v[Filter]=number(1);check(has(test().setting,L"Active"),"active");
+ v[Mode]=number(0);v[Mini]=text(L"%bad%\\folder");check(!test().repair,"unresolved location");
+ v[Mini]=number(0);check(!test().repair,"numeric directory");
+ v[Mini]={ERROR_ACCESS_DENIED};check(!test().repair,"unreadable directory");
+ v[Mini]={};c={};check(test().warning&&!test().confirmed&&!test().shortage,"unknown capacity");
+ v[Paging]=text(std::wstring(1,L'\0'),REG_MULTI_SZ);check(test().shortage,"paging disabled");
+ v[Dedicated]=text(L"D:\\dedicated.sys");check(!test().shortage&&has(test().paging,L"Dedicated"),"dedicated");
+ v[Dedicated]={};s.offline=true;s.windows=L"D:\\Windows";queries=0;
+ v[Paging]=text(std::wstring(L"?:\\pagefile.sys")+L'\0',REG_MULTI_SZ);
+ v[Paging]=text(std::wstring(L"%SystemDrive%\\pagefile.sys 1 1")+L'\0',REG_MULTI_SZ);
+ check(test().shortage&&has(test().paging,L"MB fixed"),"offline fixed capacity");
+ v[Paging]=text(std::wstring(L"?:\\pagefile.sys")+L'\0',REG_MULTI_SZ);
+ Allocation alloc{L"C:\\",L"\\Device\\HarddiskVolume5\\"};
+ ENUM_PAGE_FILE_INFORMATION page{};page.TotalSize=1234;
+ pageFile(&alloc,&page,L"D:\\pagefile.sys");pageFile(&alloc,&page,L"\\??\\C:\\pagefile.sys");
+ pageFile(&alloc,&page,L"\\Device\\HarddiskVolume5\\pagefile.sys");
+ check(alloc.pages==2468&&!alloc.unknown,"only Windows volume allocations");
+ check(!test().confirmed&&test().destination==L"D:\\Windows\\Minidump"&&!queries,"no PE query");
+}
 int main(){
+ readinessCases();
+ check(has(dumpReadiness(0,false),L"disabled")&&has(dumpReadiness(7,false),L"enabled")&&has(dumpReadiness(3,true),L"path")&&has(dumpReadiness(MAXDWORD,false),L"Could not confirm"),"dump readiness");
+ {Crash old;old.time=134415973800000000ull;old.cause={L"old.sys",Confidence::Medium,L""};
+  Crash recent;recent.time=old.time+2*24*60*Minute;
+  check(datedDriver(old)==L"old.sys · "+when(old.time).substr(0,10)&&datedDriver(recent)==L"Not named"&&has(patterns({recent,old,old},{}).front(),when(old.time).substr(0,10)),"date belongs to named crash");}
  {// A third-party Wi-Fi driver under ndis.sys: the first non-Microsoft driver on the stack is named, with high confidence.
   const auto b=dump(true,0xD1,{0x10,2,0,Ndis+0x1234},T0,mods,{0x1234,Nt+0x500,Ndis+0x2a1a4,0x42,Ndis+0x2a000,Wifi+0x9000,Nt+0x600},Nt+0x4fb310);
   const auto d=parse(b,b.size());
@@ -76,22 +125,48 @@ int main(){
   std::vector<Crash> list{crash(T0,0xA,L"x.sys")};list[0].path=L"C:\\Windows\\Minidump\\a.dmp";
   Logged same{T0+3*Minute,0xA,{},L""},byName{T0+90*Minute,0x50,{},L"C:\\Windows\\Minidump\\A.DMP"},lost{T0+2*Day,0x124,{},L""},power{T0+3*Day,0,{},L""};
   merge(list,{same,byName,lost,power});
-  check(list.size()==2&&list[0].code==0x124&&list[0].source==Source::LogOnly&&list[0].cause.confidence==Confidence::None&&list[1].code==0xA,"merge: matched entries not doubled, lost ones added, newest first");
+  check(list.size()==3&&list[1].code==0x50&&list[0].code==0x124&&list[0].source==Source::LogOnly&&list[0].cause.confidence==Confidence::None&&list[2].code==0xA,"merge: matched entries not doubled, lost ones added, newest first");
  }
  {// Patterns.
   const auto none=[](const std::wstring&){return std::uint64_t{0};};
   const std::vector<Crash> same{crash(T0+5*Day,0xD1,L"Netwtw10.sys"),crash(T0+2*Day,0xD1,L"netwtw10.sys"),crash(T0+1*Day,0x3B,L"other.sys")};
   const auto p=patterns(same,[](const std::wstring& n){return lower(n)==L"netwtw10.sys"?T0-2*Day:0;});
-  check(p.size()==3&&p[0]==L"Netwtw10.sys is named in 2 of 3 blue screens."&&has(p[1],L"DRIVER_IRQL_NOT_LESS_OR_EQUAL (0xD1) in 2 of 3")&&has(p[2],L"4 days before its first crash"),"patterns: driver, code, a driver changed before the first crash");
+  check(p.size()==3&&p[0]==L"Netwtw10.sys is named in 2 of 3 blue screens. Last named "+when(same.front().time).substr(0,10)+L"."&&has(p[1],L"DRIVER_IRQL_NOT_LESS_OR_EQUAL (0xD1) in 2 of 3")&&has(p[2],L"4 days before its first crash"),"patterns: driver, code, a driver changed before the first crash");
   const std::vector<Crash> mixed{crash(T0,0x1A,L"ntoskrnl.exe",Confidence::Low),crash(T0+Day,0x50,L"",Confidence::None),crash(T0+2*Day,0x124,L"",Confidence::None)};
   check(has(patterns(mixed,none)[0],L"3 different stop codes and no common driver"),"patterns: scattered codes point at memory");
   check(patterns({crash(T0,0x117,L"x",Confidence::High,Source::Live)},none)[0]==L"No blue screens; only live reports, which Windows recovered from."&&patterns({},none)[0]==L"No crashes recorded on this Windows.","patterns: live only, none");
+ }
+ {
+  Logged power{T0,0xEF,{1},L"",41,1},shutdown{T0+1,0,{},L"",6008,2},wer{T0+Minute,0xEF,{1},L"MEMORY.DMP",1001,3};
+  check(systemLog(L"F:\\Windows")==L"F:\\Windows\\System32\\winevt\\Logs\\System.evtx","offline System log");
+  check(eventWarning(true,0,false).empty()&&has(eventWarning(true,ERROR_TIMEOUT,true),L"Partial")&&
+        has(eventWarning(true,0,true),L"2,000")&&has(eventWarning(false,ERROR_ACCESS_DENIED,false),L"unavailable"),"event scan limits and partial reads");
+  auto different=wer;different.params[0]=2;std::vector<Crash> separate;merge(separate,{power,different});
+  check(separate.size()==2,"disagreeing stop parameters on nearby events");
+  auto next=wer;next.time+=10*Minute;next.record=4;
+  std::vector<Crash> rows;
+  check(merge(rows,{next,wer,shutdown,power,wer})==0&&rows.size()==2&&has(rows.back().related,L"6008"),"restart grouping, duplicate record and reused MEMORY.DMP");
+  check(merge(rows,{{T0,0,{},L"",41,10},shutdown})==1,"zero stop code is one restart");
+  auto live=crash(T0,0xEF,L"x.sys");live.source=Source::Live;
+  rows={live};merge(rows,{wer});check(rows.size()==2&&rows.front().cause.driver.empty(),"live report cannot supply a driver");
+  live.source=Source::Dump;live.params[0]=2;rows={live};merge(rows,{wer});check(rows.size()==2,"incompatible parameters");
+  live.params[0]=1;rows={live};merge(rows,{wer,next});check(rows.size()==2&&rows.front().source==Source::LogOnly,"one dump explains only one restart");
+  check(resolvePath(L"C:\\Crash\\a.dmp",L"F:\\Windows",false)==L"F:\\Crash\\a.dmp"&&
+   resolvePath(L"%SystemRoot%\\custom",L"F:\\Windows",false)==L"F:\\Windows\\custom"&&
+   resolvePath(L"%SystemDrive%\\custom",L"F:\\Windows",false)==L"F:\\custom"&&
+   resolvePath(L"D:\\custom",L"F:\\Windows",false,L'D')==L"F:\\custom"&&
+   resolvePath(L"D:\\custom",L"F:\\Windows",false).empty()&&resolvePath(L"\\\\host\\custom",L"F:\\Windows",true).empty(),"offline and local path policy");
+  check(has(openProblem(ERROR_FILE_NOT_FOUND),L"missing")&&has(openProblem(ERROR_ACCESS_DENIED),L"denied")&&
+    has(parse({},0).problem,L"damaged")&&has(parse(Bytes(128),128).problem,L"unsupported"),"dump failure reasons");
  }
  {// Offline Windows folder: dumps, MEMORY.DMP and live reports found; readDump reads a written file back.
   wchar_t tmp[MAX_PATH];GetTempPathW(MAX_PATH,tmp);const std::wstring root=std::wstring(tmp)+L"waybsod-test-"+std::to_wstring(GetCurrentProcessId());
   for(const auto* sub:{L"",L"\\Minidump",L"\\LiveKernelReports",L"\\LiveKernelReports\\WATCHDOG"})CreateDirectoryW((root+sub).c_str(),nullptr);
   const auto write=[](const std::wstring& path,const Bytes& b){HANDLE h=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,0,nullptr);DWORD n=0;WriteFile(h,b.data(),static_cast<DWORD>(b.size()),&n,nullptr);CloseHandle(h);};
   const auto b=dump(true,0xD1,{0,2,0,Ndis},T0,mods,{Wifi+4},Nt);write(root+L"\\Minidump\\010526-1-01.dmp",b);write(root+L"\\MEMORY.DMP",dump(true,0x124,{},T0,{},{},0,1));write(root+L"\\LiveKernelReports\\WATCHDOG\\w.dmp",dump(true,0x117,{},T0,{},{},0,2));
+  CreateDirectoryW((root+L"\\Custom").c_str(),nullptr);write(root+L"\\Custom\\extra.dmp",b);
+  check(dumpFiles(root,root+L"\\Custom").size()==4,"configured minidump directory");
+  DeleteFileW((root+L"\\Custom\\extra.dmp").c_str());RemoveDirectoryW((root+L"\\Custom").c_str());
   const auto places=dumpFiles(root);std::size_t live=0;for(const auto& p:places)live+=p.live;
   check(places.size()==3&&live==1&&has(places[0].path,L"Minidump"),"offline folder: minidump, MEMORY.DMP and a live report");
   const auto d=readDump(places[0].path);check(d.valid&&d.modules.size()==5&&causedBy(d,microsoft).driver==L"Netwtw10.sys","readDump reads the triage part");
@@ -103,7 +178,7 @@ int main(){
   list.front().path=LR"(C:)" LR"(\Users\Smith, Alice\Minidump\a.dmp)";
   list.front().problem=LR"(Source C:)" LR"(\Users\Smith, Alice\Minidump)";
   const auto r=report(list,patterns(list,nullptr),L"2026-12-02 10:00",2);
-  check(has(r,L"Likely driver: Netwtw10.sys (confidence: High)")&&has(r,L"On the stack: ntoskrnl.exe > ndis.sys > Netwtw10.sys")&&has(r,L"Waymark: WayNet")&&has(r,L"2 restarts without a clean shutdown")&&has(r,L"What it means: A driver used")&&has(r,L"a.dmp")&&
+  check(has(r,L"Likely driver: "+datedDriver(list.front())+L" (confidence: High)")&&has(r,L"On the stack: ntoskrnl.exe > ndis.sys > Netwtw10.sys")&&has(r,L"Waymark: WayNet")&&has(r,L"2 restarts without a clean shutdown")&&has(r,L"What it means: A driver used")&&has(r,L"a.dmp")&&
    has(r,L"%USERPROFILE%")&&!has(r,L"Smith, Alice")&&!has(r,L"Windows folder:"),"shareable report");
  }
  if(failures)return 1;

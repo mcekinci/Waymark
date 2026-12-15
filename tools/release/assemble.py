@@ -16,6 +16,23 @@ def digest(stream):
     return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def verify_distribution(path, expected):
+    # Map only the resources. Never execute a launcher during assembly.
+    import ctypes as c
+    kernel, user = c.WinDLL('kernel32'), c.WinDLL('user32')
+    kernel.LoadLibraryExW.restype = c.c_void_p
+    image = kernel.LoadLibraryExW(str(path), None, 0x60)
+    if not image:
+        raise ValueError(f'Cannot read distribution for {path.name}')
+    try:
+        value = c.create_unicode_buffer(32)
+        user.LoadStringW(c.c_void_p(image), 4901, value, len(value))
+        if value.value != expected:
+            raise ValueError(f'Expected {expected} distribution in {path.name}')
+    finally:
+        kernel.FreeLibrary(c.c_void_p(image))
+
+
 def assemble():
     setup = out / 'Tests/Waymark-Setup.exe'
     if not setup.is_file():
@@ -30,10 +47,16 @@ def assemble():
     notices = {name: stage / 'Runtime' / name for name in ('LICENSE', 'THIRD-PARTY-NOTICES.txt')}
     zips = {archive: {name: packed / name for name in members}
             for archive, members in portable.items()}
+    zips[suite_zip]['File Manager.exe'] = packed / 'Suite Files.exe'
     if public_release():
         for sources in zips.values():
             sources.update(notices)
     zips[plain_zip] = plain_members()
+    verify_distribution(setup, 'setup')
+    verify_distribution(zips[suite_zip]['Waymark.exe'], 'suite')
+    verify_distribution(zips[suite_zip]['File Manager.exe'], 'suite')
+    verify_distribution(zips[files_zip]['File Manager.exe'], 'filemanager')
+    verify_distribution(zips[plain_zip]['Waymark.exe'], 'plain')
     seal(stage / 'Runtime', [zips[plain_zip]['Waymark.exe']], required=windows_targets(),
          launchers=windows_launchers(), verify=True)
     for archive, sources in zips.items():
@@ -51,7 +74,7 @@ def assemble():
     for args in ([], ['--verify']):
         subprocess.run([sys.executable, str(suite / 'tools/release_checksums.py'), str(out), *args], check=True)
     found = {p.name for p in out.iterdir() if p.is_file()}
-    shipped = shipped_files()
+    shipped = shipped_files() - {'SHA256SUMS.txt.sig'}  # release.ps1 signs next
     if found != shipped:
         raise ValueError(f'Unexpected download set: missing {shipped - found}, extra {found - shipped}')
     print('Release folder ships exactly:', ', '.join(sorted(found)))

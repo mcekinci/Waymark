@@ -299,7 +299,17 @@ release-notes/0.9.7.5.txt
 release-notes/0.9.7.6.txt
 release-notes/0.9.7.7.txt
 resources/app-icons.rc
+# Never export resources/update_signing_key.private
 resources/build_version.hpp
+resources/update_public_key.hpp
+resources/update_public_key.inc
+src/update_crypto.hpp
+src/update_install.hpp
+src/update_dialog.hpp
+tools/release/update_sign.cpp
+tools/release/build-update-sign.cmd
+tests/update_install_tests.cpp
+tests/test_update_release.py
 resources/driver-packages/Intel-WiFi-24.80.0.2.json
 resources/driver-packages/microsoft-update-catalog.json
 resources/icons/analyzer.ico

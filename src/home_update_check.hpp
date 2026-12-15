@@ -2,6 +2,7 @@
 #include "home_update_preferences.hpp"
 #include "../resources/build_version.hpp"
 #include <chrono>
+#include <atomic>
 #include <cstring>
 #include <netlistmgr.h>
 #include <winhttp.h>
@@ -63,6 +64,89 @@ struct InternetHandle {
  const WinHttpApi& http;
  ~InternetHandle(){if(handle)http.CloseHandle(handle);}
 };
+// GitHub release assets redirect to a signed CDN URL. Never enable automatic redirects.
+struct Transfer {
+ std::atomic<bool> cancel{false};
+ std::atomic<int> percent{0};
+};
+inline bool cdnUrl(std::wstring_view url){
+ if(url.size()>8192||url.find_first_of(L"\\#")!=url.npos)return false;
+ for(auto c:url)if(c<=32||c>=127)return false;
+ for(auto prefix:{L"https://release-assets.githubusercontent.com/",L"https://objects.githubusercontent.com/",
+                  L"https://github-releases.githubusercontent.com/"})
+  if(url.rfind(prefix,0)==0&&url.size()>wcslen(prefix))return true;
+ return false;
+}
+struct Response {DWORD status=0;std::wstring location;};
+struct Download {
+ Transfer& transfer;
+ size_t size;
+ bool progress;
+ std::string bytes;
+ ULONGLONG start=GetTickCount64();
+ bool active()const{return !transfer.cancel&&GetTickCount64()-start<600000;}
+ bool append(const char* data,size_t count){
+  if(!active()||count>size-bytes.size())return false;
+  bytes.append(data,count);
+  if(progress&&size)transfer.percent=int(99ULL*bytes.size()/size);
+  return true;
+ }
+};
+inline Response getAsset(const std::wstring& url,Download& download){
+ const WinHttpApi http;
+ if(!http)return {};
+ auto slash=url.find(L'/',8);
+ if(slash==url.npos)return {};
+ auto host=url.substr(8,slash-8);
+ InternetHandle session{http.Open(L"Waymark/" WAYMARK_VERSION_TEXT,WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+   WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0),http};
+ if(!session.handle||!http.SetTimeouts(session.handle,5000,8000,8000,10000))return {};
+ InternetHandle connection{http.Connect(session.handle,host.c_str(),443,0),http};
+ if(!connection.handle)return {};
+ InternetHandle request{http.OpenRequest(connection.handle,L"GET",url.c_str()+slash,nullptr,nullptr,nullptr,
+    WINHTTP_FLAG_SECURE|WINHTTP_FLAG_ESCAPE_DISABLE),http};
+ DWORD disable=WINHTTP_DISABLE_AUTHENTICATION|WINHTTP_DISABLE_COOKIES|WINHTTP_DISABLE_REDIRECTS;
+ DWORD logon=WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+ auto h=request.handle;
+ if(!h||!http.SetOption(h,WINHTTP_OPTION_DISABLE_FEATURE,&disable,sizeof(disable))||
+    !http.SetOption(h,WINHTTP_OPTION_AUTOLOGON_POLICY,&logon,sizeof(logon))||
+    !http.SendRequest(h,nullptr,0,nullptr,0,0,0)||!http.ReceiveResponse(h,nullptr))return {};
+ Response response;
+ DWORD n=sizeof(DWORD);
+ if(!http.QueryHeaders(h,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&response.status,&n,nullptr))return {};
+ if(response.status!=200){
+  wchar_t location[8193]{};n=sizeof(location);
+  if(http.QueryHeaders(h,WINHTTP_QUERY_LOCATION,nullptr,location,&n,nullptr))response.location.assign(location,n/sizeof(wchar_t));
+  return response;
+ }
+ char chunk[32768];
+ while(download.active()){
+  if(!http.ReadData(h,chunk,sizeof(chunk),&n))return {};
+  if(!n)return response;
+  if(!download.append(chunk,n))break;
+ }
+ return {};
+}
+template<class Get>
+inline std::string fetchAsset(const Asset& asset,Transfer& t,bool progress,Get get){
+ constexpr std::string_view prefix=WAYMARK_RELEASE_URL "download/";
+ if(!asset.size||asset.size>128*1024*1024||asset.url.rfind(prefix,0)!=0)return {};
+ auto tail=std::string_view(asset.url).substr(prefix.size());
+ auto slash=tail.find('/');
+ if(slash==tail.npos||!versionParts(tail.substr(0,slash))||tail.substr(slash+1)!=asset.name||
+    asset.name.empty()||asset.name.front()=='.'||
+    asset.name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")!=asset.name.npos)return {};
+ std::wstring url(asset.url.begin(),asset.url.end());
+ Download download{t,size_t(asset.size),progress,{}};
+ for(int i=0;i<5&&download.active();++i){
+  auto response=get(url,download);
+  if(response.status==200&&download.active()&&download.bytes.size()==asset.size)return std::move(download.bytes);
+  if((response.status!=301&&response.status!=302&&response.status!=303&&response.status!=307&&response.status!=308)||
+      !download.bytes.empty()||!cdnUrl(response.location))break;
+  url=std::move(response.location);
+ }
+ return {};
+}
 inline Result requestRelease(const wchar_t* resource,bool list) {
  const WinHttpApi http;
  if(!http)return {};

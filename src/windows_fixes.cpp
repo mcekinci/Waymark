@@ -54,7 +54,7 @@ struct App{
  // Saved Undo (0.9.9): each Apply is one run in the store; History lists them and undoes an earlier one through `earlier`.
  HWND history=nullptr;wayfix_undo::Store undoStore;std::shared_ptr<wayfix_undo::Run> current;std::vector<std::wstring> mine; // mine: the runs this window applied
  std::wstring jobId;
- std::vector<journal::Entry> earlier;bool undoingEarlier=false,saveFailed=false,undoHistoryFailed=false,undoRestored=false;
+ std::vector<journal::Entry> earlier;bool undoingEarlier=false,saveFailed=false,undoHistoryFailed=false,undoRestored=false,undoRestart=false;
  std::shared_ptr<wayfix_undo::Run> earlierRun;
  std::wstring validationFailure;
  int repairPhase=-1,repairPermille=0; // System File Repair progress: phase 0 DISM, 1 SFC; -1 not started
@@ -270,7 +270,7 @@ void groupIcons(){grouped::icons(app.list,{catStyle[0],catStyle[1],catStyle[2],c
 void selectionChanged(){if(app.loading||app.running)return;
  ++app.reviewSeq; // a review still being built no longer applies
  if(!on3287()){for(HWND c:{app.option,app.option2}){SendMessageW(c,BM_SETCHECK,BST_UNCHECKED,0);InvalidateRect(c,nullptr,FALSE);}if(app.counted||app.counting){invalidateCount();SetWindowTextW(app.option,optionText);}}
- app.reviewed=false;app.holdText=false;app.plan.clear();overviewShown=false;SetWindowTextW(app.text,L"The selection changed. Choose Review to see exactly what will change.");refreshUndoCell();sync();refreshPane();if(on3287()!=optionsShown)layout();} // the two options take room only while the fix they belong to is ticked
+ app.reviewed=false;app.holdText=false;app.plan.clear();overviewShown=false;SetWindowTextW(app.text,L"The selection changed. Choose Review to see exactly what will change.");refreshUndoCell();sync();refreshPane();layout();} // the two options take room only while the fix they belong to is ticked
 void preselect(unsigned id);void fillList();
 bool listed(unsigned id){for(auto*f:app.all)if(f->id==id)return true;return false;}
 // Home's "--fix <id>" for a window that is already open: tick that fix as well (the old review no longer applies). Ignored while a run owns the plan.
@@ -293,7 +293,7 @@ inline int statusLevel(int row){return row<0||size_t(row)>=app.rows.size()?-1:to
 // People find a fix by what it repairs: the category is the list group and sets the order.
 enum Category{Network,Update,Startup,Files,Services,Printing,Ads,CategoryCount};
 static_assert(sizeof(catStyle)/sizeof(catStyle[0])==CategoryCount,"one category icon per Category");
-inline int category(unsigned id){switch(id){case 3393:case 9008:case 9014:case 9015:case 9016:case 9028:case 9029:case 9030:case 9031:case 9032:return Network;case 9001:case 9002:case 9003:case fixes::kSystemFileRepair:case 9024:case 9025:case fixes::kHijackFix:case fixes::kGroupPolicyFix:case 9045:return Update;case 9021:case fixes::kSafeModeFix:case fixes::kCheckDiskFix:case 9027:case fixes::kProfileFix:case 9040:return Startup;case 3287:case 3289:case 9034:case 9035:case 9036:case 9037:return Files;case 9012:return Printing;case 9019:return Ads;default:return Services;}}
+inline int category(unsigned id){switch(id){case 3393:case 9008:case 9014:case 9015:case 9016:case 9028:case 9029:case 9030:case 9031:case 9032:return Network;case 9001:case 9002:case 9003:case fixes::kSystemFileRepair:case 9024:case 9025:case fixes::kHijackFix:case fixes::kGroupPolicyFix:case 9045:return Update;case 9021:case fixes::kSafeModeFix:case fixes::kCheckDiskFix:case 9027:case fixes::kProfileFix:case fixes::kCrashDumpFix:case 9040:return Startup;case 3287:case 3289:case 9034:case 9035:case 9036:case 9037:return Files;case 9012:return Printing;case 9019:return Ads;default:return Services;}}
 inline const wchar_t* categoryName(int c){static const wchar_t* n[]={L"Network",L"Windows Update and security",L"Startup and recovery",L"Files, apps and associations",L"Services and drivers",L"Printing",L"Ads and suggestions"};return n[std::clamp(c,0,CategoryCount-1)];}
 void sortAll(){if(!app.all.empty())return;auto rank=[](const Fix&f){return category(f.id);};
  for(auto&f:fixes::catalog())if(fixes::offered(f))app.all.push_back(&f);
@@ -316,7 +316,8 @@ const wchar_t* symptom(const Fix& f){switch(f.id){
  case 9033:return L"Programs or Windows tools report WMI errors, or System Information shows nothing.";case 9034:return L"The Microsoft Store won't open, or its downloads stall.";
  case 9035:return L"Start, Settings or built-in apps won't open, or close at once.";case 9036:return L"Windows search finds nothing, or misses files.";
  case 9037:return L"Icons or thumbnails are blank or wrong.";case fixes::kProfileFix:return L"Windows says you are signed in with a temporary profile.";
- case 9039:return L"The clock is wrong, or won't sync.";case 9040:return L"Windows warns of low virtual memory, or crashes leave no memory dump.";
+ case 9039:return L"The clock is wrong, or won't sync.";case fixes::kCrashDumpFix:return L"A blue screen leaves no crash dump to investigate.";
+ case 9040:return L"Windows warns of low virtual memory, or crashes leave no memory dump.";
  case fixes::kGroupPolicyFix:return L"Settings say they are managed by your organization on a PC that isn't.";
  case fixes::kGhostFix:return L"A device or COM port number is taken by a device that is no longer connected, or Device Manager lists old devices.";
  case 9043:return L"Bluetooth won't turn on, or devices won't pair or connect.";case 9044:return L"There is no sound, or the sound icon shows a red cross.";
@@ -424,7 +425,7 @@ void choosePeWindows(){if(!job_findings::detail::winPE())return;const auto found
   int pressed=IDCANCEL,radio=kRunRadio;if(FAILED(ui::taskDialog(&c,&pressed,&radio,nullptr))||pressed!=kPickWindows)return;pick=size_t(radio-kRunRadio);if(pick>=found.size())return;}
  const DWORD e=fixes::offline::open(found[pick]);
  peSubtitle=e?L"The registry of "+found[pick]+L" could not be opened (Windows error "+std::to_wstring(e)+L"), so WayFix works on Waymark PE itself."
-  :L"Repairs the Windows in "+found[pick]+L" from Waymark PE. Review each change first; Undo works until WayFix closes.";}
+  :L"Repairs the Windows in "+found[pick]+L" from Waymark PE. Review each change first; Undo is available until Waymark PE restarts.";}
 bool prepareRepair(){fixes::repair::target={};fixes::repair::useMedia=false;
  const auto all=checked();if(std::none_of(all.begin(),all.end(),[](const Fix*f){return f->id==fixes::kSystemFileRepair;})||!job_findings::detail::winPE())return true;
  const auto&chosen=fixes::offline::state();const auto found=chosen.on?std::vector<std::wstring>{chosen.windows}:FIX_SYS_INSTALLS(); // the Windows chosen at start is not asked again
@@ -442,7 +443,10 @@ bool prepareRepair(){fixes::repair::target={};fixes::repair::useMedia=false;
 void showReview(){if(!prepareRepair()||!prepareGhosts())return;app.plan.clear();app.planOptions=optionsChosen();std::vector<std::wstring> idle,merged;
  // Reset network settings (9016) already runs every Reset TCP/IP only (9014) command: the two together run them once.
  const auto all=checked();const bool network=std::any_of(all.begin(),all.end(),[](const Fix*f){return f->id==9016;});
- for(auto*f:all){if(network&&f->id==9014){merged.push_back(std::wstring(f->name)+L" is included in Reset network settings, so its commands run once.");continue;}Fix c=*f;c.steps.erase(std::remove_if(c.steps.begin(),c.steps.end(),[](const fixes::Step&s){return !fixes::runs(s,app.planOptions);}),c.steps.end());if(c.steps.empty()&&!fixes::scanned(c.id))idle.push_back(c.name);else app.plan.push_back(std::move(c));}
+ const bool dumps=app.ticked.count(fixes::kCrashDumpFix)!=0;
+ for(auto*f:all){
+  if(dumps&&f->id==9040){merged.push_back(L"Page File Reset was left out. Review it separately to replace the current paging configuration.");continue;}
+  if(network&&f->id==9014){merged.push_back(std::wstring(f->name)+L" is included in Reset network settings, so its commands run once.");continue;}Fix c=*f;c.steps.erase(std::remove_if(c.steps.begin(),c.steps.end(),[](const fixes::Step&s){return !fixes::runs(s,app.planOptions);}),c.steps.end());if(c.steps.empty()&&!fixes::scanned(c.id))idle.push_back(c.name);else app.plan.push_back(std::move(c));}
  app.reviewed=false;app.holdText=true;refreshPane();++app.reviewSeq;overviewShown=false;SetWindowTextW(app.text,L"Preparing the list...");sync();setStatus(L"Preparing the list...");
  auto*job=new ReviewJob{app.window,WPARAM(app.reviewSeq),app.plan,std::move(idle),app.planOptions,std::move(merged),fixes::ghostPicks()};++counters;
  HANDLE h=CreateThread(nullptr,0,reviewer,job,0,nullptr);if(h)CloseHandle(h);else{delete job;--counters;setStatus(L"Could not start Review. Try again.");}}
@@ -478,6 +482,7 @@ DWORD WINAPI worker(void*){
    const auto run=app.undoingEarlier?app.earlierRun:app.session[i].run;
    if(run)run->undoSaveFailed=false;
    failed=journal::undo(entry);
+   if(!failed&&run)for(const auto& fix:run->fixes)if(fix.ran&&fix.id==fixes::kCrashDumpFix)app.undoRestart=true;
    app.undoRestored=app.undoRestored||!failed;
    app.undoHistoryFailed=run&&run->undoSaveFailed;
    PostMessageW(app.window,msgUndoProgress,++completed,0);
@@ -508,7 +513,7 @@ DWORD WINAPI worker(void*){
  app.saveFailed=app.saveFailed||saver.failed; // read by finishRun after this thread ends
  PostMessageW(app.window,msgDone,0,0);return 0;}
 void startOperation(){
- app.running=true;cancelRun=false;app.repairPhase=-1;app.validationFailure.clear();app.undoHistoryFailed=app.undoRestored=false;
+ app.running=true;cancelRun=false;app.repairPhase=-1;app.validationFailure.clear();app.undoHistoryFailed=app.undoRestored=app.undoRestart=false;
  ShowWindow(app.text,SW_HIDE);refreshPane();ShowWindow(app.card,SW_SHOWNA);showCard();
  setStatus(app.undoTotal?L"Undoing changes. Please wait.":
   std::any_of(app.plan.begin(),app.plan.end(),[](const Fix& f){return fixes::scanned(f.id);})?
@@ -541,12 +546,16 @@ void finishRun(size_t undoFailures){if(app.thread){WaitForSingleObject(app.threa
  if(app.undoTotal){
   const bool earlier=app.undoingEarlier;app.undoingEarlier=false;app.earlier.clear();app.earlierRun.reset();
   app.undoTotal=0;ShowWindow(app.card,SW_HIDE);refreshPane();recount();sync();syncDisplay();
+  if(app.undoRestart){
+   app.health.erase(fixes::kCrashDumpFix);fillList();
+   setBanner(2,L"Crash dump settings changed. Restart Windows and check again.");
+  }
   const std::wstring retry=earlier?L" The job log in History says why.":L" Choose Undo all to retry.";
   if(app.undoHistoryFailed){
    setStatus(app.undoRestored?
     L"Changes were put back, but History could not be updated. Undo stopped. Check the job log before continuing.":
     L"Undo stopped because History could not be updated. Check the affected settings before continuing.");
-  }else setStatus(undoFailures==0?L"Everything that could be undone has been put back.":
+  }else setStatus(undoFailures==0?(app.undoRestart?L"Changes were put back. Restart Windows to finish.":L"Everything that could be undone has been put back."):
    undoFailures==1?L"One change could not be put back."+retry:
    std::to_wstring(undoFailures)+L" changes could not be put back."+retry);
   progress_card::flashIfAway(app.window);
@@ -562,6 +571,11 @@ void finishRun(size_t undoFailures){if(app.thread){WaitForSingleObject(app.threa
    std::stable_sort(app.outcomes.begin(),app.outcomes.end(),[&](const fixes::Outcome&a,const fixes::Outcome&b){return at(a)<at(b);});}}
  std::wstring t;bool failed=false,restart=false;for(size_t i=0;i<app.outcomes.size();++i){auto&o=app.outcomes[i];const std::wstring name=app.plan[i].name;
   if(o.incomplete){failed=true;t+=name+L": "+fixes::resultText(app.plan[i],o)+L"\r\n";}
+  else if(o.ok&&o.id==fixes::kCrashDumpFix){
+   t+=name+L"\r\n"+o.detail+L"\r\n";
+   app.health[o.id]={fixes::Health::Warning,o.detail};
+   fillList();setBanner(2,L"Small memory dumps are enabled. Restart Windows to finish.");
+  }
   else if(o.ok){const bool r=app.plan[i].restartNeeded;restart=restart||r;t+=name+L": done, "+std::to_wstring(o.stepsRun)+(o.stepsRun==1?L" step":L" steps")+(r?L". Restart needed":L"")+(o.detail.empty()?L"":L". "+o.detail)+L"\r\n";}else{failed=true;const auto* meaning=(o.detail.empty()||o.error==ERROR_FILE_TOO_LARGE)?knowledge::wayFixError(o.error):nullptr;t+=name+L": stopped at \""+o.failedStep+L"\" ("+(o.detail.empty()?L"Windows error "+std::to_wstring(o.error):o.detail)+L")."+(meaning?L" "+std::wstring(meaning->meaning):L"")+L" Later steps did not run."+(app.plan[i].restartNeeded?L" Restart needed":L"")+L"\r\n";restart=restart||app.plan[i].restartNeeded;}
   for(auto&n:o.notes)t+=L"  "+n+L"\r\n";}
  if(app.outcomes.size()<app.plan.size())t+=L"\r\n"+std::to_wstring(app.plan.size()-app.outcomes.size())+L" fix(es) did not run.\r\n";
@@ -811,18 +825,18 @@ void layout(){if(!app.status)return;RECT r{};GetClientRect(app.window,&r);const 
  const HWND actions[]{app.undo,app.history,displayMore};
  int actionWidths[3]{},statusX=24+mainW+16;
  for(int i=0;i<3;++i){actionWidths[i]=std::max(110,ui::fitButton(actions[i]));statusX+=actionWidths[i]+8;}
- const bool previewBelow=opts.preview&&ui::d(W-24-statusX)<ui::textPx(app.status,ui::body,previewStatus);
+ const bool previewBelow=W-24-statusX<240||(opts.preview&&ui::d(W-24-statusX)<ui::textPx(app.status,ui::body,previewStatus));
  const int top=140,gap=16,displayH=56,opt=on3287(),optionsH=opt?76:0;
  const int rowH=std::max(previewBelow?180:200,H-top-gap-(opt?optionsH+gap:0)-(displayOpen?displayH+gap:0)-36-32-(previewBelow?26:0));
  const int columns=W-48-gap,listWidth=std::clamp(columns*(W<1100?70:63)/100,W<1100?500:468,820);
  const bool overviewVisible=(GetWindowLongPtrW(app.overview,GWL_STYLE)&WS_VISIBLE)!=0;
- const int lw=overviewVisible?std::min(listWidth,std::max(1,columns-246)):listWidth;
+ const int lw=(overviewVisible||app.ticked.count(fixes::kCrashDumpFix))?std::min(listWidth,std::max(1,columns-(overviewVisible?246:236))):listWidth;
  const int rx=24+lw+gap,rw=columns-lw,tw=rw-24,oy=top+rowH+gap,yd=oy+(opt?optionsH+gap:0),y0=displayOpen?yd:yd-displayH-gap;
  optionsShown=opt;for(HWND c:{app.option,app.option2})ShowWindow(c,opt?SW_SHOWNA:SW_HIDE);
  ui::card(app.window,24,top,lw,rowH);ui::card(app.window,rx,top,rw,rowH);if(opt)ui::card(app.window,24,oy,W-48,optionsH);if(displayOpen)ui::card(app.window,24,y0,W-48,displayH);
  const int noteH=22,listTop=top+12+32+8;ui::place(app.findLabel,36,top+16,40,24);const int rb=std::clamp(ui::fitButton(app.recommend),120,230);ui::place(app.find,80,top+12,lw-24-44-rb-8,32);ui::place(app.recommend,lw+12-rb,top+12,rb,32);ui::place(app.list,36,listTop,lw-24,rowH-24-40-noteH-4);ui::place(app.note,36,top+rowH-12-noteH,lw-24,noteH);ui::place(app.option,40,(opt?oy:top)+8,W-48-32,30);ui::place(app.option2,40,(opt?oy:top)+38,W-48-32,30);
  const int vscroll=ui::scrollbarWidth(app.list);
- const int pad=ui::d(W<1100?20:28),tableWidth=ui::d(lw-24)-vscroll-4,c1=ui::fitColumn(app.list,L"Status",{L"Not checked",L"Could not check",L"Problem found",L"OK"})+pad,c2=ui::fitColumn(app.list,L"Undo",{L"No undo"})+pad,c0=std::max<int>(ui::d(120),tableWidth-c1-c2); // the small columns are sized from their measured header and cells (text width does not scale evenly with DPI); the name takes the rest and ends in an ellipsis when it is too long
+ const int pad=ui::d(lw<460&&app.ticked.count(fixes::kCrashDumpFix)?4:W<1100?20:28),tableWidth=ui::d(lw-24)-vscroll-4,c1=ui::fitColumn(app.list,L"Status",{L"Not checked",L"Could not check",L"Problem found",L"OK"})+pad,c2=ui::fitColumn(app.list,L"Undo",{L"No undo"})+pad,c0=std::max<int>(ui::d(120),tableWidth-c1-c2); // the small columns are sized from their measured header and cells (text width does not scale evenly with DPI); the name takes the rest and ends in an ellipsis when it is too long
  ListView_SetColumnWidth(app.list,0,c0);ListView_SetColumnWidth(app.list,1,c1);ListView_SetColumnWidth(app.list,2,c2);ui::wholeRows(app.list,CategoryCount); // after the columns: a horizontal scroll bar takes height too
  const int textH=rowH-24;ui::place(app.text,rx+12,top+12,tw,textH);ui::place(app.card,rx+12,top+12,tw,textH);ui::place(app.detail,rx+12,top+12,tw,textH);
  ui::place(app.overviewTitle,rx+14,top+16,tw-2,28);ui::place(app.overview,rx+12,top+44,tw,textH-32);sizeOverview();
@@ -926,7 +940,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
   app.nProblem=problems;app.nWarn=warnings;fillList();if(suggest&&problems)selectionChanged();sync();layout();
   setBanner(problems?3:(warnings||incomplete)?2:1,problems?std::to_wstring(problems)+(problems==1?L" problem found on this PC. ":L" problems found on this PC. ")+(allTicked?(problems==1?L"Its fix is ticked below.":L"Their fixes are ticked below."):(problems==1?L"Fix recommended ticks its fix.":L"Fix recommended ticks their fixes.")):warnings?L"No problems found. "+std::to_wstring(warnings)+(warnings==1?L" item is":L" items are")+L" worth a look (marked below).":(incomplete?std::wstring(L"Some checks could not be completed."):std::wstring(L"No problems found on this PC.")));
   updateOverview();if(!app.reviewed&&!app.running){overviewShown=true;refreshPane();}
-  if(!app.reviewed&&!app.running)SetWindowTextW(app.text,(found.empty()?std::wstring(L"Fixes marked Run if needed are resets you can still run. Tick one, then choose Review."):L"Why\r\n\r\n"+found+(problems?L"\r\nChoose Review to see exactly what will change.":L"")).c_str()); // the banner carries the count
+  if(!app.reviewed&&!app.running&&!app.holdText)SetWindowTextW(app.text,(found.empty()?std::wstring(L"Fixes marked Run if needed are resets you can still run. Tick one, then choose Review."):L"Why\r\n\r\n"+found+(problems?L"\r\nChoose Review to see exactly what will change.":L"")).c_str()); // the banner carries the count
   return 0;}
  case msgCount:if(int(wp)==app.countSeq&&app.counting){const size_t n=size_t(lp);app.counting=false;app.counted=true;SetWindowTextW(app.option,(L"Also unhide "+std::to_wstring(n)+(n==1?L" hidden item":L" hidden items")+L" in user folders").c_str());}return 0; // a stale result (selection changed) is dropped
  case msgReview:{std::unique_ptr<ReviewResult> res(reinterpret_cast<ReviewResult*>(lp));
@@ -1196,7 +1210,23 @@ static void reviewListBuiltOffUiThread(){fresh();const auto desk=fixes::expand(L
 static LRESULT sendFix(HWND w,const std::wstring&payload,DWORD tag=0x57465831){COPYDATASTRUCT c{tag,DWORD((payload.size()+1)*sizeof(wchar_t)),const_cast<wchar_t*>(payload.c_str())};return SendMessageW(w,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&c));}
 static bool ticked(unsigned id){return ListView_GetCheckState(app.list,rowOf(id))!=0;}
 // Home sends "--fix <id>" to an open window instead of starting a second copy.
-static void copyDataPreselectsFix(){fresh();HWND w=open();
+static void copyDataPreselectsFix(){
+ fresh();opts.fix=fixes::kCrashDumpFix;
+ fixes::fake::keys()[fixes::crashKey][L"CrashDumpEnabled"]=fixes::dwordVal(0);
+ HWND w=open();
+ CHECK(ticked(9046)&&!app.reviewed&&!IsWindowEnabled(app.run));
+ SetWindowPos(w,nullptr,0,0,ui::d(720),ui::d(640),SWP_NOMOVE|SWP_NOZORDER);
+ RECT pane{},statusRect{};GetClientRect(app.detail,&pane);GetClientRect(app.status,&statusRect);
+ CHECK(pane.right>=ui::d(210)&&statusRect.right>=ui::d(300));
+ CHECK(ListView_GetColumnWidth(app.list,0)>=ListView_GetStringWidth(app.list,L"Crash Dump Setup")+ui::d(28));
+ ListView_SetCheckState(app.list,rowOf(9040),TRUE);reviewNow();
+ CHECK(app.plan.size()==1&&app.plan.front().id==9046&&has(app.reviewText,L"Review it separately")&&has(app.reviewText,L"Small memory dump"));
+ answer=IDCANCEL;click(idRun);CHECK(!app.running&&!fixes::fake::calls());
+ CHECK(GetWindowLongPtrW(app.text,GWL_STYLE)&WS_TABSTOP);
+ answer=kApply;click(idRun);CHECK(until([]{return !app.running;})&&has(textOf(app.text),L"Existing crashes")&&has(app.bannerText,L"Restart Windows"));
+ answer=kUndoAll;click(idUndo);CHECK(until([]{return !app.running;})&&has(textOf(app.status),L"Restart Windows"));closeNow(w);
+ fresh();w=open();CHECK(sendFix(w,L"--fix 9046")==TRUE&&ticked(9046)&&!IsWindowEnabled(app.run));closeNow(w);
+ fresh();w=open();
  ListView_SetCheckState(app.list,rowOf(3393),TRUE);reviewNow();CHECK(until([]{return app.reviewed;}));
  CHECK(sendFix(w,L"--fix 3289")==TRUE&&ticked(3289)&&ticked(3393)&&(ListView_GetItemState(app.list,rowOf(3289),LVIS_SELECTED)&LVIS_SELECTED)&&!app.reviewed&&!IsWindowEnabled(app.run)); // added to the selection; the old review no longer applies
  CHECK(sendFix(w,L"--fix 3287",0x1234)==FALSE&&sendFix(w,L"--fix abc")==FALSE&&sendFix(w,L"--fix 99999")==FALSE&&sendFix(w,L"hello")==FALSE&&!ticked(3287)&&!ticked(3391)); // wrong tag, junk and unknown ids change nothing

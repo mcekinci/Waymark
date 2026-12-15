@@ -10,7 +10,7 @@ call "%~dp0..\vcvars.cmd" amd64 >nul
 if errorlevel 1 exit /b 1
 cd /d "%~dp0..\.."
 call tools\release\build-identity.cmd
-rc /nologo /I resources %WAYMARK_IDENTITY_RC% /D WAYMARK_APP_ICON=\"icons/winpe.ico\" /D WAYMARK_ICON_GALLERY /D "WAYMARK_APP_NAME=\"Waymark PE Hub\"" /fo "%WAYMARK_HUB_WORK%\pe-hub.res" resources\app-icons.rc
+rc /nologo /I resources %WAYMARK_IDENTITY_RC% /D WAYMARK_APP_ICON=\"icons/winpe.ico\" /D WAYMARK_PE_STARTER /D WAYMARK_ICON_GALLERY /D "WAYMARK_APP_NAME=\"Waymark PE Hub\"" /fo "%WAYMARK_HUB_WORK%\pe-hub.res" resources\app-icons.rc
 if errorlevel 1 exit /b 2
 cl /nologo /utf-8 /std:c++17 /MT /EHsc /O2 /W4 %WAYMARK_IDENTITY_CL% /Fo"%WAYMARK_HUB_WORK%\pe-hub.obj" src\pe_hub.cpp "%WAYMARK_HUB_WORK%\pe-hub.res" /link /subsystem:windows /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%WAYMARK_HUB_OUTPUT%"
 exit /b %errorlevel%

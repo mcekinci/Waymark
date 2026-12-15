@@ -179,10 +179,14 @@ runtime = stage / 'Runtime'
 created = set()
 if clean:
     for rel, source in BASE.items():
+        if str(source).lower().endswith('.private') or rel.lower().endswith('.private'):
+            raise ValueError('Private file in base')
         (runtime / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(suite / source, runtime / rel)
     created = set(BASE) | set(replacements)
 else:
+    if any(p.suffix.lower() == '.private' for p in (previous / 'Runtime').rglob('*')):
+        raise ValueError('Private file in prior stage')
     shutil.copytree(previous / 'Runtime', runtime)
 removed = set()
 for file in sorted(runtime.rglob('*')):

@@ -22,6 +22,8 @@ def verify_downloads():
     if (out / 'CHANGES.txt').read_bytes() != (work / 'CHANGES.txt').read_bytes():
         raise ValueError('Download notes differ from the staged release notes')
     public = public_release()
+    if public and (out / 'SHA256SUMS.txt.sig').stat().st_size != 64:
+        raise ValueError('Missing or truncated public update signature')
     notices = {'LICENSE', 'THIRD-PARTY-NOTICES.txt'}
     for name, expected in ((suite_zip, {'Waymark.exe', 'File Manager.exe'}),
                            (files_zip, {'File Manager.exe'})):

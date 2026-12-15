@@ -5,9 +5,11 @@ import json
 import os
 import re
 import stat
+import struct
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 # Third-party exception pinned by path, term and SHA-256.
 ALLOWED = {
@@ -93,15 +95,342 @@ def png_pixels(data):
                 break
 
 
-def contains(patterns, data, excluded=()):
+def occurrences(patterns, data, excluded=()):
     tokens, pattern = patterns
     for token in tokens:
         offset = data.find(token)
         while offset >= 0:
-            if pattern.match(data, offset) and not any(lo <= offset < hi for lo, hi in excluded):
-                return True
+            match = pattern.match(data, offset)
+            if match and not any(lo <= offset and match.end() <= hi for lo, hi in excluded):
+                yield offset, match.end()
             offset = data.find(token, offset + 1)
-    return False
+
+
+def require(condition):
+    if not condition:
+        raise ValueError('unsupported PE structure')
+
+
+class Image:
+    """Only accept file-backed, unambiguous mappings in conventional x86/x64 images."""
+
+    def word(self, pos):
+        return struct.unpack_from('<I', self.raw, pos)[0]
+
+    def __init__(self, raw):
+        self.raw = raw
+        self.records = None
+        pe = self.word(60)
+        require(raw[:2] == b'MZ' and 64 <= pe <= len(raw)-24 and pe % 4 == 0)
+        self.pe = pe
+        signature, machine, count, size, flags = struct.unpack_from('<4sHH12xHH', raw, pe)
+        require(signature == b'PE\0\0' and flags & 2 and 1 <= count <= 96)
+        opt = pe + 24
+        self.wide = machine == 0x8664
+        prefix = 112 if self.wide else 96
+        magic = struct.unpack_from('<H', raw, opt)[0]
+        require((machine, magic) in ((0x8664, 0x20b), (0x14c, 0x10b)))
+        require(size >= prefix and opt + size + 40*count <= len(raw))
+        self.base = self.word(opt + 28) if not self.wide else struct.unpack_from('<Q', raw, opt+24)[0]
+        require(not self.base % 65536)
+        align, file_align = struct.unpack_from('<II', raw, opt+32)
+        image_size, self.headers = struct.unpack_from('<II', raw, opt+56)
+        require(512 <= file_align <= 65536 and align >= max(4096, file_align)
+                and not (align & (align-1) or file_align & (file_align-1)))
+        require(opt + size + 40*count <= self.headers <= len(raw)
+                and not self.headers % file_align and not image_size % align)
+        self.sections = []
+        previous = self.headers
+        for pos in range(opt + size, opt + size + 40*count, 40):
+            name, length, rva, stored, start, attrs = struct.unpack_from('<8sIIII12xI', raw, pos)
+            require(length and rva >= previous and not rva % align)
+            previous = rva + max(length, stored)
+            if stored:
+                require(self.headers <= start and start + stored <= len(raw)
+                        and not (start % file_align or stored % file_align))
+                for section in self.sections:
+                    require(start >= section.stop or start + stored <= section.start)
+            self.sections.append(Section(name.rstrip(b'\0').decode('ascii'), rva, start,
+                                         start + stored, min(stored, length), attrs))
+        require(previous <= image_size < previous + align)
+        number = self.word(opt + prefix - 4)
+        require(number <= 16 and size >= prefix + 8*number)
+        self.dirs = [(0, 0)] * 16
+        for index in range(number):
+            addr, length = struct.unpack_from('<II', raw, opt + prefix + 8*index)
+            if not addr and not length:
+                continue
+            require(addr and length)
+            if index == 4:  # Certificates use file offsets.
+                require(addr % 8 == 0 and addr >= max(s.stop for s in self.sections)
+                        and addr + length <= len(raw))
+                continue
+            self.map(addr, length)
+            for other, span in self.dirs:
+                require(addr + length <= other or other + span <= addr)
+            self.dirs[index] = addr, length
+
+    def map(self, addr, length=1):
+        for s in self.sections:
+            if s.rva <= addr and addr + length <= s.rva + s.length:
+                return s.start + addr - s.rva, s
+        raise ValueError('unmapped address')
+
+    def section(self, pos):
+        return next((s for s in self.sections if s.start <= pos < s.stop), None)
+
+    def data(self, addr, length):
+        pos, s = self.map(addr, length)
+        require(s.readonly() and not self.directory_overlap(addr, length))
+        return pos
+
+    def directory_overlap(self, addr, length, skip=None):
+        return any(i != skip and addr < r+n and r < addr+length
+                   for i, (r, n) in enumerate(self.dirs) if n)
+
+    def resource_strings(self):
+        # RT_STRING entries are counted, not terminated. A length word does
+        # not satisfy the ordinary boundary regex for a standalone label.
+        addr, size = self.dirs[2]
+        if not size:
+            return
+        base, _ = self.map(addr, size)
+        visited = set()
+
+        def entries(offset):
+            require(offset not in visited and offset+16 <= size)
+            visited.add(offset)
+            count = sum(struct.unpack_from('<HH', self.raw, base+offset+12))
+            require(offset+16+8*count <= size)
+            for i in range(count):
+                yield struct.unpack_from('<II', self.raw, base+offset+16+i*8)
+
+        for kind, blocks in entries(0):
+            if kind != 6:
+                continue
+            require(blocks & 0x80000000)
+            for _, languages in entries(blocks & 0x7fffffff):
+                require(languages & 0x80000000)
+                for _, leaf in entries(languages & 0x7fffffff):
+                    require(leaf+16 <= size)
+                    rva, length = struct.unpack_from('<II', self.raw, base+leaf)
+                    require(addr <= rva and rva+length <= addr+size)
+                    pos = base + rva-addr
+                    end = pos + length
+                    for _ in range(16):
+                        require(pos+2 <= end)
+                        length = 2*struct.unpack_from('<H', self.raw, pos)[0]
+                        pos += 2
+                        require(pos+length <= end)
+                        if length:
+                            yield pos, pos+length
+                        pos += length
+
+    def check_names(self, addr):
+        # A directory may reference strings outside its own span. A name
+        # pointing into a numeric field takes precedence over its binary use.
+        def name(rva):
+            pos, section = self.map(rva)
+            end = self.raw.find(b'\0', pos, section.start + section.length)
+            require(end >= pos and not (rva <= addr <= rva + end-pos))
+
+        exports, length = self.dirs[0]
+        if exports:
+            require(length >= 40)
+            pos, _ = self.map(exports, length)
+            name(self.word(pos+12))
+            count = self.word(pos+24)
+            if count:
+                table, _ = self.map(self.word(pos+32), count*4)
+                for i in range(count):
+                    name(self.word(table+4*i))
+
+        width = 8 if self.wide else 4
+        for directory, stride in ((1, 20), (13, 32)):
+            start, length = self.dirs[directory]
+            if not start:
+                continue
+            base, _ = self.map(start, length)
+            for pos in range(base, base+length-stride+1, stride):
+                if not any(self.raw[pos:pos+stride]):
+                    break
+                if directory == 1:
+                    name(self.word(pos+12))
+                    lookup = self.word(pos) or self.word(pos+16)
+                else:
+                    require(self.word(pos) == 1)
+                    name(self.word(pos+4))
+                    lookup = self.word(pos+16)
+                slot, section = self.map(lookup, width)
+                while slot+width <= section.start + section.length:
+                    value = int.from_bytes(self.raw[slot:slot+width], 'little')
+                    if not value:
+                        break
+                    if value < 1 << (8*width-1):
+                        name(value+2)
+                    slot += width
+                else:
+                    raise ValueError('unterminated import table')
+            else:
+                raise ValueError('unterminated import directory')
+
+    def functions(self):
+        addr, size = self.dirs[3]
+        require(addr % 4 == 0 and size and size % 12 == 0)
+        start, s = self.map(addr, size)
+        require(s.readonly())
+        last = 0
+        for pos in range(start, start+size, 12):
+            begin, end, unwind = struct.unpack_from('<III', self.raw, pos)
+            require(last <= begin < end and not unwind % 4)
+            require(self.map(begin, end-begin)[1].code())
+            info = self.data(unwind, 4)
+            version, prolog, slots, frame = self.raw[info:info+4]
+            require(version & 7 in (1, 2) and version >> 3 <= 4 and prolog <= end-begin)
+            tail = 4 + ((slots+1) & ~1)*2
+            self.data(unwind, tail + (12 if version >> 3 == 4 else 4 if version >> 3 else 0))
+            yield pos, begin, end, info + tail, version >> 3
+            last = end
+
+    def action_table(self, addr, starts, handlers):
+        # MSVC compressed exception data. Follow a language handler's FuncInfo
+        # to a short unwind map of funclet RVAs (one-byte counts and links).
+        for tail in handlers:
+            handler, record = struct.unpack_from('<II', self.raw, tail)
+            if not record or record >= addr:
+                continue
+            try:
+                if not self.map(handler)[1].code():
+                    continue
+                info = self.data(record, 9)
+                if self.raw[info] != 0x28:
+                    continue
+                table = self.word(info+1)
+                if not table < addr < table+636 or (addr-table-2) % 5:
+                    continue
+                count = self.raw[self.data(table, 1)]
+                if count & 1 or count < 4:
+                    continue
+                size = 1 + 5*(count >> 1)
+                pos = self.data(table, size)
+                if addr+4 > table+size or self.word(info+5) != table+size:
+                    continue
+                self.data(table+size, 1)
+                if all(self.raw[pos+i] == (14 if i == 1 else 46)
+                       and self.word(pos+i+1) in starts for i in range(1, size, 5)):
+                    return True
+            except (ValueError, struct.error):
+                continue
+        return False
+
+    def instruction(self, pos, addr, begin, end):
+        raw = self.raw
+        delta = struct.unpack_from('<i', raw, pos)[0]
+        if raw[pos-3:pos] == b'\x48\xff\x25' and begin <= addr-3 and addr+4 == end:
+            target = addr + 4 + delta
+            iat, size = self.dirs[12]
+            require(iat <= target <= iat+size-8 and not target % 8)
+            slot, s = self.map(target, 8)
+            require(s.readonly() and any(raw[slot:slot+8]))
+            return 'RIP-relative import jump'
+        if raw[pos-2:pos] == b'\x80\x3d' and raw[pos+4] == 0:
+            left, right = addr-2, addr+5
+        elif raw[pos-3:pos] == b'\x44\x38\x2d':
+            left, right = addr-3, addr+4
+        else:
+            return
+        require(begin <= left and right+2 <= end)
+        branch = pos + right-addr
+        require(raw[branch] == 0x75 and begin <= right+2+struct.unpack_from('b', raw, branch+1)[0] < end)
+        target = right + delta
+        _, s = self.map(target)
+        require(s.attrs & 0xe0000000 == 0xc0000000 and not self.directory_overlap(target, 1))
+        return 'RIP-relative byte compare'
+
+    def relocated(self, addr, pos):
+        target = self.word(pos) - self.base
+        require(addr % 4 == 0 and self.map(target)[1].code() and not self.directory_overlap(target, 1))
+        page_dir, size = self.dirs[5]
+        start, section = self.map(page_dir, size)
+        require(section.readonly() and not page_dir % 4)
+        stop = start + size
+        hits = 0
+        while start < stop:
+            page, length = struct.unpack_from('<II', self.raw, start)
+            require(not page % 4096 and length >= 8 and not length % 4 and start+length <= stop)
+            for entry, in struct.iter_unpack('<H', self.raw[start+8:start+length]):
+                if entry >> 12 == 3 and page + (entry & 4095) == addr:
+                    hits += 1
+            start += length
+        return hits == 1
+
+    def rich(self, pos):
+        end = pos+1
+        require(end % 4 == 0 and 88 <= end <= self.pe-8 and self.raw[end:end+4] == b'Rich')
+        key = self.word(end+4)
+
+        def rotate(n, bits):
+            bits %= 32
+            return (n << bits) | (n >> (32-bits))
+
+        for start in range(end-24, 63, -8):
+            if self.word(start) ^ key != 0x536e6144:
+                continue
+            require(all(self.word(i) == key for i in range(start+4, start+16, 4)))
+            total = start + sum(rotate(self.raw[i], i) for i in range(start) if not 60 <= i < 64)
+            total += sum(rotate(self.word(i)^key, self.word(i+4)^key)
+                         for i in range(start+16, end, 8))
+            return total & 0xffffffff == key
+        return False
+
+    def classify(self, pos, stop):
+        try:
+            if not self.wide and stop-pos == 3 and pos < self.pe and self.rich(pos):
+                return 'Rich checksum boundary'
+            s = self.section(pos)
+            if not s:
+                return
+            addr = s.rva + pos-s.start
+            if pos+4 > s.start+s.length or self.directory_overlap(addr, 4, 3 if self.wide else None):
+                return
+            self.check_names(addr)
+            if not self.wide:
+                if s.readonly() and self.relocated(addr, pos):
+                    return 'HIGHLOW code pointer'
+                return
+            reason = None
+            starts, handlers = set(), set()
+            if self.records is None:
+                self.records = tuple(self.functions())
+            for record, begin, end, tail, flags in self.records:
+                if pos in (record, record+4):
+                    reason = 'exception-table function RVA'
+                elif begin <= addr < end:
+                    reason = self.instruction(pos, addr, begin, end)
+                starts.add(begin)
+                if flags == 3:
+                    handlers.add(tail)
+            if reason:
+                return reason
+            if s.readonly() and self.action_table(addr, starts, handlers):
+                return 'exception action RVA'
+        except (ValueError, IndexError, struct.error):
+            return
+
+
+class Section(NamedTuple):
+    name: str
+    rva: int
+    start: int
+    stop: int
+    length: int
+    attrs: int
+
+    def readonly(self):
+        return self.attrs & 0xe0000000 == 0x40000000
+
+    def code(self):
+        return self.attrs & 0xe0000020 == 0x60000020
 
 
 def public_binary_words(raw, path, digest):
@@ -115,52 +444,6 @@ def public_binary_words(raw, path, digest):
     if offset >= 0:
         start = offset + len(prefix)
         exclusions['F' + 'Mod'] = ((start, start + len(math_word)),)
-
-    # These two linker records contain incidental bytes, one in an x64
-    # exception-table RVA and one across the start of the x86 Rich trailer.
-    # Exclude one matching occurrence in the named binary, leaving all other
-    # occurrences and encodings subject to the existing scan.
-    linker_records = {
-        'Apps/Legacy/X64/Processes/WaymarkProcesses.exe':
-            (COMPILER_SWITCH[1:-1], '20 53 00 00 67 53 00 00 98 ce 13 00', 4),
-        # A RIP-relative byte compare in WayDisk whose displacement bytes spell the label.
-        'Apps/Support/X64/WaymarkDiskImageClone.exe':
-            (COMPILER_SWITCH[1:-1], '80 3d 47 53 09 00 00 75 10 bf be c8 d2 00', 2),
-        # 0.9.9 rebuild: WDIAG references RVA 0x97367, whose bytes spell the label, once in .rdata
-        # and twice in the .pdata exception table.
-        'Apps/Legacy/X64/WaymarkWdiag.exe': [
-            (COMPILER_SWITCH[1:-1], '2e 3e 73 09 00 2e 67 73 09 00 0c 61 08 00', 6),
-            (COMPILER_SWITCH[1:-1], '0c 00 3e 73 09 00 67 73 09 00 f4 62 0c 00', 6),
-            (COMPILER_SWITCH[1:-1], '09 00 f4 62 0c 00 67 73 09 00 8d 73 09 00', 6)],
-        # An x64 exception-table RVA in WayStart (0.9.8) whose bytes spell the label.
-        'Apps/Legacy/X64/WaymarkWayStart.exe':
-            (COMPILER_SWITCH[1:-1], 'a0 71 09 00 67 73 09 00 f8 3a 15 00 70 73', 4),
-        'Apps/Support/X86/WaymarkWayClean.exe':
-            ('M' + 'RI', '04 6c 7b cd 06 6d 52 69 63 68 7a cd 06 6d', 5),
-        # 0.9.9: RIP-relative displacements in .text (NetworkCatalog, NetworkRescue, WayLate), an exception-table
-        # RVA in .pdata (Job) and a 32-bit address in x86 Home's .rdata whose bytes spell the labels.
-        'Apps/Support/X64/WaymarkNetworkCatalog.exe':
-            (COMPILER_SWITCH[1:-1], '0f 95 c4 44 38 2d 67 53 09 00 75 08 4c 39', 6),
-        'Apps/Support/X64/WaymarkNetworkRescue.exe':
-            (COMPILER_SWITCH[1:-1], '0f 95 c4 44 38 2d 67 53 09 00 75 08 4c 39', 6),
-        'Apps/Support/X64/WaymarkWayLate.exe':
-            (COMPILER_SWITCH[1:-1], '83 c4 28 48 ff 25 47 73 00 00 cc cc cc 48', 6),
-        'Apps/Workspace/X64/WaymarkJob.exe':
-            (COMPILER_SWITCH[1:-1], '0a 00 68 52 00 00 47 53 00 00 30 ff 0a 00', 6),
-        # 0.9.9.1: x64 exception-table RVAs in .pdata (WayFix, Home) whose bytes spell the label.
-        'Apps/Support/X64/WaymarkWayFix.exe':
-            (COMPILER_SWITCH[1:-1], '0b 00 3e 73 09 00 67 73 09 00 60 bb 0b 00', 6),
-        'Apps/Legacy/X64/WaymarkHome.exe':
-            (COMPILER_SWITCH[1:-1], '11 00 30 71 0a 00 47 73 0a 00 04 1f 12 00', 6),
-        'Apps/Legacy/X86/WaymarkHome.exe':
-            ('M' + 'RI', '49 00 04 00 00 00 6d 72 49 00 05 00 00 00', 6),
-    }
-    records = linker_records.get(re.sub(r'^(?:PE/)?payload/', '', path), [])
-    for label, marker, word_offset in records if isinstance(records, list) else [records]:
-        offset = raw.find(bytes.fromhex(marker))
-        if offset >= 0:
-            start = offset + word_offset
-            exclusions[label] = exclusions.get(label, ()) + ((start, start + len(label)),)
 
     # The pinned archive DLL names the Apple IIGS using the ZIP platform label.
     # Match the surrounding bytes because this label moves between engine builds.
@@ -236,7 +519,7 @@ def index_files(root, match_files):
             raise ValueError('could not read the git index')
 
 
-def scan(root, sources=False, public=False, index=False, match_files=False):
+def scan(root, sources=False, public=False, index=False, match_files=False, verbose=False):
     policy = read_policy(public)
     strict = policy['legacy'] | policy['known']
     terms = policy['retired'] | strict
@@ -259,13 +542,47 @@ def scan(root, sources=False, public=False, index=False, match_files=False):
         digest = hashlib.sha256(raw).hexdigest() if raw is not None else None
         binary_words = public_binary_words(raw, path, digest) if public else {}
         file_count += raw is not None
+        image = None
+        strings = []
+        if public and raw and raw.startswith(b'MZ') and Path(path).suffix.lower() in ('.exe', '.dll', '.sys'):
+            try:
+                image = Image(raw)
+                strings.extend(image.resource_strings())
+            except (ValueError, struct.error):
+                image = None  # Unsupported images still get the complete text scan.
         for label in terms:
-            name_hit = contains(compiled['ascii'][label], name)
-            content_hit = any(contains(compiled[encoding][label],
-                                       switch_checked.get(encoding, data) if label == switch_label else data,
-                                       (pixels if label == switch_label else ())
-                                       + (binary_words.get(label, ()) if encoding == 'ascii' else ()))
-                              for encoding in encodings)
+            name_hit = next(occurrences(compiled['ascii'][label], name), None)
+            content_hit = None
+            for encoding in encodings:
+                checked = switch_checked.get(encoding, data) if label == switch_label else data
+                excluded = pixels if label == switch_label else ()
+                if encoding == 'ascii':
+                    excluded += binary_words.get(label, ())
+                for pos, stop in occurrences(compiled[encoding][label], checked, excluded):
+                    section = image.section(pos) if image else None
+                    location = section.name if section else 'outside sections'
+                    if image and pos < image.headers:
+                        location = 'headers'
+                    reason = None
+                    if (image and encoding == 'ascii' and label in policy['short_labels']
+                            and 2 <= stop-pos <= 3):
+                        reason = image.classify(pos, stop)
+                    if reason:
+                        if verbose:
+                            print(f'FIELD {label}: {path} {encoding} 0x{pos:08x} {location} {reason}')
+                    elif not content_hit:
+                        content_hit = f'{encoding} 0x{pos:08x} {location} (no verified exception)'
+                        if not verbose:
+                            break
+                if content_hit and not verbose:
+                    break
+            if not content_hit and label == switch_label:
+                for start, stop in strings:
+                    text = without_compiler_switch(data[start:stop], 'utf-16-le')
+                    hit = next(occurrences(compiled['utf-16-le'][label], text), None)
+                    if hit:
+                        content_hit = f'utf-16-le 0x{start+hit[0]:08x} (string resource)'
+                        break
             if not (name_hit or content_hit):
                 continue
             if (not name_hit and label in policy['retired'] and digest is not None
@@ -280,7 +597,8 @@ def scan(root, sources=False, public=False, index=False, match_files=False):
                 print(f'KNOWN (decide later) {label}: {path}')
             else:
                 blocked_count += 1
-                print(f'BLOCK {label}: {path}')
+                detail = f'path at 0x{name_hit[0]:08x}' if name_hit else content_hit
+                print(f'BLOCK {label}: {path} ({detail})')
 
     scope = 'Index' if index else 'Public' if public else 'Legacy'
     print(f'{scope} scan: {file_count} files scanned; {blocked_count} hits '
@@ -295,6 +613,7 @@ if __name__ == '__main__':
     parser.add_argument('--public', action='store_true', help='block private component names in source')
     parser.add_argument('--index', action='store_true', help='read staged Git paths and blobs')
     parser.add_argument('--match-files', action='store_true', help='verify index blobs equal the generated files')
+    parser.add_argument('--verbose', action='store_true', help='list verified PE fields')
     parser.add_argument('--optional', action='store_true',
                         help='skip with a notice when the private term list is absent (clean public builds)')
     options = parser.parse_args()
@@ -306,7 +625,7 @@ if __name__ == '__main__':
     if options.index and not options.public or options.match_files and not options.index:
         parser.error('--index needs --public and --match-files needs --index')
     try:
-        raise SystemExit(scan(options.root, options.sources, options.public, options.index, options.match_files))
+        raise SystemExit(scan(options.root, options.sources, options.public, options.index, options.match_files, options.verbose))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'Legacy scan error: {error}', file=sys.stderr)
         raise SystemExit(1)

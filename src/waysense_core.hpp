@@ -153,6 +153,39 @@ inline bool addSeries(std::vector<SeriesKey>& picked,const SeriesKey& k){
  if(picked.size()>=TimelineSeries)picked.erase(picked.begin());
  picked.push_back(k);return true;
 }
+enum class Preset {Overview,Cpu,Graphics,Storage,Battery,Temperatures,Custom};
+inline constexpr const wchar_t* presetNames[]={L"Overview",L"CPU",L"Graphics",L"Storage",L"Battery",L"Temperatures",L"Custom"};
+inline Preset savedPreset(const std::wstring& name){
+ for(int i=0;i<static_cast<int>(Preset::Custom);++i)if(name==presetNames[i])return static_cast<Preset>(i);
+ return Preset::Overview;
+}
+inline std::vector<SeriesKey> presetSeries(const Board& board,Preset preset,const std::wstring& drive={}){
+ std::vector<SeriesKey> result;
+ auto add=[&](const Series* s){if(s&&s->fresh)addSeries(result,{s->group,s->name});};
+ auto find=[&](const wchar_t* prefix,const wchar_t* name)->const Series*{
+  for(const auto& s:board.rows())if(s.fresh&&s.group.rfind(prefix,0)==0&&s.name==name)return &s;
+  return nullptr;
+ };
+ const auto* cpu=find(L"CPU",L"Package temperature");
+ if(!cpu)cpu=board.hottest(L"CPU");
+ switch(preset){
+ case Preset::Overview:case Preset::Cpu:
+  add(cpu);add(find(L"CPU",L"Load (total)"));
+  add(preset==Preset::Cpu?find(L"CPU",L"Package power"):find(L"GPU",L"Load"));break;
+ case Preset::Graphics:
+  add(find(L"GPU",L"Temperature"));add(find(L"GPU",L"Load"));add(find(L"GPU",L"Power (of its limit)"));break;
+ case Preset::Storage:{
+  auto group=drive;
+  if(group.empty())for(const auto& s:board.rows())if(s.fresh&&s.group.rfind(L"Drive",0)==0&&
+   (s.kind==Kind::Temperature||s.kind==Kind::Throughput)){group=s.group;break;}
+  for(auto name:{L"Temperature",L"Read activity",L"Write activity"})add(board.find(group,name));
+  break;}
+ case Preset::Battery:add(find(L"Battery",L"Charge"));add(find(L"Battery",L"Charge rate"));add(board.hottest(L"Battery"));break;
+ case Preset::Temperatures:add(cpu);add(board.hottest(L"GPU"));add(board.hottest(L"Drive"));break;
+ case Preset::Custom:break;
+ }
+ return result;
+}
 // Series of one kind share a scale. Each series gets its scale's place: 0 is labelled on the left, 1 on the right,
 // 2 in its legend chip.
 inline std::vector<int> scaleSlots(const std::vector<Kind>& kinds){

@@ -1,9 +1,14 @@
 #include "../src/network_catalog_download.hpp"
 #include <cstdio>
+#include <cassert>
 
 int main(){
  using namespace network_catalog;
- const auto scratch=fs::absolute(L"build/review-round2")/(L"waynet-"+std::to_wstring(GetCurrentProcessId()));
+ const auto entries=loadInventory(fs::current_path());
+ std::uint64_t archives=0,expanded=0;
+ for(const auto& e:entries){archives+=e.bytes;expanded+=e.extracted;}
+ assert(entries.size()==49&&archives==246920470&&expanded==1036567446);
+ const auto scratch=fs::absolute(L"build/feedback-phase2")/(L"waynet-"+std::to_wstring(GetCurrentProcessId()));
  SetEnvironmentVariableW(L"WAYMARK_OWNER_EXE",(scratch/L"usb"/L"Waymark.exe").c_str());
  SetEnvironmentVariableW(L"LOCALAPPDATA",(scratch/L"local").c_str());
  const auto usb=packRoot(portableData()),pc=packRoot(localData());

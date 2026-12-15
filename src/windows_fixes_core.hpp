@@ -4,6 +4,7 @@
 // WINDOWS_FIXES_INERT they land in fixes::fake (in memory), so tests never touch the real system. Display presets
 // (fixes::display, 2961-2964) are not catalog steps: they go through display::request, with an automatic revert.
 #include <windows.h>
+#include "crash_dump_readiness.hpp"
 #include <shlobj.h>
 #include <userenv.h>
 #include <lm.h>
@@ -40,7 +41,7 @@
 #pragma comment(lib,"uuid.lib")    // FOLDERID_ProgramData
 namespace fixes {
 constexpr size_t maxBackup=16u<<20;
-constexpr unsigned kSystemFileRepair=9020,kSafeModeFix=9022,kCheckDiskFix=9023,kHijackFix=9026,kFilterFix=9006,kProfileFix=wayfix_undo::profileFixId,kGroupPolicyFix=9041,kGhostFix=9042;
+constexpr unsigned kSystemFileRepair=9020,kSafeModeFix=9022,kCheckDiskFix=9023,kHijackFix=9026,kFilterFix=9006,kProfileFix=wayfix_undo::profileFixId,kGroupPolicyFix=9041,kGhostFix=9042,kCrashDumpFix=crash_dump::fixId;
 // System File Repair, set by the window before Apply: which Windows (the running one unless Waymark PE picked another),
 // whether DISM takes its files from Windows media, progress (phase 0 DISM, 1 SFC; permille) and the window's Stop.
 namespace repair{inline sfr::Target target;inline bool useMedia=false;inline std::function<void(int,int)> progress;inline std::function<bool()> stop;}
@@ -57,7 +58,7 @@ enum class StepKind{RegistrySet,RegistryDelete,ServiceStartType,Command,FileAttr
 // data: DWORD value, start type, or the attribute bits FileAttributes clears. extra: REG_SZ text for RegistrySet (empty = use
 // data), the new leaf name for rename, the content for write, the '|'-separated file names for delete (target then lists '|'-separated folders).
 // FileAttributes always clears `data` bits on the files under target (recursive, skipping reparse points, desktop.ini and Thumbs.db); subfolders lose only Hidden.
-struct Step{StepKind kind;std::wstring target,value;DWORD data=0;std::wstring extra;unsigned char option=0;DWORD regType=0;std::optional<std::string> multiBytes,expectedMultiBytes;}; // option: 0 always runs; n>0 runs only when option n is chosen (bit n-1 of the chosen mask)
+struct Step{StepKind kind;std::wstring target,value;DWORD data=0;std::wstring extra;unsigned char option=0;DWORD regType=0;std::optional<std::string> multiBytes,expectedMultiBytes;std::optional<crash_dump::Snapshot> dumpBefore;}; // option: 0 always runs; n>0 runs only when option n is chosen (bit n-1 of the chosen mask)
 // regType: REG_MULTI_SZ makes a RegistrySet write the '|'-separated names in extra as a multi-string (empty extra = an empty list); 0 = REG_SZ / DWORD as above.
 // group: Repairs, Display or FFS. restartNeeded: the change finishes only after Windows restarts. A Fix with no steps cannot run (see runnable).
 // policy: it removes policies; on a domain PC an administrator may have set them, so Check this PC only warns (never "Problem",
@@ -97,9 +98,9 @@ inline bool validMultiSz(const Val& v){
  if(v.type!=REG_MULTI_SZ||v.bytes.size()<2*sizeof(wchar_t)||v.bytes.size()%sizeof(wchar_t))return false;
  return multiSzVal(multiSzNames(v)).bytes==v.bytes;
 }
-inline std::wstring valText(const Val&v){if(v.type==REG_MULTI_SZ){std::wstring t;for(auto&n:multiSzNames(v))t+=(t.empty()?L"":L", ")+n;return t.empty()?L"(empty list)":t;}
+inline std::wstring valText(const Val&v,bool paging=false){if(v.type==REG_MULTI_SZ){std::wstring t;for(auto&n:multiSzNames(v))t+=(t.empty()?L"":L", ")+(paging?crash_dump::pagingText(n):n);return t.empty()?L"(empty list)":t;}
  if(v.type==REG_DWORD&&v.bytes.size()==4){DWORD d=0;memcpy(&d,v.bytes.data(),4);return std::to_wstring(d);}
- if(v.type==REG_SZ&&v.bytes.size()>=sizeof(wchar_t))return std::wstring(reinterpret_cast<const wchar_t*>(v.bytes.data()),v.bytes.size()/sizeof(wchar_t)-1);return L"(other data)";}
+ if((v.type==REG_SZ||v.type==REG_EXPAND_SZ)&&v.bytes.size()>=sizeof(wchar_t))return std::wstring(reinterpret_cast<const wchar_t*>(v.bytes.data()),v.bytes.size()/sizeof(wchar_t)-1);return L"(other data)";}
 
 // ---- real system access ----
 namespace sys {
@@ -916,6 +917,7 @@ inline std::vector<Fix> buildCatalog(){std::vector<Fix> c;
   c.push_back({kProfileFix,L"Temporary Profile Fix",L"Points an account Windows signs in with a temporary profile back at its own profile. The ProfileList key is saved first (found when you open Review).",{},ffs,true,false,true});
   c.push_back({9039,L"Time Sync Fix",L"Registers the Windows Time service again with its defaults, starts it and asks it to sync the clock.",
    {stop(L"w32time"),{StepKind::Command,w32+L" /unregister"},{StepKind::Command,w32+L" /register"},start(L"w32time"),{StepKind::Command,w32+L" /resync /nowait",L"nothing to undo"}},ffs,false,false,true});
+  c.push_back({kCrashDumpFix,L"Crash Dump Setup",L"Enables small memory dumps so WayBSOD can check the stop code and drivers.",{},ffs,true,false,true});
   c.push_back({9040,L"Page File Reset",L"Lets Windows manage the paging file size again. Restart Windows to finish.",
    {{StepKind::RegistrySet,L"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management",L"PagingFiles",0,L"?:\\pagefile.sys",0,REG_MULTI_SZ}},ffs,true,false,true});
   c.push_back({kGroupPolicyFix,L"Group Policy Cache Reset",L"Renames the local Group Policy folders and applies the empty policy, removing settings tweak tools left behind. Undo renames them back; a restart then applies the old policy again.",
@@ -988,7 +990,7 @@ inline bool permanent(const Step&s){return s.kind==StepKind::StoreRegister||(s.k
 // Scanned fixes whose scan yields commands (bcdedit, reg.exe) cannot be undone, though their steps are empty until Review.
 inline bool undoable(const Fix&f,unsigned options=~0u){if(f.id==kSafeModeFix||f.id==kProfileFix||f.id==kGhostFix)return false;for(auto&s:f.steps)if((s.option==0||(options&(1u<<(s.option-1)))!=0)&&permanent(s))return false;return true;}
 inline std::wstring startName(DWORD d){switch(d){case 0:return L"Boot";case 1:return L"System";case 2:return L"Automatic";case 3:return L"Manual";case 4:return L"Disabled";}return std::to_wstring(d);}
-inline Val stepVal(const Step&s){if(s.multiBytes)return {REG_MULTI_SZ,*s.multiBytes};return s.regType==REG_MULTI_SZ?multiSzVal(s.extra.empty()?std::vector<std::wstring>{}:split(s.extra)):s.extra.empty()?dwordVal(s.data):szVal(s.extra);}
+inline Val stepVal(const Step&s){if(s.regType==REG_EXPAND_SZ)return {REG_EXPAND_SZ,szVal(s.extra).bytes};if(s.multiBytes)return {REG_MULTI_SZ,*s.multiBytes};return s.regType==REG_MULTI_SZ?multiSzVal(s.extra.empty()?std::vector<std::wstring>{}:split(s.extra)):s.extra.empty()?dwordVal(s.data):szVal(s.extra);}
 // The first leaf under dir (ends with '\') that is free: leaf, then leaf-2, leaf-3 ... Nothing is ever overwritten.
 inline std::wstring freeName(const std::wstring&dir,const std::wstring&leaf){std::wstring n=leaf;for(int i=2;FIX_SYS_FILE_EXISTS(dir+n);++i)n=leaf+L"-"+std::to_wstring(i);return n;}
 inline std::wstring renameTo(const Step&s){const auto t=nativePath(expand(s.target),isWow64());return t.substr(0,t.rfind(L'\\')+1)+freeName(t.substr(0,t.rfind(L'\\')+1),s.extra);} // native path the rename will use
@@ -996,7 +998,7 @@ inline std::wstring renameTo(const Step&s){const auto t=nativePath(expand(s.targ
 inline std::wstring copyTo(const Step&s){const auto e=expand(s.extra);if(!(s.data&2))return e;const auto dir=e.substr(0,e.rfind(L'\\')+1);return dir+freeName(nativePath(dir,isWow64()),e.substr(dir.size()));}
 inline std::wstring describe(const Step&s){
  switch(s.kind){
- case StepKind::RegistrySet:return L"Set "+s.target+L"\\"+(s.value.empty()?L"(Default)":s.value)+L" = "+(s.regType==REG_MULTI_SZ?valText(stepVal(s)):s.extra.empty()?std::to_wstring(s.data):s.extra);
+ case StepKind::RegistrySet:return L"Set "+s.target+L"\\"+(s.value.empty()?L"(Default)":s.value)+L" = "+(s.regType==REG_MULTI_SZ?valText(stepVal(s),s.value==L"PagingFiles"):s.extra.empty()?std::to_wstring(s.data):s.extra);
  case StepKind::RegistryDelete:return L"Delete "+s.target+(s.value.empty()?L"":L"\\"+s.value);
  case StepKind::ServiceStartType:{DWORD cur=0;const DWORD e=FIX_SYS_SVC_GET(s.target,cur);return L"Service "+s.target+L": start type "+(e?L"not installed":startName(cur))+L" -> "+startName(s.data);}
  case StepKind::ServiceControl:return (s.value==L"start"?L"Start service ":L"Stop service ")+s.target;
@@ -1067,14 +1069,19 @@ inline size_t affectedCount(const Step&s){return affected(s).size();}
 // lists the files it would change, at most 200 names in the whole review), then whether Undo all can reverse it.
 inline bool runs(const Step&s,unsigned options){return s.option==0||(options&(1u<<(s.option-1)))!=0;}
 inline std::wstring review(const std::vector<const Fix*>&chosen,unsigned options=0){std::wstring out;size_t listed=0;constexpr size_t cap=200;
- if(!chosen.empty())out=L"Applies to Windows account: "+accountName()+L"\r\n\r\n";
+ if(!chosen.empty()&&(chosen.size()!=1||chosen.front()->id!=kCrashDumpFix))out=L"Applies to Windows account: "+accountName()+L"\r\n\r\n";
  for(auto f:chosen){out+=std::wstring(f->name)+L"\r\n";const Step*stuck=nullptr;
+  if(f->id==kCrashDumpFix&&f->steps.empty()){out+=L"  "+f->scanNotice+L"\r\n  No changes.\r\n\r\n";continue;}
   if(!f->scanNotice.empty())out+=L"  "+f->scanNotice+L"\r\n";
+  if(f->id==kCrashDumpFix){
+   for(const auto& step:f->steps)out+=L"  "+step.value+L" = "+valText(stepVal(step))+(step.regType==REG_EXPAND_SZ?L" (REG_EXPAND_SZ)\r\n":L" (REG_DWORD)\r\n");
+   out+=L"\r\n";continue;
+  }
   if(f->id==9006&&f->steps.empty()){if(f->scanNotice.empty())out+=L"  All driver classes have valid upper and lower filters.\r\n";out+=L"\r\n";continue;}
   if(f->id==kProfileFix&&f->steps.empty()){if(f->scanNotice.empty())out+=L"  No active temporary profile could be verified.\r\n";out+=L"\r\n";continue;}
   if(f->id==kGhostFix&&f->steps.empty()){out+=L"  No disconnected device was ticked, so nothing is removed.\r\n\r\n";continue;}
   for(auto&s:f->steps){if(!runs(s,options))continue;out+=L"  "+describe(s);
-   if(s.kind==StepKind::RegistrySet){Val v;out+=FIX_SYS_REG_GET(s.target,s.value,v)==0?L" (now: "+valText(v)+L")":L" (not set now)";}
+   if(s.kind==StepKind::RegistrySet){Val v;out+=FIX_SYS_REG_GET(s.target,s.value,v)==0?L" (now: "+valText(v,s.value==L"PagingFiles")+L")":L" (not set now)";}
    DWORD readErr=0;std::vector<Item> hit;if(s.kind==StepKind::FileAttributes){hit=affected(s,&readErr);out+=L" ("+std::to_wstring(hit.size())+(hit.size()==1?L" item)":L" items)");}
    if(permanent(s))out+=L" (cannot be undone)";
    out+=L"\r\n";if(!stuck&&permanent(s))stuck=&s;
@@ -1133,14 +1140,73 @@ inline std::wstring profileNotice(const std::vector<std::wstring>& names,size_t 
 }
 // Ghost Device Cleanup: instance IDs the technician ticked when Review opened (set on the window's thread before the review starts).
 inline std::vector<std::wstring>&ghostPicks(){static std::vector<std::wstring> v;return v;}
-inline bool scanned(unsigned id){return id==kFilterFix||id==kSafeModeFix||id==kCheckDiskFix||id==kHijackFix||id==kProfileFix||id==kGhostFix;}
+inline const std::wstring crashKey=std::wstring(offline::currentSetKey)+crash_dump::key;
+inline const std::wstring pagingKey=std::wstring(offline::currentSetKey)+crash_dump::memory;
+inline bool dumpTarget(){
+ const auto& s=offline::state();
+ if(s.suspended)return false;
+ if(!s.on)return !job_findings::detail::winPE();
+ if(s.controlSet.empty()||s.identity.empty()||s.identity!=offline::installationIdentity(s.windows))return false;
+ const auto root=L"HKLM\\"+s.systemMount;
+ Val current;
+ return !FIX_SYS_NS::regGet(root+L"\\Select",L"Current",current)&&current.type==REG_DWORD&&
+  current.bytes==dwordVal(wcstoul(s.controlSet.c_str()+10,nullptr,10)).bytes&&offline::controlSetExists(root+L"\\"+s.controlSet);
+}
+inline crash_dump::Snapshot dumpSnapshot(){
+ crash_dump::Snapshot data;
+ if(!dumpTarget())return data;
+ const auto& state=offline::state();
+ data.offline=state.on;
+ data.windows=data.offline?state.windows:windowsDir();
+ data.identity=data.offline?state.identity+L"|"+state.systemMount+L"|"+state.controlSet:L"live";
+ for(size_t i=0;i<crash_dump::Count;++i){
+  Val v;auto& item=data.values[i];
+  item.error=FIX_SYS_REG_GET(i==crash_dump::Paging?pagingKey:crashKey,crash_dump::names[i],v);
+  if(!item.error){item.type=v.type;item.bytes=std::move(v.bytes);}
+ }
+ return data;
+}
+#ifdef WINDOWS_FIXES_INERT
+inline crash_dump::Capacity fakeCapacity;
+#endif
+inline crash_dump::Assessment dumpAssessment(const crash_dump::Snapshot& data,bool justApplied=false){
+#ifdef WINDOWS_FIXES_INERT
+ return crash_dump::assess(data,[](const auto&,const auto&){return fakeCapacity;},justApplied);
+#else
+ return crash_dump::assess(data,crash_dump::liveCapacity,justApplied);
+#endif
+}
+inline std::vector<Step> dumpPlan(std::wstring* notice){
+ auto data=dumpSnapshot();
+ const auto a=dumpAssessment(data);
+ if(notice){
+  *notice=L"Windows installation: "+data.windows+L"\r\n  "+a.details();
+  if(a.repair)*notice+=std::wstring(L"\r\n  New setting: Small memory dump. Paging and other recovery settings stay unchanged.\r\n  ")+
+   (data.offline?L"Undo is available until Waymark PE restarts.":L"Saved Undo is available for up to 30 days.");
+ }
+ if(!a.repair)return {};
+ std::vector<Step> steps;
+ // Set the destination first. A failed directory write must leave collection off.
+ if(a.addDirectory){
+  Step dir{StepKind::RegistrySet,crashKey,L"MinidumpDir",0,crash_dump::standard,0,REG_EXPAND_SZ};
+  dir.dumpBefore=data;
+  steps.push_back(dir);
+  data.values[crash_dump::Mini]={0,REG_EXPAND_SZ,stepVal(dir).bytes};
+ }
+ Step enable{StepKind::RegistrySet,crashKey,L"CrashDumpEnabled",3};
+ enable.dumpBefore=std::move(data);
+ steps.push_back(std::move(enable));
+ return steps;
+}
+inline bool scanned(unsigned id){return id==kCrashDumpFix||id==kFilterFix||id==kSafeModeFix||id==kCheckDiskFix||id==kHijackFix||id==kProfileFix||id==kGhostFix;}
 // Shown in the window and counted on Home: not in Waymark PE when hidden there, and Group Policy Cache Reset not on a domain PC.
 // Works on an installed Windows from Waymark PE: only registry changes under the two mapped roots, the scans that read only those, and System File Repair.
-inline bool offlineCapable(const Fix&f){if(f.id==kFilterFix||f.id==kHijackFix||f.id==kSystemFileRepair)return true;
+inline bool offlineCapable(const Fix&f){if(f.id==kCrashDumpFix)return dumpTarget();if(f.id==kFilterFix||f.id==kHijackFix||f.id==kSystemFileRepair)return true;
  return !f.steps.empty()&&std::all_of(f.steps.begin(),f.steps.end(),[](const Step&s){return (s.kind==StepKind::RegistrySet||s.kind==StepKind::RegistryDelete)&&(offline::starts(s.target,L"HKLM\\SYSTEM\\CurrentControlSet")||offline::starts(s.target,L"HKLM\\SOFTWARE"));});}
 inline bool offered(const Fix&f,bool pe=job_findings::detail::winPE()){if(f.steps.empty()&&!scanned(f.id))return false;if(pe&&offline::state().on)return offlineCapable(f);
  return !(f.hideInPe&&pe)&&!(f.id==kGroupPolicyFix&&FIX_SYS_DOMAIN());}
 inline std::vector<Step> scan(unsigned id,std::wstring* notice=nullptr,const std::vector<std::wstring>* selectedGhosts=nullptr){std::vector<Step> out;
+ if(id==kCrashDumpFix)return dumpPlan(notice);
  if(id==kFilterFix){auto result=scanFilters();if(notice&&result.error)*notice=couldNotCheck(result.error);return std::move(result.steps);}
  if(id==kSafeModeFix){
   std::vector<std::wstring> found;
@@ -1184,7 +1250,7 @@ inline bool matchesReview(const Fix& f){
  const auto now=scan(f.id);
  return now.size()==f.steps.size()&&std::equal(now.begin(),now.end(),f.steps.begin(),[](const Step& a,const Step& b){
   return a.kind==b.kind&&a.target==b.target&&a.value==b.value&&a.data==b.data&&a.extra==b.extra&&
-   a.option==b.option&&a.regType==b.regType&&a.multiBytes==b.multiBytes&&a.expectedMultiBytes==b.expectedMultiBytes;
+   a.option==b.option&&a.regType==b.regType&&a.multiBytes==b.multiBytes&&a.expectedMultiBytes==b.expectedMultiBytes&&a.dumpBefore==b.dumpBefore;
  });
 }
 inline std::wstring overrideText(const std::vector<std::wstring>&exts){std::wstring list;for(auto&e:exts)list+=(list.empty()?L"":L", ")+e;
@@ -1228,9 +1294,14 @@ inline Check checkFixAs(const Fix&f){Check c;
   if(!notice.empty())return {notice.rfind(L"Could not check",0)==0?Health::Unknown:Health::Warning,notice};
   return {Health::Healthy,L""};
  }
+ if(f.id==kCrashDumpFix){
+  const auto a=dumpAssessment(dumpSnapshot());
+  c.health=a.mode==MAXDWORD?Health::Unknown:a.repair?Health::Problem:a.warning?Health::Warning:Health::Healthy;
+  c.why=a.details();return c;
+ }
  if(f.id==9040){Val v;if(FIX_SYS_REG_GET(f.steps[0].target,L"PagingFiles",v)||v.type!=REG_MULTI_SZ)return c;std::wstring list;for(auto&n:multiSzNames(v))if(!n.empty())list+=(list.empty()?L"":L", ")+n;
-  if(list.empty()){c.health=Health::Problem;c.why=L"Windows has no paging file: programs can run out of memory, and a crash leaves no memory dump.";}
-  else if(_wcsicmp(list.c_str(),L"?:\\pagefile.sys")==0)c.health=Health::Healthy;else{c.health=Health::Warning;c.why=L"The paging file is set by hand: "+list+L".";}return c;}
+  if(list.empty()){c.health=Health::Warning;c.why=L"Windows has no paging file. Programs can run out of memory. Review the paging configuration separately.";}
+  else if(_wcsicmp(list.c_str(),L"?:\\pagefile.sys")==0)c.health=Health::Healthy;else{c.health=Health::Warning;c.why=L"Paging file settings: "+valText(v,true)+L".";}return c;}
  if(f.id==kGroupPolicyFix){bool any=false;for(auto p:{L"\\GroupPolicy\\Machine\\Registry.pol",L"\\GroupPolicy\\User\\Registry.pol"})any=any||FIX_SYS_FILE_EXISTS(nativePath(windowsDir()+L"\\System32"+p,isWow64()));
   c.health=any?Health::Warning:Health::Healthy;if(any)c.why=L"Local Group Policy has settings (Registry.pol). Tweak tools leave these behind; an administrator may also have set them on purpose.";return c;}
  if(f.id==9006){const auto result=scanFilters();if(result.error)return {Health::Unknown,couldNotCheck(result.error)};const auto& bad=result.steps;c.health=bad.empty()?Health::Healthy:Health::Problem;if(!bad.empty())c.why=std::to_wstring(bad.size())+(bad.size()==1?L" driver class lists":L" driver classes list")+L" a filter driver that is not installed.";return c;}
@@ -1411,12 +1482,21 @@ inline DWORD systemFileRepair(const std::wstring&what,std::vector<journal::Entry
 inline DWORD runStep(const Step&s,std::vector<journal::Entry>&session,std::vector<std::wstring>&notes,std::wstring*detail=nullptr,Saver*saver=nullptr,bool*incomplete=nullptr,bool*serviceChanged=nullptr){const std::wstring what=describe(s);const std::wstring t=nativePath(expand(s.target),isWow64());
  switch(s.kind){
  case StepKind::RegistrySet:{const Val nv=stepVal(s);Val old;const DWORD g=FIX_SYS_REG_GET(s.target,s.value,old);if(g&&!notFound(g))return g;const bool had=g==0;
+  const auto stale=[&]{
+   if(!s.dumpBefore)return false;
+   const auto& expected=s.dumpBefore->values[s.value==L"MinidumpDir"?crash_dump::Mini:crash_dump::Mode];
+   if(*s.dumpBefore==dumpSnapshot()&&g==expected.error&&(!had||(old.type==expected.type&&old.bytes==expected.bytes)))return false;
+   if(detail)*detail=L"The Windows installation or dump settings changed. Review again.";
+   return true;
+  };
+  if(stale())return ERROR_REVISION_MISMATCH;
   if(s.multiBytes&&(s.expectedMultiBytes?(!had||old.type!=REG_MULTI_SZ||old.bytes!=*s.expectedMultiBytes):had)){
    if(detail)*detail=L"The registry list changed since Review. Review it again.";return ERROR_REVISION_MISMATCH;
   }
   if(!s.multiBytes&&had&&old.type==nv.type&&old.bytes==nv.bytes)return 0; // already as wanted
   auto c=change(ChangeKind::Registry,what);c->target=offline::registryTarget(s.target);c->name=s.value;if(had)c->before=stored(old);c->after=stored(nv);
   begin(saver,c);
+  if(stale()){dropPending(saver,c);return ERROR_REVISION_MISMATCH;}
   if(s.multiBytes){
    Val live;const auto error=FIX_SYS_REG_GET(s.target,s.value,live);
    if(s.expectedMultiBytes?(error||live.type!=REG_MULTI_SZ||live.bytes!=*s.expectedMultiBytes):!notFound(error)){
@@ -1424,7 +1504,15 @@ inline DWORD runStep(const Step&s,std::vector<journal::Entry>&session,std::vecto
    }
   }
   const DWORD e=FIX_SYS_REG_SET(s.target,s.value,nv);if(e){dropPending(saver,c);return e;}if(association(s.target))FIX_SYS_ASSOC_CHANGED();
-  keep(session,saver,c);return 0;}
+  keep(session,saver,c);
+  if(s.dumpBefore){
+   Val actual;const DWORD read=FIX_SYS_REG_GET(s.target,s.value,actual);
+   if(read||actual.type!=nv.type||actual.bytes!=nv.bytes){
+    if(detail)*detail=L"Windows accepted the write but the new value could not be verified. Check Undo.";
+    return read?read:ERROR_WRITE_FAULT;
+   }
+  }
+  return 0;}
  case StepKind::RegistryDelete:{auto c=change(ChangeKind::RegistryDeleted,what);c->target=offline::registryTarget(s.target);
   std::vector<std::wstring> names;DWORD e=FIX_SYS_REG_NAMES(s.target,names);if(e)return notFound(e)?0:e;
   if(!s.value.empty()){names.assign(1,s.value);}
@@ -1646,6 +1734,16 @@ inline Outcome run(const Fix&f,std::vector<journal::Entry>&session,unsigned chos
   bool serviceChanged=false;const DWORD e=runStep(s,session,o.notes,&o.detail,saver,&o.incomplete,&serviceChanged);if(e){o.ok=false;o.error=e;o.failedStep=describe(s);continue;}++o.stepsRun;if(s.kind!=StepKind::SystemFileRepair&&s.kind!=StepKind::StoreRegister)o.detail.clear(); // the repair's detail is its summary
   if(serviceChanged)stopped.push_back(s.target);else if(s.kind==StepKind::Command&&s.target.find(L"/release")!=std::wstring::npos)released=true;}
  if(f.id==3289){const auto own=userOverrides();if(!own.empty())o.notes.push_back(overrideText(own));}
+ if(f.id==kCrashDumpFix&&o.ok&&!f.steps.empty()){
+  const auto after=dumpAssessment(dumpSnapshot(),true);
+  if(!after.restartNeeded){
+   o.ok=false;o.error=ERROR_REVISION_MISMATCH;o.failedStep=L"Verify Crash Dump Setup";
+   o.detail=L"The final settings could not be confirmed. Check the selected installation and Undo.";
+  }else{
+   o.detail=after.setting+L" Existing crashes will not gain a dump.";
+   if(!after.confirmed)o.detail+=L" Paging capacity could not be confirmed. Check again after restarting Windows.";
+  }
+ }
  logLine({bench_log::now(),L"WayFix",f.name,L"",L"",L"",o.ok?std::wstring(L"done"):L"failed: "+o.failedStep});
  std::vector<std::wstring> related;
  if(saver){auto&fx=saver->run->fixes;auto it=std::find_if(fx.begin(),fx.end(),[&](const wayfix_undo::FixRun&x){return x.id==f.id;});

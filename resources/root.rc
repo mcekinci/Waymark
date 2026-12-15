@@ -5,6 +5,18 @@
 #define WAYMARK_APP_ICON "icons/waymark.ico"
 #endif
 1 ICON WAYMARK_APP_ICON
+STRINGTABLE
+BEGIN
+#ifdef WAYMARK_PLAIN_STARTER
+  4901 "plain"
+#elif defined(WAYMARK_FILES_STARTER)
+  4901 "filemanager"
+#elif defined(WAYMARK_PE_STARTER)
+  4901 "pe"
+#else
+  4901 "suite"
+#endif
+END
 #ifndef WAYMARK_PLAIN_STARTER
 1 RT_MANIFEST "root.manifest"
 #endif

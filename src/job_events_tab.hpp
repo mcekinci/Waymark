@@ -5,7 +5,7 @@
 // The Job window owns layout and tab switching; this file owns the controls, the background read and the list.
 #include "native_ui.hpp"
 #include "grouped_list.hpp"
-#include "windows_events.hpp"
+#include "drive_history.hpp"
 #include "report_privacy.hpp"
 #include "job_findings.hpp"
 #include <functional>
@@ -14,9 +14,13 @@
 #include <thread>
 
 namespace job_events {
-enum : int {SystemTab=489,AppTab=490,List=700,Detail,Refresh,Copy,Save,Banner,SaveTab,FindingsList,FindingAction,DetailAction,DetailTitle,DetailChips,MeaningTitle,Meaning,AdviceTitle,Advice,MessageTitle,FindingsTitle,SearchOnline};
-inline constexpr int days=7,cardWidth=270,cardHeight=62; // finding cards, in DIPs
-inline HWND tabs[2],list,detail,banner,buttons[4],findingsTitle,findingsList,findingAction;
+enum : int {SystemTab=489,AppTab=490,List=700,Detail,Refresh,Copy,Save,Banner,SaveTab,FindingsList,FindingsTab,AllTab,Query,Evidence,Reveal,Pane,CloseLog,Related,DetailAction,DetailTitle,DetailChips,MeaningTitle,Meaning,AdviceTitle,Advice,MessageTitle,FindingsTitle,SearchOnline};
+inline constexpr int days=7,cardHeight=80; // finding cards, in DIPs
+inline HWND tabs[2],list,detail,banner,buttons[4],findingsTitle,findingsList,views[2],query,evidence,reveal,pane,closeLog,related;
+inline bool browsing=false,narrow=false,reading=false,evidenceOpen=false,relatedOpen=false;
+inline std::wstring filter;
+inline bool detailsVisible(){return !narrow||!browsing||reading;}
+inline bool listVisible(){return !narrow||!reading;}
 inline HWND detailTitle,detailChips,meaningTitle,detailMeaning,adviceTitle,detailAdvice,messageTitle,detailAction,searchButton;
 inline bool app=false,page=false;
 // The detail pane's shape: "What it means" and "What to try" only when the knowledge base explains the selection, and one action row.
@@ -34,19 +38,21 @@ inline std::vector<bool> expanded,timelineMembers,highlighted;
 inline std::size_t activeTimeline=wholeRow;
 inline bool filling=false;
 inline const win_events::Finding* timelineSelection(){
- return activeTimeline<findings.size()?&findings[activeTimeline]:nullptr;
+ return !browsing&&activeTimeline<findings.size()?&findings[activeTimeline]:nullptr;
 }
 inline void clearTimeline(){activeTimeline=wholeRow;highlighted.clear();}
 inline bool isHighlighted(std::size_t i){return i<highlighted.size()&&highlighted[i];}
 inline std::function<bool(const std::wstring&)> clipboard;
 inline std::future<std::vector<win_events::Event>> work; // from a promise, so destroying it never blocks
 inline bool busy=false,loaded=false,failed=false,truncated=false;
+inline DWORD readError=0;
+inline bool noOfflineTarget=false;
 inline constexpr int repeatingGroup=win_events::GroupCount;
 inline bool groupClosed[win_events::GroupCount]{},present[win_events::GroupCount]{};
 inline bool repeatingClosed[2]{true,true},repeatingPresent=false,filledApp=false;
 // Tests supply events here; production reads the Windows logs (set by enableProduction).
 inline std::function<bool(std::vector<win_events::Event>&)> reader;
-inline void setBanner(const std::wstring& s){bannerText=s;if(banner)InvalidateRect(banner,nullptr,FALSE);}
+inline void setBanner(const std::wstring& s){bannerText=s;if(banner){SetWindowTextW(banner,s.c_str());InvalidateRect(banner,nullptr,FALSE);}}
 inline const wchar_t* actionLabel(win_events::Action action){
  switch(action){
  case win_events::Action::DriveHealth:return L"Open Drive Health";
@@ -58,28 +64,12 @@ inline const wchar_t* actionLabel(win_events::Action action){
  default:return L"";
  }
 }
-inline win_events::Action actionForFinding(){
- const auto at=SendMessageW(findingsList,LB_GETCURSEL,0,0);
- return at>=0&&std::size_t(at)<findings.size()?findings[std::size_t(at)].action:win_events::Action::None;
-}
 inline void actionButton(HWND button,win_events::Action action){
  SetWindowTextW(button,actionLabel(action));ShowWindow(button,page&&action!=win_events::Action::None?SW_SHOWNA:SW_HIDE);
 }
-inline void syncFindings(){
- SendMessageW(findingsList,LB_RESETCONTENT,0,0);
- if(findings.empty())return;
- for(const auto& finding:findings){
-  const auto line=win_events::findingText(finding);
-  SendMessageW(findingsList,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(line.c_str()));
- }
- const auto action=std::find_if(findings.begin(),findings.end(),[](const auto& f){return f.action!=win_events::Action::None;});
- const auto position=action==findings.end()?0:WPARAM(action-findings.begin());
- SendMessageW(findingsList,LB_SETCURSEL,position,0);
- SendMessageW(findingsList,LB_SETTOPINDEX,position,0);
-}
 // Card colour: a timeline finding takes its worst event; the others their tool (crashes, drives and hardware are problems).
 inline int findingTone(const win_events::Finding& f){
- if(!f.members.empty()){int worst=4;for(auto i:f.members)if(i<events.size())worst=std::min(worst,events[i].level);return win_events::tone(worst);}
+ if(!f.lines.empty()){int worst=4;for(auto i:f.members)if(i<events.size())worst=std::min(worst,events[i].level);return win_events::tone(worst);}
  using A=win_events::Action;
  return f.action==A::BlueScreens||f.action==A::DriveHealth||f.action==A::Recovery||f.action==A::Diagnostics?3:2;
 }
@@ -92,7 +82,7 @@ inline void saveFindings(){
   if(!saved(f))continue;
   const int tone=findingTone(f);
   job_findings::record(L"WayLog",L"event-pattern",job_findings::severityOf(tone>=3?2:tone==2?1:0),std::to_wstring(f.times)+(f.times==1?L" entry":L" entries"),
-                       win_events::findingText(f)+(f.meaning.empty()?L"":L". "+f.meaning),findingKey(f));
+                       win_events::findingText(f)+(f.driveDetail.empty()?L"":L". "+f.driveDetail)+(f.meaning.empty()?L"":L". "+f.meaning),findingKey(f));
  }
 }
 // The saved finding behind the selected timeline row, so the tool it opens can link back to it ("" when none).
@@ -101,12 +91,41 @@ inline std::wstring selectedFindingId(){
  if(!f||!saved(*f))return {};
  return job_findings::keyId(job_findings::currentJob()+L"|WayLog|event-pattern|"+findingKey(*f));
 }
-// "12 entries · 2026-12-04 to 2026-12-06"
+inline std::wstring cardCaption(const std::wstring& label){
+ const std::wstring drive=L"Likely drive loss while writing: ",fs=L"Windows reported file-system problems on ";
+ if(label.rfind(drive,0)==0)return L"Drive disconnected during writes — "+label.substr(drive.size());
+ if(label.rfind(fs,0)==0)return L"File-system errors — "+label.substr(fs.size());
+ if(label==L"Windows recorded unexpected-shutdown entries")return L"Unexpected shutdown";
+ if(label==L"Windows recorded blue-screen reports")return L"Blue screen";
+ return label;
+}
+// "12 entries · 2026-12-06 19:39"
 inline std::wstring findingFacts(const win_events::Finding& f){
- auto first=f.first,last=f.last;
- if(!f.members.empty()){first=last=0;for(auto i:f.members)if(i<events.size()){const auto t=events[i].time;if(!first||t<first)first=t;last=std::max(last,t);}}
- const auto start=first?win_events::timeText(first).substr(0,10):std::wstring(),end=last?win_events::timeText(last).substr(0,10):std::wstring();
- return win_events::entryCount(f.times)+(start.empty()?L"":L" \x00B7 "+start+(end==start||end.empty()?L"":L" to "+end));
+ return (f.driveName.empty()?L"":f.driveName+L"  \x00B7  ")+win_events::entryCount(f.times)+L"  \x00B7  "+win_events::timeText(f.last);
+}
+inline bool attention(const win_events::Finding& f){return findingTone(f)>=3;}
+inline void syncFindings(const std::wstring& key,const std::wstring& label){
+ filling=true;
+ ListView_DeleteAllItems(findingsList);ListView_RemoveAllGroups(findingsList);
+ const auto urgent=std::count_if(findings.begin(),findings.end(),attention);
+ if(urgent)grouped::add(findingsList,0,grouped::header(L"Needs attention",urgent));
+ if(size_t(urgent)<findings.size())grouped::add(findingsList,1,grouped::header(L"Other findings",findings.size()-urgent));
+ int match=-1,fallback=0;
+ for(size_t i=0;i<findings.size();++i){
+  const auto& f=findings[i];
+  if(findingKey(f)==key)match=int(i);
+  if(f.label==label)fallback=int(i);
+  auto line=cardCaption(f.label)+L", "+findingFacts(f);
+  LVITEMW item{};item.mask=LVIF_TEXT|LVIF_GROUPID;item.iItem=int(i);item.iGroupId=attention(f)?0:1;item.pszText=line.data();
+  ListView_InsertItem(findingsList,&item);
+ }
+ if(!findings.empty()){
+  const int at=match<0?fallback:match;
+  activeTimeline=at;
+  ListView_SetItemState(findingsList,at,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+  ListView_EnsureVisible(findingsList,at,FALSE);
+ }
+ filling=false;
 }
 // Microsoft Learn search for an event the knowledge base does not explain: only the source and event ID leave the PC.
 inline std::wstring searchUrl(const win_events::Event& e){
@@ -121,9 +140,18 @@ inline std::wstring searchUrl(const win_events::Event& e){
 inline std::vector<std::pair<std::wstring,int>> chips;
 inline bool draw(LPARAM lp){
  auto p=reinterpret_cast<DRAWITEMSTRUCT*>(lp);if(!p)return false;
- if(p->hwndItem==banner){ui::buffered(p,[](DRAWITEMSTRUCT* d){ui::banner(d->hDC,d->rcItem,bannerTone,bannerText,ui::ground);});return true;}
+ if(p->hwndItem==banner){ui::buffered(p,[](DRAWITEMSTRUCT* d){auto area=d->rcItem;
+  const auto split=bannerText.find(L'\n');
+  const bool two=split!=std::wstring::npos;
+  ui::banner(d->hDC,area,bannerTone,bannerText.substr(0,split),ui::ground,two?ui::d(30):0);
+  if(two){
+   area.left+=ui::d(50);area.top+=ui::d(28);area.right-=ui::d(8);
+   auto old=SelectObject(d->hDC,ui::captionFont);SetBkMode(d->hDC,TRANSPARENT);SetTextColor(d->hDC,ui::muted);
+   DrawTextW(d->hDC,bannerText.c_str()+split+1,-1,&area,DT_NOPREFIX|DT_WORDBREAK|DT_EDITCONTROL);
+   SelectObject(d->hDC,old);
+  }});return true;}
  if(p->hwndItem==findingsList){
-  // One card per finding in a horizontal row: a severity bar, the title, then the count and date range.
+  // Use the native group headers and paint the card within each report row.
   ui::buffered(p,[](DRAWITEMSTRUCT* d){
    const bool selected=(d->itemState&ODS_SELECTED)!=0;
    const auto window=ui::highContrast?GetSysColor(COLOR_WINDOW):ui::white;
@@ -140,7 +168,10 @@ inline bool draw(LPARAM lp){
    const auto text=ui::highContrast?GetSysColor(selected?COLOR_HIGHLIGHTTEXT:COLOR_WINDOWTEXT):ui::ink;
    RECT r{bar.right+ui::d(9),box.top+ui::d(8),box.right-ui::d(10),box.top+ui::d(30)};
    const auto old=SelectObject(d->hDC,ui::strong);SetTextColor(d->hDC,selected&&!ui::highContrast?ui::accent:text);
-   DrawTextW(d->hDC,f.label.c_str(),-1,&r,DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+   const auto caption=cardCaption(f.label);
+   RECT measured=r;DrawTextW(d->hDC,caption.c_str(),-1,&measured,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);
+   r.bottom=std::min(measured.bottom,box.bottom-ui::d(23));
+   DrawTextW(d->hDC,caption.c_str(),-1,&r,DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS|DT_NOPREFIX);
    r.top=r.bottom+ui::d(2);r.bottom=box.bottom-ui::d(6);
    SelectObject(d->hDC,ui::captionFont);SetTextColor(d->hDC,ui::highContrast?text:ui::muted);
    const auto facts=findingFacts(f);
@@ -160,7 +191,13 @@ inline bool draw(LPARAM lp){
   }
  });return true;
 }
-inline void enableProduction(){reader=[](std::vector<win_events::Event>& out){return win_events::read(out,days,1000,nullptr,false,&truncated,true);};}
+inline void enableProduction(){reader=[](std::vector<win_events::Event>& out){readError=0;std::wstring root;
+ noOfflineTarget=!drive_history::source(root);
+ if(noOfflineTarget){readError=ERROR_PATH_NOT_FOUND;return false;}
+ if(!win_events::read(out,days,1000,&readError,false,&truncated,true,root))return false;
+ const auto history=drive_history::read(root,days);
+ for(auto& event:out)drive_history::identify(event,history);
+ return true;};}
 
 inline LRESULT CALLBACK messageProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR){
  if(m==WM_COPY){
@@ -224,19 +261,31 @@ inline void rowArrows(){
  if(auto previous=ListView_SetImageList(list,images,LVSIL_STATE))ImageList_Destroy(previous);
 }
 inline void groupIcons(){rowArrows();grouped::icons(list,{{0xE783,RGB(184,38,38)},{0xE783,RGB(184,38,38)},{0xEDA2,RGB(0,128,128)},{0xE950,RGB(96,108,122)},{0xE895,RGB(196,89,17)},{0xE774,RGB(0,103,192)},{0xE9F5,RGB(96,108,122)},{0xE71D,RGB(20,83,135)},{0xE946,RGB(96,108,122)}});}
-inline void create(HWND w){tabs[0]=ui::button(w,L"System events",SystemTab);tabs[1]=ui::button(w,L"App events",AppTab);
+inline void create(HWND w){
+ views[0]=ui::button(w,L"Findings",FindingsTab);views[1]=ui::button(w,L"All events",AllTab);
+ buttons[0]=ui::glyphButton(w,L"Refresh",Refresh,0xE72C);
+ pane=ui::button(w,L"View details",Pane);
+ tabs[0]=ui::button(w,L"System events",SystemTab);tabs[1]=ui::button(w,L"App events",AppTab);
+ query=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL,0,0,1,1,w,(HMENU)(INT_PTR)Query,nullptr,nullptr);
+ SendMessageW(query,EM_SETCUEBANNER,TRUE,LPARAM(L"Search events"));
+ SendMessageW(query,EM_SETLIMITTEXT,160,0);
  list=CreateWindowExW(0,WC_LISTVIEWW,L"Windows events",WS_CHILD|WS_TABSTOP|LVS_REPORT|LVS_SHOWSELALWAYS,0,0,1,1,w,(HMENU)(INT_PTR)List,nullptr,nullptr);
  ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);grouped::enable(list);groupIcons();
  const wchar_t* columns[]={L"Event",L"Level",L"Count",L"Last seen",L"Source"};for(int c=0;c<5;++c){LVCOLUMNW col{};col.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT;col.fmt=c==2?LVCFMT_RIGHT:LVCFMT_LEFT;col.pszText=const_cast<wchar_t*>(columns[c]);col.cx=100;ListView_InsertColumn(list,c,&col);}ui::modern(list);ui::polishList(list);
  banner=CreateWindowW(L"STATIC",L"",WS_CHILD|SS_OWNERDRAW,0,0,1,1,w,(HMENU)(INT_PTR)Banner,nullptr,nullptr);
- findingsTitle=ui::text(w,L"Findings across both logs",FindingsTitle,ui::strong);
- findingsList=CreateWindowW(L"LISTBOX",L"Findings across both logs",WS_CHILD|WS_TABSTOP|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS|LBS_MULTICOLUMN|WS_HSCROLL,0,0,1,1,w,(HMENU)(INT_PTR)FindingsList,nullptr,nullptr);
- findingAction=ui::glyphButton(w,L"",FindingAction,0xE72A);
- buttons[0]=ui::glyphButton(w,L"Refresh",Refresh,0xE72C);
+ findingsTitle=ui::text(w,L"",FindingsTitle,ui::strong);
+ findingsList=CreateWindowW(WC_LISTVIEWW,L"Findings across both logs",WS_CHILD|WS_TABSTOP|LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS|LVS_NOCOLUMNHEADER,0,0,1,1,w,(HMENU)(INT_PTR)FindingsList,nullptr,nullptr);
+ ListView_SetExtendedListViewStyle(findingsList,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER);
+ LVCOLUMNW column{};column.mask=LVCF_WIDTH;column.cx=1;ListView_InsertColumn(findingsList,0,&column);
+ grouped::enable(findingsList);ui::modern(findingsList);
+ evidence=ui::button(w,L"Evidence",Evidence);
+ related=ui::button(w,L"Related findings",Related);
+ reveal=ui::button(w,L"Show in All events",Reveal);
+ closeLog=ui::button(w,L"Close",CloseLog);
  buttons[1]=ui::glyphButton(w,L"Copy",Copy,0xE8C8);
  buttons[2]=ui::glyphButton(w,L"Save selected",Save,0xE74E);
  buttons[3]=ui::glyphButton(w,L"Save all in tab",SaveTab,0xE78C);
- detailTitle=ui::text(w,L"",DetailTitle,ui::section,SS_ENDELLIPSIS);
+ detailTitle=ui::text(w,L"",DetailTitle,ui::section,SS_EDITCONTROL|SS_NOPREFIX);
  detailChips=ui::text(w,L"",DetailChips,nullptr,SS_OWNERDRAW);
  meaningTitle=ui::text(w,L"What it means",MeaningTitle,ui::strong);
  detailMeaning=ui::text(w,L"",Meaning,ui::captionFont);
@@ -249,12 +298,13 @@ inline void create(HWND w){tabs[0]=ui::button(w,L"System events",SystemTab);tabs
  ui::autoScroll(detail);SetWindowSubclass(detail,messageProc,17,0);
 }
 inline void fonts(){
- for(HWND c:{tabs[0],tabs[1],list,detail,findingsList})SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);
+ for(HWND c:{tabs[0],tabs[1],list,detail,findingsList,query})SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);
  for(HWND c:{findingsTitle,meaningTitle,adviceTitle,messageTitle})SendMessageW(c,WM_SETFONT,WPARAM(ui::strong),TRUE);
  for(HWND c:{detailMeaning,detailAdvice})SendMessageW(c,WM_SETFONT,WPARAM(ui::captionFont),TRUE);
  SendMessageW(detailTitle,WM_SETFONT,WPARAM(ui::section),TRUE);
- SendMessageW(findingsList,LB_SETITEMHEIGHT,0,ui::d(cardHeight));
- SendMessageW(findingsList,LB_SETCOLUMNWIDTH,WPARAM(ui::d(cardWidth)),0);
+ if(auto height=ImageList_Create(1,ui::d(cardHeight),ILC_COLOR32,1,1)){
+  if(auto old=ListView_SetImageList(findingsList,height,LVSIL_SMALL))ImageList_Destroy(old);
+ }
 }
 inline const VisibleRow* currentRow(){
  const auto at=ListView_GetNextItem(list,-1,LVNI_SELECTED);
@@ -274,7 +324,7 @@ inline std::wstring programName(const win_events::Event& e){
 // A selected finding offers its tool in the detail card too, next to the advice that names it.
 inline win_events::Action actionForSelection(){
  if(const auto* f=timelineSelection())return f->action;
- const auto* e=selected();return e?win_events::help(*e).action:win_events::Action::None;
+ const auto* e=browsing?selected():nullptr;return e?win_events::help(*e).action:win_events::Action::None;
 }
 // The event a tool opens on: a finding's first event, else the selected one.
 inline const win_events::Event* actionEvent(){
@@ -290,18 +340,30 @@ inline const wchar_t* updateCodeMeaning(const win_events::Event& e){
  return end&&*end==0?knowledge::updateError(std::uint32_t(value)):nullptr;
 }
 // One event the knowledge base does not explain: offer the online search instead of generic advice.
-inline bool searchable(){return !timelineSelection()&&selected()&&!explained;}
+inline bool searchable(){return browsing&&selected()&&!explained;}
 inline void detailVisibility(){
- for(HWND c:{meaningTitle,detailMeaning,adviceTitle,detailAdvice})ShowWindow(c,page&&explained?SW_SHOWNA:SW_HIDE);
- ShowWindow(searchButton,page&&searchable()?SW_SHOWNA:SW_HIDE);
- actionButton(detailAction,actionForSelection());
+ const bool on=page&&detailsVisible()&&(browsing||timelineSelection());
+ for(HWND c:{detailTitle,detailChips})ShowWindow(c,on?SW_SHOWNA:SW_HIDE);
+ for(HWND c:{meaningTitle,detailMeaning,adviceTitle,detailAdvice})ShowWindow(c,on&&explained?SW_SHOWNA:SW_HIDE);
+ ShowWindow(searchButton,on&&searchable()?SW_SHOWNA:SW_HIDE);
+ actionButton(detailAction,on?actionForSelection():win_events::Action::None);
+ for(HWND c:{evidence,related})ShowWindow(c,on&&!browsing?SW_SHOWNA:SW_HIDE);
+ ShowWindow(reveal,on&&!browsing&&evidenceOpen?SW_SHOWNA:SW_HIDE);
+ ShowWindow(messageTitle,on&&browsing?SW_SHOWNA:SW_HIDE);
+ ShowWindow(detail,on&&(browsing||evidenceOpen||relatedOpen)?SW_SHOWNA:SW_HIDE);
 }
 inline void show(bool on){
  page=on;
- for(HWND c:{tabs[0],tabs[1],list,detail,banner,buttons[0],buttons[1],buttons[2],buttons[3],detailTitle,detailChips,
-             messageTitle})ShowWindow(c,on?SW_SHOWNA:SW_HIDE);
- for(HWND c:{findingsTitle,findingsList})ShowWindow(c,on&&!findings.empty()?SW_SHOWNA:SW_HIDE);
- actionButton(findingAction,actionForFinding());detailVisibility();
+ for(HWND c:{views[0],views[1],buttons[0],buttons[1],buttons[2],closeLog})ShowWindow(c,on?SW_SHOWNA:SW_HIDE);
+ ShowWindow(banner,on&&(busy||failed||readError||truncated||bannerText!=summaryText)?SW_SHOWNA:SW_HIDE);
+ ShowWindow(pane,on&&narrow&&(browsing||!findings.empty())?SW_SHOWNA:SW_HIDE);
+ SetWindowTextW(pane,reading?L"Back to list":L"View details");
+ for(HWND c:{tabs[0],tabs[1],query})ShowWindow(c,on&&browsing&&listVisible()?SW_SHOWNA:SW_HIDE);
+ ShowWindow(buttons[3],on&&browsing?SW_SHOWNA:SW_HIDE);
+ ShowWindow(list,on&&browsing&&listVisible()?SW_SHOWNA:SW_HIDE);
+ ShowWindow(findingsList,on&&!browsing&&!findings.empty()&&listVisible()?SW_SHOWNA:SW_HIDE);
+ ShowWindow(findingsTitle,on&&!busy&&!browsing&&findings.empty()?SW_SHOWNA:SW_HIDE);
+ detailVisibility();
 }
 // Opens the search in the technician's browser: through Explorer when elevated, so the browser never runs as administrator.
 inline void openSearch(HWND w){
@@ -321,26 +383,32 @@ inline int displayGroup(const VisibleRow& row){
 }
 inline std::wstring text(const win_events::Event& e){const auto hint=win_events::hint(e);
  // The message first, then its facts on labelled lines, then what it usually means under its own heading (also the copied text).
- return e.message+L"\r\n\r\n"+win_events::levelName(e.level)+L"  \x00B7  "+e.provider+L"  \x00B7  event "+std::to_wstring(e.id)+L"  \x00B7  "+e.log+L" log\r\nLast seen "+win_events::timeText(e.time)+(e.times>1?L"  ("+entryCount(e.times)+L" in the last 7 days)":L"")+(hint.empty()?L"":L"\r\n\r\nWhat this usually means\r\n"+hint);}
+ return win_events::displayMessage(e)+L"\r\n\r\n"+win_events::levelName(e.level)+L"  \x00B7  "+e.provider+L"  \x00B7  event "+std::to_wstring(e.id)+L"  \x00B7  "+e.log+L" log\r\nLast seen "+win_events::timeText(e.time)+(e.times>1?L"  ("+entryCount(e.times)+L" in the last 7 days)":L"")+(hint.empty()?L"":L"\r\n\r\nWhat this usually means\r\n"+hint);}
 inline void showSelection(){
  const auto* row=currentRow();
- const auto* e=row?&eventFor(*row):nullptr;
+ const auto* e=browsing&&row?&eventFor(*row):nullptr;
  const auto* finding=timelineSelection();
  const bool wasExplained=explained,hadActionRow=actionRow;
  explained=finding||(e&&*win_events::help(*e).meaning);
  chips.clear();
  if(finding){
-  chips={{entryCount(finding->times),0}};
-  SetWindowTextW(detailTitle,finding->label.c_str());
-  SetWindowTextW(detailMeaning,finding->meaning.c_str());
-  SetWindowTextW(detailAdvice,finding->advice.c_str());
-  SetWindowTextW(messageTitle,L"Timeline");
-  constexpr std::size_t visibleLines=8;
+  chips={{entryCount(finding->times),0},{L"Last seen "+win_events::timeText(finding->last),0}};
+  const auto& sample=events[finding->members.front()];
+  const auto help=win_events::help(sample);
+  SetWindowTextW(detailTitle,cardCaption(finding->label).c_str());
+  const auto meaning=finding->meaning.empty()?(*help.meaning?std::wstring(help.meaning):win_events::eventLine(sample)):finding->meaning;
+  SetWindowTextW(detailMeaning,(finding->driveDetail.empty()?meaning:finding->driveDetail+L"\r\n"+meaning).c_str());
+  SetWindowTextW(detailAdvice,!finding->advice.empty()?finding->advice.c_str():*help.advice?help.advice:L"Review the evidence and check for updates to the affected component.");
   std::wstring message;
-  for(std::size_t i=0;i<std::min(visibleLines,finding->lines.size());++i)
-   message+=finding->lines[i]+L"\r\n";
-  if(finding->lines.size()>visibleLines)
-   message+=L"and "+std::to_wstring(finding->lines.size()-visibleLines)+L" more";
+  if(evidenceOpen){
+   if(!finding->lines.empty())for(const auto& line:finding->lines)message+=line+L"\r\n";
+   else for(auto i:finding->members)message+=win_events::timeText(events[i].time)+L"  "+win_events::eventLine(events[i])+L"\r\n";
+  }
+  const auto links=finding->related.size();
+  if(relatedOpen)for(const auto& label:finding->related)message+=cardCaption(label)+L"\r\n";
+  SetWindowTextW(evidence,((evidenceOpen?L"Hide evidence (":L"Evidence (")+std::to_wstring(finding->times)+L")").c_str());
+  SetWindowTextW(related,((relatedOpen?L"Hide related (":L"Related findings (")+std::to_wstring(links)+L")").c_str());
+  EnableWindow(related,links!=0);
   SetWindowTextW(detail,message.c_str());
  }else if(e){
   const auto& group=rows[row->group];
@@ -356,10 +424,12 @@ inline void showSelection(){
   SetWindowTextW(detailTitle,summary.title.c_str());
   std::wstring meaning=help.meaning;
   if(*help.meaning)if(const auto* code=updateCodeMeaning(*e))meaning+=std::wstring(L" This time ")+code+L".";
+  if(!summary.mixed&&!e->driveDetail.empty())meaning=e->driveDetail+L"\r\n"+meaning;
   SetWindowTextW(detailMeaning,meaning.c_str());SetWindowTextW(detailAdvice,help.advice);
   SetWindowTextW(messageTitle,summary.mixed?L"Group details":L"Windows message");
-  auto message=summary.mixed?(summary.items.empty()?L"Expand the group to read the individual Windows messages.":summary.items):e->message;
-  if(whole&&group.repeatEvery&&summary.mixed)message=summary.items.empty()?e->message:summary.items+L"\r\n\r\n"+e->message;
+  const auto description=win_events::displayMessage(*e);
+  auto message=summary.mixed?(summary.items.empty()?L"Expand the group to read the individual Windows messages.":summary.items):description;
+  if(whole&&group.repeatEvery&&summary.mixed)message=summary.items.empty()?description:summary.items+L"\r\n\r\n"+description;
   SetWindowTextW(detail,message.c_str());
  }else{
   SetWindowTextW(detailTitle,L"Select an event");
@@ -369,13 +439,13 @@ inline void showSelection(){
  std::wstring facts;for(const auto& chip:chips){if(!facts.empty())facts+=L", ";facts+=chip.first;}
  SetWindowTextW(detailChips,facts.c_str());InvalidateRect(detailChips,nullptr,FALSE);
  EnableWindow(buttons[1],(e||finding)&&!busy);EnableWindow(buttons[2],(e||finding)&&!busy);
- EnableWindow(buttons[3],!shown.empty()&&!busy);
+ EnableWindow(buttons[3],!busy&&std::any_of(events.begin(),events.end(),[](const auto& item){return win_events::appGroup(win_events::classify(item))==app;}));
  actionRow=actionForSelection()!=win_events::Action::None||searchable();
  detailVisibility();
- if((explained!=wasExplained||actionRow!=hadActionRow)&&relayout)relayout();
+ if((e||finding||explained!=wasExplained||actionRow!=hadActionRow)&&relayout)relayout();
 }
 inline void selectFirst(){
- if(selected()||timelineSelection())return;
+ if(!browsing||selected())return;
  for(std::size_t i=0;i<shown.size();++i)if(!grouped::collapsed(list,displayGroup(shown[i]))){
   ListView_SetItemState(list,int(i),LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
   ListView_EnsureVisible(list,int(i),FALSE);return;
@@ -408,7 +478,7 @@ inline void fill(){
  const auto insert=[&](VisibleRow row,std::wstring line,std::size_t count){
   const auto& e=eventFor(row);auto when=win_events::whenText(e.time,now),entries=std::to_wstring(count);
   const bool expandable=row.event==wholeRow&&rows[row.group].members.size()>1;
-  const bool highlight=!expandable&&isHighlighted(row.event==wholeRow?rows[row.group].newest:row.event);
+
   LVITEMW item{};item.mask=LVIF_TEXT|LVIF_GROUPID|LVIF_STATE;item.iItem=int(shown.size());item.iGroupId=displayGroup(row);item.pszText=line.data();
   item.stateMask=LVIS_STATEIMAGEMASK;
   item.state=INDEXTOSTATEIMAGEMASK(expandable?(expanded[row.group]?3:2):1);
@@ -417,50 +487,67 @@ inline void fill(){
   ListView_SetItemText(list,at,2,entries.data());ListView_SetItemText(list,at,3,when.data());
   auto source=e.provider;if(source.rfind(L"Microsoft-Windows-",0)==0)source.erase(0,18);
   ListView_SetItemText(list,at,4,source.data());shown.push_back(row);
-  if(highlight)ListView_SetItemState(list,at,LVIS_SELECTED,LVIS_SELECTED);
+
  };
  for(bool folded:{false,true})for(std::size_t i=0;i<rows.size();++i){
   const auto& row=rows[i];
   if(row.folded!=folded||win_events::appGroup(win_events::classify(events[row.newest]))!=app)continue;
-  if(row.members.size()>1&&std::any_of(row.members.begin(),row.members.end(),isHighlighted))expanded[i]=true;
+
   auto label=win_events::rowTitle(row,events);
   if(row.repeatEvery)label+=L" \x00B7 "+win_events::repeatCadence(row,events,now);
   insert({i,wholeRow},std::move(label),row.times);
   if(expanded[i])for(auto member:row.members)insert({i,member},win_events::title(events[member]),events[member].times);
  }
- filling=false;SendMessageW(list,WM_SETREDRAW,TRUE,0);InvalidateRect(list,nullptr,TRUE);showSelection();
-}
-inline void revealTimelineMembers(){
- if(!timelineSelection())return;
- const int first=ListView_GetNextItem(list,-1,LVNI_SELECTED);
- if(first<0)return;
- int last=first;
- for(int at=first;(at=ListView_GetNextItem(list,at,LVNI_SELECTED))>=0;)last=at;
- ListView_EnsureVisible(list,last,FALSE);
- ListView_EnsureVisible(list,first,FALSE);
+ filling=false;SendMessageW(list,WM_SETREDRAW,TRUE,0);if(!page||!browsing||!listVisible())ShowWindow(list,SW_HIDE);InvalidateRect(list,nullptr,TRUE);showSelection();
 }
 inline void pickFinding(){
- const auto position=SendMessageW(findingsList,LB_GETCURSEL,0,0);
- const bool hadTimeline=timelineSelection()!=nullptr;
- clearTimeline();
- if(position>=0&&std::size_t(position)<findings.size()&&!findings[std::size_t(position)].members.empty()){
-  activeTimeline=std::size_t(position);
-  const auto& members=findings[activeTimeline].members;
-  highlighted.assign(events.size(),false);
-  for(auto i:members)highlighted[i]=true;
-  if(std::none_of(members.begin(),members.end(),[](auto i){return win_events::appGroup(win_events::classify(events[i]))==app;})){
-   app=!app;ui::choose(tabs,2,app?1:0);
+ const int at=ListView_GetNextItem(findingsList,-1,LVNI_SELECTED);
+ if(at<0||size_t(at)>=findings.size())return;
+ activeTimeline=size_t(at);
+ evidenceOpen=relatedOpen=false;
+ highlighted.assign(events.size(),false);
+ for(auto i:findings[activeTimeline].members)highlighted[i]=true;
+ showSelection();
+}
+inline void rebuild(){
+ rows=win_events::groupRows(events,timelineMembers,filter);
+ expanded.assign(rows.size(),false);
+}
+inline void switchView(bool all,bool fromEvidence=false){
+ browsing=all;reading=evidenceOpen=relatedOpen=false;
+ ui::choose(views,2,browsing?1:0);
+ ui::choose(tabs,2,app?1:0);
+ SetWindowTextW(buttons[1],all?L"Copy":L"Copy finding");
+ SetWindowTextW(buttons[2],all?L"Save selected":L"Save report");
+ if(fromEvidence&&activeTimeline<findings.size()){
+  filter.clear();SetWindowTextW(query,L"");
+  app=win_events::appGroup(win_events::classify(events[findings[activeTimeline].members.front()]));
+  ui::choose(tabs,2,app?1:0);
+  rebuild();fill();
+  for(size_t i=0;i<shown.size();++i){
+   const auto& row=rows[shown[i].group];
+   if(!std::any_of(row.members.begin(),row.members.end(),isHighlighted))continue;
+   ListView_SetItemState(list,int(i),LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+   ListView_EnsureVisible(list,int(i),FALSE);break;
   }
-  fill();
-  revealTimelineMembers();
- }else if(hadTimeline){fill();selectFirst();}
- actionButton(findingAction,actionForFinding());
+ }
+ if(all)selectFirst();
+ else if(!findings.empty()){
+  int at=ListView_GetNextItem(findingsList,-1,LVNI_SELECTED);
+  if(at<0){
+   at=activeTimeline<findings.size()?int(activeTimeline):0;
+   ListView_SetItemState(findingsList,at,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+  }
+  ListView_EnsureVisible(findingsList,at,FALSE);
+  pickFinding();
+ }
+ showSelection();
+ if(relayout)relayout();
 }
 inline void toggleRow(int at,int key=0){
  if(at<0||std::size_t(at)>=shown.size())return;
  const auto row=shown[std::size_t(at)];
  if(rows[row.group].members.size()<2||row.event!=wholeRow||
-    std::any_of(rows[row.group].members.begin(),rows[row.group].members.end(),isHighlighted)||
     (key==VK_LEFT&&!expanded[row.group])||(key==VK_RIGHT&&expanded[row.group]))return;
  expanded[row.group]=!expanded[row.group];fill();
  ListView_SetItemState(list,at,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
@@ -469,15 +556,11 @@ inline void toggleRow(int at,int key=0){
 // Switching tabs only re-fills the list from the events already read.
 inline void pick(bool toApp){
  app=toApp;
- if(const auto* f=timelineSelection();f&&std::none_of(f->members.begin(),f->members.end(),[](auto i){
-  return win_events::appGroup(win_events::classify(events[i]))==app;
- })){
-  clearTimeline();SendMessageW(findingsList,LB_SETCURSEL,WPARAM(-1),0);
-  actionButton(findingAction,actionForFinding());
- }
  ui::choose(tabs,2,app?1:0);fill();selectFirst();
 }
 inline std::wstring exportText(bool all,std::size_t& count){
+ count=0;
+ if(!browsing&&(all||!timelineSelection()))return {};
  std::vector<bool> picked(events.size());
  if(all){
   for(std::size_t i=0;i<events.size();++i)picked[i]=win_events::appGroup(win_events::classify(events[i]))==app;
@@ -494,7 +577,14 @@ inline std::wstring exportText(bool all,std::size_t& count){
  std::wstring out=std::wstring(app?L"App events":L"System events")+L": "+std::to_wstring(count)+(count==1?L" event":L" events")+L"\r\n";
  if(!all)if(const auto* finding=timelineSelection()){
   out=finding->label+L"\r\n"+finding->meaning+L"\r\n"+finding->advice+L"\r\n\r\nTimeline\r\n";
+  if(finding->lines.empty())out=finding->label+L"\r\n"+findingFacts(*finding)+L"\r\n"+
+   win_events::help(events[finding->members.front()]).meaning+L"\r\n"+win_events::help(events[finding->members.front()]).advice+L"\r\n";
+  if(!finding->driveDetail.empty())out.insert(finding->label.size()+2,finding->driveDetail+L"\r\n");
   for(const auto& line:finding->lines)out+=line+L"\r\n";
+  if(!finding->related.empty()){
+   out+=L"\r\nRelated findings\r\n";
+   for(const auto& label:finding->related)out+=cardCaption(label)+L"\r\n";
+  }
  }
  for(std::size_t i=0;i<events.size();++i)if(picked[i])out+=L"\r\n----------------------------------------\r\n"+text(events[i])+L"\r\n";
  return report_privacy::redact(out);
@@ -510,6 +600,8 @@ template<class Say> void load(Say say){if(busy)return;if(!reader){events.clear()
  }}
 // The tab titles carry how many events each holds, so the App tab says it has the program crashes.
 inline void countTabs(){std::size_t n[2]{};for(auto& e:events)n[win_events::appGroup(win_events::classify(e))]+=e.times;
+ SetWindowTextW(views[0],(L"Findings ("+std::to_wstring(findings.size())+L")").c_str());
+ SetWindowTextW(views[1],(L"All events ("+std::to_wstring(n[0]+n[1])+L")").c_str());
  for(int i=0;i<2;++i){SetWindowTextW(tabs[i],((i?L"App events (":L"System events (")+std::to_wstring(n[i])+L")").c_str());InvalidateRect(tabs[i],nullptr,FALSE);}}
 // Called from the window timer; returns true when a read just finished.
 template<class Say> bool poll(Say say){if(!busy||work.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return false;std::vector<win_events::Event> out;try{out=work.get();}catch(...){out.assign(1,win_events::Event{-1});}
@@ -519,34 +611,90 @@ template<class Say> bool poll(Say say){if(!busy||work.wait_for(std::chrono::mill
    return win_events::classify(event)==win_events::ProgramCrashes&&
           tool_links::identity(programName(event))==programFilter;
   });
-  if(!matches.empty()){out=std::move(matches);app=true;}
+  if(!matches.empty()){out=std::move(matches);app=true;if(!loaded)browsing=false;}
  }
+ const auto* old=activeTimeline<findings.size()?&findings[activeTimeline]:nullptr;
+ const auto key=old?findingKey(*old):L"",label=old?old->label:L"";
+ const auto* previous=selected();
+ const bool hadSelection=previous!=nullptr;
+ const auto prior=previous?*previous:win_events::Event{};
+ const bool child=currentRow()&&currentRow()->event!=wholeRow;
+ const bool keepDetails=reading;
+ shown.clear(); // Invalidate old ListView indices before selection notifications can read the new snapshot.
  events=std::move(out);clearTimeline();
- findings=win_events::findings(events);
+ findings=win_events::incidents(events,win_events::findings(events));
+ if(programFilter&&!loaded&&app&&findings.empty())browsing=true;
  timelineMembers.assign(events.size(),false);
- for(const auto& finding:findings)for(auto i:finding.members)timelineMembers[i]=true;
- rows=win_events::groupRows(events,timelineMembers);expanded.assign(rows.size(),false);
- syncFindings();saveFindings();fonts();loaded=true;
- if(!findings.empty()&&!findings.front().members.empty())pickFinding();else{fill();selectFirst();}
- show(page);
+ for(const auto& finding:findings)if(!finding.lines.empty())for(auto i:finding.members)timelineMembers[i]=true;
+ std::stable_partition(findings.begin(),findings.end(),attention);
+ rebuild();syncFindings(key,label);saveFindings();loaded=true;
+ if(!findings.empty())pickFinding();else reading=false;
+ size_t restore=wholeRow;
+ if(hadSelection)for(size_t i=0;i<rows.size();++i){
+  const auto& row=rows[i];const auto& e=events[row.newest];
+  if(e.id!=prior.id||e.provider!=prior.provider||e.log!=prior.log||e.level!=prior.level)continue;
+  restore=i;
+  if(child)expanded[i]=std::any_of(row.members.begin(),row.members.end(),[&](auto j){return events[j].time==prior.time&&events[j].message==prior.message;});
+  break;
+ }
+ fill();
+ for(size_t i=0;i<shown.size();++i)if(shown[i].group==restore){
+  const auto& e=eventFor(shown[i]);
+  if(expanded[restore]&&(shown[i].event==wholeRow||e.time!=prior.time||e.message!=prior.message))continue;
+  ListView_SetItemState(list,int(i),LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+  ListView_EnsureVisible(list,int(i),FALSE);break;
+ }
+ if(findings.empty()){
+  std::wstring overview=failed?L"Findings unavailable":events.empty()?L"No events in the last "+std::to_wstring(days)+L" days.":
+   L"No patterns found. Review individual records in All events.\r\n"+win_events::summary(events,days,&rows);
+  SetWindowTextW(findingsTitle,overview.c_str());
+ }
+ switchView(browsing);
+ reading=keepDetails&&(browsing?selected()!=nullptr:timelineSelection()!=nullptr);
  countTabs();
  bannerTone=failed?3:1;for(auto& e:events){if(win_events::classify(e)==win_events::Crashes){bannerTone=3;break;}if(e.level<=2)bannerTone=2;}
- summaryText=failed?L"The Windows event logs could not be read. Choose Refresh to try again.":win_events::summary(events,days,&rows)+(events.empty()?L"":L" Newest first.")+(truncated?L" Only the newest 1000 from each log are shown.":L"");say(summaryText);return true;}
+ summaryText=failed?L"The Windows event logs could not be read. Choose Refresh to try again.":win_events::summary(events,days,&rows);
+ if(failed&&noOfflineTarget)summaryText=L"Waymark PE could not identify a single Windows installation. No live logs were used.";
+ if(!failed&&(readError||truncated)){
+  const auto split=summaryText.find(L'\n');
+  if(split==summaryText.npos)summaryText+=L"\n";
+  summaryText.insert(summaryText.find(L'\n')+1,std::wstring(readError?L"Partial log read.  ":L"")+(truncated?L"Newest 1,000 per log only.  ":L""));
+  bannerTone=std::max(2,bannerTone);
+ }
+ say(summaryText);return true;}
 // Level pills. Returns false for notifications that are not this list's custom draw.
 inline bool notify(LPARAM lp,LRESULT& result){
- auto h=reinterpret_cast<NMHDR*>(lp);if(h->hwndFrom!=list)return false;
- if(grouped::emptyText(lp,result,list,!loaded||busy?L"Reading the Windows event logs...":failed?L"The event logs could not be read. Choose Refresh.":app?L"No app events in the last 7 days.":L"No system events in the last 7 days."))return true;
+ auto h=reinterpret_cast<NMHDR*>(lp);
+ if(h->hwndFrom==findingsList){
+  if(!filling&&!browsing&&h->code==LVN_ITEMCHANGED){
+   auto change=reinterpret_cast<NMLISTVIEW*>(lp);
+   if((change->uChanged&LVIF_STATE)&&(change->uNewState&LVIS_SELECTED)&&!(change->uOldState&LVIS_SELECTED))pickFinding();
+  }
+  if(!filling&&!browsing&&h->code==NM_CLICK&&reinterpret_cast<NMITEMACTIVATE*>(lp)->iItem>=0)pickFinding();
+  if(h->code==NM_RETURN||h->code==NM_DBLCLK){
+   if(narrow)SendMessageW(GetParent(list),WM_COMMAND,Pane,0);
+   else SetFocus(evidence);
+   result=0;return true;
+  }
+  if(h->code!=NM_CUSTOMDRAW)return false;
+  if(grouped::drawHeader(lp,result,findingsList))return true;
+  auto c=reinterpret_cast<NMLVCUSTOMDRAW*>(lp);
+  result=CDRF_DODEFAULT;
+  if(c->nmcd.dwDrawStage==CDDS_PREPAINT)result=CDRF_NOTIFYITEMDRAW;
+  if(c->nmcd.dwDrawStage==CDDS_ITEMPREPAINT&&c->dwItemType==LVCDI_ITEM){
+   DRAWITEMSTRUCT d{};d.hwndItem=findingsList;d.hDC=c->nmcd.hdc;d.rcItem=c->nmcd.rc;d.itemID=UINT(c->nmcd.dwItemSpec);
+   const auto state=ListView_GetItemState(findingsList,d.itemID,LVIS_SELECTED|LVIS_FOCUSED);
+   if(state&LVIS_SELECTED)d.itemState|=ODS_SELECTED;
+   if((state&LVIS_FOCUSED)&&GetFocus()==findingsList)d.itemState|=ODS_FOCUS;
+   draw(LPARAM(&d));result=CDRF_SKIPDEFAULT;
+  }
+  return true;
+ }
+ if(h->hwndFrom!=list)return false;
+ if(grouped::emptyText(lp,result,list,!loaded||busy?L"Reading the Windows event logs...":failed?L"The event logs could not be read. Choose Refresh.":!filter.empty()?L"No matching events.":app?L"No app events in the last 7 days.":L"No system events in the last 7 days."))return true;
  if(h->code==LVN_ITEMCHANGED){auto c=reinterpret_cast<NMLISTVIEW*>(lp);if(!filling&&(c->uChanged&LVIF_STATE)&&((c->uNewState^c->uOldState)&LVIS_SELECTED))showSelection();result=0;return true;}
  if(h->code==NM_CLICK||h->code==NM_DBLCLK){
   const auto* hit=reinterpret_cast<NMITEMACTIVATE*>(lp);
-  if(h->code==NM_CLICK&&hit->iItem>=0&&timelineSelection()){
-   clearTimeline();
-   SendMessageW(findingsList,LB_SETCURSEL,WPARAM(-1),0);actionButton(findingAction,actionForFinding());
-   filling=true;
-   ListView_SetItemState(list,-1,0,LVIS_SELECTED);
-   ListView_SetItemState(list,hit->iItem,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
-   filling=false;showSelection();
-  }
   RECT line{};
   if(hit->iItem>=0&&ListView_GetItemRect(list,hit->iItem,&line,LVIR_BOUNDS)){
    const bool arrow=hit->iSubItem==0&&hit->ptAction.x<line.left+ui::d(20);
@@ -556,10 +704,6 @@ inline bool notify(LPARAM lp,LRESULT& result){
  }
  if(h->code==LVN_KEYDOWN){
   const int key=reinterpret_cast<NMLVKEYDOWN*>(lp)->wVKey;
-  if(timelineSelection()&&(key==VK_ESCAPE||key==VK_UP||key==VK_DOWN||key==VK_HOME||key==VK_END||key==VK_PRIOR||key==VK_NEXT)){
-   clearTimeline();SendMessageW(findingsList,LB_SETCURSEL,WPARAM(-1),0);
-   actionButton(findingAction,actionForFinding());fill();selectFirst();
-  }
   if(key==VK_LEFT||key==VK_RIGHT||key==VK_SPACE||key==VK_RETURN){
    toggleRow(ListView_GetNextItem(list,-1,LVNI_FOCUSED),key);result=0;return true;
   }

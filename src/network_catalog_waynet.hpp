@@ -1,3 +1,13 @@
+struct PackPlace {
+ int id;
+ network_catalog::Where where;
+ std::wstring title,detail;
+ fs::path path;
+ network_catalog::PackSpace space;
+ std::uint64_t free=UINT64_MAX;
+ bool readOnly=false;
+ bool fits()const{return !readOnly&&(free==UINT64_MAX||free>=space.required);}
+};
 struct CatalogRun {
  std::thread worker;
  std::mutex lock;
@@ -7,14 +17,13 @@ struct CatalogRun {
  std::string error;
  std::vector<network_catalog::Row> candidates;
  bool lookup=false,fallback=false,choosePlace=false;
- fs::path portable,local;
- network_catalog::PackSpace portablePlan,localPlan;
- std::uint64_t portableFree=0,localFree=0;
+ std::vector<PackPlace> places;
  std::set<std::string> selected;
  ~CatalogRun(){if(worker.joinable())worker.join();}
 };
 static std::unique_ptr<CatalogRun> catalogRun;
 static std::uint64_t freeFor(fs::path path);
+static bool readOnlyDrive(const fs::path& path);
 static bool choosePackPlace(HWND w,const CatalogRun& run,network_catalog::Where& where);
 static std::wstring catalogLabel(std::string_view text){return {text.begin(),text.end()};}
 static std::wstring packageName(const network_catalog::Row& row){
@@ -27,7 +36,8 @@ static std::wstring packageName(const network_catalog::Row& row){
  return name;
 }
 static std::wstring mb(std::uint64_t bytes){
- wchar_t size[40];swprintf_s(size,L"%.1f MB",double(bytes)/1000000);return size;
+ wchar_t size[40];if(bytes>=1000000000)swprintf_s(size,L"%.2f GB",double(bytes)/1e9);
+ else swprintf_s(size,L"%.1f MB",double(bytes)/1e6);return size;
 }
 static progress_card::Card downloadCard(const network_catalog::Download& state,std::uint64_t now){
  progress_card::Card card;
@@ -81,13 +91,19 @@ static void startCatalog(HWND w,const std::set<std::string>& only={},const Devic
     if(run->choosePlace){
      using namespace network_catalog;
      run->selected=only;
-     run->portable=packRoot(portableData());run->local=packRoot(localData());
-     run->portablePlan=planPack(entries,only,run->portable,run->local,Where::Usb,run->cancel).space;
-     run->portableFree=freeFor(run->portable);
-     if(!run->local.empty()){
-      run->localPlan=planPack(entries,only,run->local,run->portable,Where::ThisPc,run->cancel).space;
-      run->localFree=freeFor(run->local);
-     }
+     const auto usb=packRoot(portableData()),pc=packRoot(localData()),shared=sharedRoot(),source=sharedSource();
+     auto add=[&](PackPlace place,const fs::path& other,const fs::path& third){
+      if(place.path.empty())return;
+      place.readOnly=readOnlyDrive(place.path)||!plainFolders(place.path,true);
+      if(!place.readOnly){
+       place.space=planPack(entries,only,place.path,other,place.where,run->cancel,third).space;
+       place.free=freeFor(place.path);
+      }
+      run->places.push_back(std::move(place));
+     };
+     add({2001,Where::Usb,L"Next to Waymark",L"Travels with the toolkit and works with PE Builder.",usb},pc,source);
+     add({2002,Where::ThisPc,L"This Windows account",L"Available to your account on this PC.",pc},usb,source);
+     add({2003,Where::Shared,L"Shared on this PC",L"Requires administrator permission. Remains after Waymark cleanup.",shared},usb,pc);
     }else if(run->lookup){
      OSVERSIONINFOW windows{};windows.dwOSVersionInfoSize=sizeof(windows);
      using Version=LONG(WINAPI*)(OSVERSIONINFOW*);
@@ -114,7 +130,7 @@ static void startCatalog(HWND w,const std::set<std::string>& only={},const Devic
    run->done=true;
   });
   catalogRun=std::move(job);
-  downloadState={};
+  downloadNotice.clear();downloadState={};
   showDownload=!device&&!choosePlace;
   SetWindowTextW(downloadLocation,L"");
   if(showDownload){
@@ -124,7 +140,7 @@ static void startCatalog(HWND w,const std::set<std::string>& only={},const Devic
    EnableWindow(cancelButton,TRUE);
    SetWindowTextW(cancelButton,L"Cancel download");
    SetWindowTextW(catalogProgress,progress_card::summary(downloadCard(downloadState,GetTickCount64())).c_str());
-  }else SetWindowTextW(noticeLabel,choosePlace?L"Checking driver pack space at both locations.":L"Matching this adapter against the Catalog inventory.");
+  }else SetWindowTextW(noticeLabel,choosePlace?L"Checking free space and verified packages.":L"Matching this adapter against the Catalog inventory.");
   // A pack download shows the pack: its progress sits above the full-height package list instead of squeezing the adapters.
   if(showDownload&&!showPack)openPack(w,true);
   refreshCommands();
@@ -209,12 +225,28 @@ static void pollCatalog(HWND w){
  }
  refreshCommands();showSelection();
  if(result->choosePlace){
-  SetWindowTextW(noticeLabel,L"");
+  // showSelection restored the inventory summary before opening the chooser.
   if(result->cancel)return;
   if(!result->error.empty())tell(w,TD_WARNING_ICON,L"Could not estimate driver pack space",catalogLabel(result->error));
   else{
    network_catalog::Where where{};
-   if(choosePackPlace(w,*result,where))startCatalog(w,result->selected,nullptr,where);
+   if(choosePackPlace(w,*result,where)){
+    if(where==network_catalog::Where::Shared&&!IsUserAnAdmin()){
+     std::wstring args=L"--review-shared-pack";
+     for(const auto& id:result->selected)args+=L" "+catalogLabel(id);
+     std::vector<secure_launch::Pin> held;std::wstring image;
+     if(!checked_tools::pin(checked_tools::root(),tool_links::path(L"Support",L"WaymarkNetworkRescue.exe"),held,image)){
+      tell(w,TD_WARNING_ICON,L"WayNet could not open",checked_tools::blocked(L"WayNet"));return;
+     }
+     SHELLEXECUTEINFOW request{sizeof(request)};
+     request.hwnd=w;request.fMask=SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;
+     request.lpVerb=L"open";request.lpFile=image.c_str();request.lpParameters=args.c_str();request.nShow=SW_SHOWNORMAL;
+     if(!ShellExecuteExW(&request)&&GetLastError()!=ERROR_CANCELLED)
+      tell(w,TD_WARNING_ICON,L"Could not open WayNet",L"Administrator permission is needed to save a shared pack.");
+     return;
+    }
+    startCatalog(w,result->selected,nullptr,where);
+   }
   }
   return;
  }
@@ -224,8 +256,11 @@ static void pollCatalog(HWND w){
   else pickCatalogDriver(w,result->candidates);
   return;
  }
- if(scanning)catalogRescan=true;
- else beginScan(w);
+ if(downloadState.stopped||downloadState.cancelled){
+  downloadNotice=downloadState.cancelled?L"Download cancelled. Open Driver pack to try again.":L"Download stopped. Check the connection and free space, then try again.";
+  SetWindowTextW(noticeLabel,downloadNotice.c_str());
+ }else if(scanning)catalogRescan=true;
+ else beginScan(w,{},true);
 }
 static void cancelCatalog(){
  if(!catalogRun)return;
@@ -250,34 +285,72 @@ static std::uint64_t freeFor(fs::path path){
   if(GetDiskFreeSpaceExW(path.c_str(),&free,nullptr,nullptr))return free.QuadPart;
   if(path==path.root_path())break;
  }
- return 0;
+ return UINT64_MAX;
 }
 static bool readOnlyDrive(const fs::path& path){
  DWORD flags=0;
  return GetVolumeInformationW(path.root_path().c_str(),nullptr,0,nullptr,nullptr,&flags,nullptr,0)&&(flags&FILE_READ_ONLY_VOLUME);
 }
-// An update keeps its existing location. A new portable pack can also be saved on this PC.
+static std::wstring allowance(const PackPlace& p){
+ return L"Download "+mb(p.space.download)+L" · Allow "+mb(p.space.required)+L" for download and extraction";
+}
+static std::wstring available(const PackPlace& p){
+ return p.free==UINT64_MAX?L"Free space unknown":p.path.root_name().wstring()+L" has "+mb(p.free)+L" available";
+}
+struct PlaceText {std::wstring heading;std::vector<std::wstring> labels;int preferred=IDCANCEL;};
+static PlaceText placeText(const std::vector<PackPlace>& places){
+ PlaceText text;
+ if(places.empty())return text;
+ const auto& first=places.front();
+ bool commonSize=true,commonDrive=true;
+ for(const auto& p:places){
+  commonSize&=!p.readOnly&&p.space.download==first.space.download&&p.space.required==first.space.required;
+  commonDrive&=!p.readOnly&&p.path.root_name()==first.path.root_name()&&p.free==first.free;
+  if(text.preferred==IDCANCEL&&p.where!=network_catalog::Where::Shared&&p.fits()&&p.free!=UINT64_MAX)text.preferred=p.id;
+ }
+ if(commonSize)text.heading=allowance(first);
+ if(commonDrive)text.heading+=(text.heading.empty()?L"":L"\n")+available(first);
+ for(const auto& p:places){
+  auto line=p.title+L"\n"+p.detail+L"\n"+p.path.wstring();
+  if(p.readOnly)line+=L"\nRead-only or inaccessible";
+  else{
+   if(!commonSize)line+=L"\n"+allowance(p);
+   if(!commonDrive)line+=L"\n"+available(p);
+   if(!p.fits())line+=L" · Not enough space";
+  }
+  text.labels.push_back(line);
+ }
+ return text;
+}
+static bool confirmShared(HWND w,const fs::path& path,size_t count,bool remove=false){
+ TASKDIALOGCONFIG dialog{};dialog.cbSize=sizeof(dialog);dialog.hwndParent=w;
+ dialog.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;
+ dialog.dwCommonButtons=TDCBF_YES_BUTTON|TDCBF_NO_BUTTON;dialog.nDefaultButton=IDNO;
+ dialog.pszWindowTitle=L"WayNet";dialog.pszMainInstruction=remove?L"Remove the shared driver pack for everyone on this PC?":L"Save a permanent shared driver pack?";
+ const auto body=remove?path.wstring()+L"\n\nThis deletes shared packages. Your account and toolkit packs stay in place.":
+  path.wstring()+L"\n\n"+(count?std::to_wstring(count)+(count==1?L" selected package":L" selected packages"):std::wstring(L"Full driver pack"))+
+  L". Other technicians can use this pack. Waymark cleanup keeps it. Remove it separately in Preferences.";
+ dialog.pszContent=body.c_str();
+ return ui::askConfig(dialog)==IDYES;
+}
 static bool choosePackPlace(HWND w,const CatalogRun& run,network_catalog::Where& where){
- using network_catalog::Where;
- const auto line=[](const std::wstring& name,const fs::path& path,std::uint64_t free,network_catalog::PackSpace space){
-  return name+L"\n"+path.wstring()+L" · "+mb(space.download)+L" download · "+mb(space.required)+L" required · "+
-   mb(free)+L" free"+(free<space.required?L" · not enough space":L"");
- };
- const auto portableLabel=line(L"Next to Waymark",run.portable,run.portableFree,run.portablePlan);
- const auto localLabel=line(L"This PC",run.local,run.localFree,run.localPlan);
- const TASKDIALOG_BUTTON buttons[]{{2001,portableLabel.c_str()},{2002,localLabel.c_str()}};
+ if(run.places.empty())return false;
+ const auto text=placeText(run.places);
+ std::vector<TASKDIALOG_BUTTON> buttons;
+ for(size_t i=0;i<run.places.size();++i)buttons.push_back({run.places[i].id,text.labels[i].c_str()});
  TASKDIALOGCONFIG dialog{};dialog.cbSize=sizeof(dialog);dialog.hwndParent=w;
  dialog.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_USE_COMMAND_LINKS|TDF_SIZE_TO_CONTENT;
- dialog.dwCommonButtons=TDCBF_CANCEL_BUTTON;
- dialog.nDefaultButton=run.portableFree>=run.portablePlan.required?2001:
-  !run.local.empty()&&run.localFree>=run.localPlan.required?2002:IDCANCEL;
+ dialog.dwCommonButtons=TDCBF_CANCEL_BUTTON;dialog.nDefaultButton=text.preferred;
  dialog.pszWindowTitle=L"WayNet";dialog.pszMainInstruction=L"Where should WayNet save the driver pack?";
- dialog.pszContent=L"A pack next to Waymark can travel with it, and PE Builder can find it there. A pack saved on this PC stays here.";
- dialog.cButtons=run.local.empty()?1:2;dialog.pButtons=buttons;
+ dialog.pszContent=text.heading.empty()?nullptr:text.heading.c_str();
+ dialog.cButtons=static_cast<UINT>(buttons.size());dialog.pButtons=buttons.data();
  const int pick=ui::askConfig(dialog);
- if(pick!=2001&&pick!=2002)return false;
- where=pick==2001?Where::Usb:Where::ThisPc;
- return true;
+ for(const auto& p:run.places)if(p.id==pick){
+  if(!p.fits()){tell(w,TD_WARNING_ICON,L"Choose another location",p.readOnly?L"This location is read-only or inaccessible.":L"There is not enough free space.");return false;}
+  if(p.where==network_catalog::Where::Shared&&IsUserAnAdmin()&&!confirmShared(w,p.path,run.selected.size()))return false;
+  where=p.where;return true;
+ }
+ return false;
 }
 static void confirmPack(HWND w,bool refresh){
  const auto entries=network_catalog::loadInventory(runtimeRoot());
@@ -299,11 +372,7 @@ static void confirmPack(HWND w,bool refresh){
  const int pick=ui::askConfig(dialog);
  if(pick!=1001&&pick!=1002)return;
  using namespace network_catalog;
- const auto portable=packRoot(portableData()),local=packRoot(localData());
  const auto only=pick==1001?pc:std::set<std::string>{};
- if(portable.empty()||readOnlyDrive(portable))startCatalog(w,only,nullptr,Where::Auto);
- else if(refresh&&directoryExists(portable))startCatalog(w,only,nullptr,Where::Usb);
- else if(refresh&&directoryExists(local))startCatalog(w,only,nullptr,Where::ThisPc);
- else startCatalog(w,only,nullptr,Where::Auto,true);
+ startCatalog(w,only,nullptr,Where::Auto,true);
 }
 

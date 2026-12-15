@@ -87,15 +87,19 @@ rc /nologo /fo build\FastPacked\files-payload.res build\FastPacked\files-payload
 if errorlevel 1 exit /b 1
 rc /nologo /I resources %WAYMARK_IDENTITY_RC% /fo build\FastPacked\root.res resources\root.rc
 if errorlevel 1 exit /b 1
-rc /nologo /I resources %WAYMARK_IDENTITY_RC% /D WAYMARK_APP_ICON=\"icons/files.ico\" /fo build\FastPacked\files.res resources\root.rc
+rc /nologo /I resources %WAYMARK_IDENTITY_RC% /D WAYMARK_FILES_STARTER /D WAYMARK_APP_ICON=\"icons/files.ico\" /fo build\FastPacked\files.res resources\root.rc
 if errorlevel 1 exit /b 1
-rc /nologo /I resources %WAYMARK_IDENTITY_RC% /D WAYMARK_APP_ICON=\"icons/winpe.ico\" /fo build\FastPacked\pe.res resources\root.rc
+rc /nologo /I resources %WAYMARK_IDENTITY_RC% /D WAYMARK_PE_STARTER /D WAYMARK_APP_ICON=\"icons/winpe.ico\" /fo build\FastPacked\pe.res resources\root.rc
 if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /wd4191 %WAYMARK_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\bootstrap.obj" /Fe"build\FastPacked\Waymark.exe" src\fast_bootstrap.cpp build\FastPacked\root.res build\FastPacked\payload.res /link /subsystem:windows /manifest:no /dynamicbase /nxcompat
 if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /wd4191 /DCOMPACT_TEST %WAYMARK_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\extract-test.obj" /Fe"build\FastPacked\extract-test.exe" src\fast_bootstrap.cpp build\FastPacked\payload.res /link /subsystem:console /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'"
 if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /DFAST_FILES %WAYMARK_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\files.obj" /Fe"build\FastPacked\File Manager.exe" src\fast_bootstrap.cpp build\FastPacked\files.res build\FastPacked\files-payload.res /link /subsystem:windows /manifest:no
+if errorlevel 1 exit /b 1
+rc /nologo /I resources %WAYMARK_IDENTITY_RC% /D WAYMARK_APP_ICON=\"icons/files.ico\" /fo build\FastPacked\companion.res resources\root.rc
+if errorlevel 1 exit /b 1
+link /nologo build\FastPacked\files.obj build\FastPacked\companion.res build\FastPacked\files-payload.res /subsystem:windows /manifest:no /out:"build\FastPacked\Suite Files.exe"
 if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /wd4191 /DCOMPACT_TEST /DFAST_FILES %WAYMARK_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\files-test.obj" /Fe"build\FastPacked\files-extract-test.exe" src\fast_bootstrap.cpp build\FastPacked\files-payload.res /link /subsystem:console /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'"
 if errorlevel 1 exit /b 1

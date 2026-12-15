@@ -27,11 +27,13 @@ inline Dot dot(bool pe,bool checking,bool checked,bool showResult,State state) {
  // The dot only announces a newer release; the panel explains every other result.
  return checked&&showResult&&state==State::Newer?Dot::Green:Dot::Hidden;
 }
+struct Asset {std::string name,url;std::uint64_t size=0;};
 struct Result {
  State state=State::Error;
  std::string version, url, notes;
  std::int64_t checkedMs=0;
  std::string published;
+ std::vector<Asset> assets;
 };
 
 inline auto versionParts(std::string_view text) -> std::optional<std::array<unsigned,4>> {
@@ -196,6 +198,30 @@ inline bool releaseDate(std::string_view date){
 namespace detail {
 struct Release {Result data;bool draft=false,prerelease=false;};
 
+inline bool readAssets(Json& json,std::vector<Asset>& assets){
+ if(!json.take('['))return false;
+ if(json.take(']'))return true;
+ do{
+  if(assets.size()>=128||!json.take('{'))return false;
+  Asset item;
+  unsigned seen=0;
+  do{
+   std::string key;
+   if(!json.string(key)||!json.take(':'))return false;
+   unsigned bit=0;
+   if(key=="name"){bit=1;if(!json.string(item.name))return false;}
+   else if(key=="browser_download_url"){bit=2;if(!json.string(item.url))return false;}
+   else if(key=="size"){bit=4;if(!json.unsignedInteger(item.size))return false;}
+   else if(!json.skip())return false;
+   if(seen&bit)return false;
+   seen|=bit;
+  }while(json.take(','));
+  if(!json.take('}')||seen!=7)return false;
+  assets.push_back(std::move(item));
+ }while(json.take(','));
+ return json.take(']');
+}
+
 inline std::optional<Release> readRelease(Json& json){
  if(!json.take('{'))return {};
  Release release;
@@ -210,6 +236,7 @@ inline std::optional<Release> readRelease(Json& json){
   else if(key=="body"){field=4;valid=json.null()||json.string(release.data.notes);}
   else if(key=="draft"){field=8;valid=json.boolean(release.draft);}
   else if(key=="prerelease"){field=16;valid=json.boolean(release.prerelease);}
+  else if(key=="assets"){field=64;valid=readAssets(json,release.data.assets);}
   else if(key=="published_at"){
    field=32;
    std::string published;
@@ -252,7 +279,7 @@ inline Result parseReleaseList(std::string_view payload,std::string_view build){
   do{
    auto release=detail::readRelease(json);
    if(!release)return {};
-   if(!release->draft&&!newest)newest=std::move(release->data);
+   if(!release->draft&&!release->prerelease&&!newest)newest=std::move(release->data);
   }while(json.take(','));
   if(!json.take(']'))return {};
  }
@@ -287,6 +314,26 @@ inline std::string plainNotes(std::string_view text){
   if(ch!='*'&&ch!='\x60'&&static_cast<unsigned char>(ch)>=32)plain+=ch;
  }
  return std::string(trim(plain));
+}
+inline std::string reviewNotes(std::string_view notes){
+ constexpr size_t limit=12288;
+ std::string out;
+ while(!notes.empty()&&out.size()<limit){
+  auto n=notes.find('\n');
+  auto line=trim(notes.substr(0,n));
+  notes=n==notes.npos?std::string_view{}:notes.substr(n+1);
+  while(!line.empty()&&(line.front()=='#'||line.front()=='>'))line.remove_prefix(1);
+  if(line.substr(0,2)=="* "||line.substr(0,2)=="+ "){out+="- ";line.remove_prefix(2);}
+  out+=plainNotes(line.substr(0,limit));
+  out+="\r\n";
+ }
+ if(out.size()>limit||!notes.empty()){
+  size_t end=(std::min)(limit-5,out.size());
+  while(end&&end<out.size()&&(static_cast<unsigned char>(out[end])&192)==128)--end;
+  out.resize(end);out+="\r\n...";
+ }
+ out.erase(std::remove(out.begin(),out.end(),'\0'),out.end());
+ return out;
 }
 inline Highlights highlights(std::string_view notes){
  std::vector<std::string> featured,leading;

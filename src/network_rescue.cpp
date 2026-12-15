@@ -91,6 +91,10 @@ static std::vector<fs::path> driverRoots(){
   const auto root=driver_import::absolutePath(network_catalog::packRoot(data)/nativeArch());
   if(std::find(roots.begin(),roots.end(),root)==roots.end())roots.push_back(root);
  }
+ if(!peSession()){
+  const auto shared=network_catalog::sharedSource();
+  if(!shared.empty())roots.push_back(driver_import::absolutePath(shared/nativeArch()));
+ }
  return roots;
 }
 static std::wstring property(HDEVINFO h,SP_DEVINFO_DATA&d,DWORD p){std::vector<BYTE>b(65536);DWORD t=0,n=0;if(!SetupDiGetDeviceRegistryPropertyW(h,&d,p,&t,b.data(),(DWORD)b.size(),&n)||t!=REG_SZ||n<2||n>b.size())return L"";b[n-1]=0;b[n-2]=0;return reinterpret_cast<wchar_t*>(b.data());}
@@ -157,7 +161,7 @@ static secure_launch::Handle createInstallLog(const fs::path& local,const fs::pa
        &attributes,CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
 }
 struct Match {size_t device,package;};
-struct Inventory {std::vector<Device>devices;std::vector<Package>packages;std::vector<Match>matches;std::vector<network_catalog::PackEntry>pack;size_t searched=0;unsigned rejected=0,longPaths=0;bool complete=true;std::wstring note;};
+struct Inventory {FILETIME checkedAt{};std::vector<Device>devices;std::vector<Package>packages;std::vector<Match>matches;std::vector<network_catalog::PackEntry>pack;size_t searched=0;unsigned rejected=0,longPaths=0;bool complete=true;std::wstring note;};
 static bool compatible(HDEVINFO h,SP_DEVINFO_DATA&d,const fs::path&inf,const std::vector<std::wstring>&hw={},bool* hasExact=nullptr,Package* detail=nullptr){
  if(hasExact)*hasExact=false;
  if(!net_windows::singleInf(h,&d,inf.wstring())||!SetupDiBuildDriverInfoList(h,&d,SPDIT_COMPATDRIVER))return false;
@@ -205,7 +209,20 @@ static Inventory scan(const fs::path& selectedPeInf={},fs::path* peInf=nullptr,
  bool hasBundle=false;
  std::vector<fs::path> setupInfs;
  std::vector<std::unique_ptr<driver_import::Snapshot>> snapshots;
+ const auto shared=peSession()?fs::path{}:network_catalog::sharedSource();
  for(const auto& root:driverRoots()){
+ const bool isShared=!shared.empty()&&root==driver_import::absolutePath(shared/nativeArch());
+ std::set<fs::path> verifiedInfs;
+ if(isShared){
+  network_catalog::Cancel cancel{false};
+  for(const auto& row:network_catalog::loadInventory(runtimeRoot())){
+   if(row.arch!=utf8(nativeArch()))continue;
+   const auto folder=shared/network_catalog::packagePath(row);
+   std::set<std::wstring,install_plan::PathLess> files;
+   if(network_catalog::installed(folder,row,cancel,&files))
+    for(const auto& file:files)verifiedInfs.insert(folder/file);
+  }
+ }
  std::error_code ec;
  if(fs::exists(ioPath(root),ec))for(auto it=fs::recursive_directory_iterator(ioPath(root),ec);!ec&&it!=fs::recursive_directory_iterator();it.increment(ec)){
   const DWORD attributes=GetFileAttributesW(it->path().c_str());
@@ -217,6 +234,7 @@ static Inventory scan(const fs::path& selectedPeInf={},fs::path* peInf=nullptr,
   if(attributes&FILE_ATTRIBUTE_REPARSE_POINT){it.disable_recursion_pending();continue;}
   if((attributes&FILE_ATTRIBUTE_DIRECTORY)||!equal(it->path().extension().wstring(),L".inf"))continue;
   const auto original=plainPath(it->path());auto inf=original;
+  if(isShared&&!verifiedInfs.count(original))continue;
   const auto relative=original.lexically_relative(root);
   const std::wstring origin=network_catalog::origin(relative);
   if(origin==L"Bundled"&&root==driver_import::absolutePath(driverRoot()))hasBundle=true;
@@ -238,8 +256,9 @@ static Inventory scan(const fs::path& selectedPeInf={},fs::path* peInf=nullptr,
   }
   if(selected&&peSnapshot){*peInf=inf;*peSnapshot=std::move(snapshot);}
   else if(snapshot)snapshots.push_back(std::move(snapshot));
+  if(isShared&&!microsoftInf(inf,signer)){++out.rejected;continue;}
   setupInfs.push_back(inf);
-  out.packages.push_back({original,signer.DigitalSigner,0,false,false,{},{},{},origin,root});
+  out.packages.push_back({original,signer.DigitalSigner,0,false,false,{},{},{},isShared?L"Shared":origin,root});
   if(origin==L"Catalog"&&!peSession())out.packages.back().microsoft=microsoftInf(inf,signer);
  }
  if(ec)incomplete(L"Reading the driver package folder failed. Windows error "+std::to_wstring(ec.value())+L".");
@@ -308,7 +327,7 @@ struct ScanResult{Inventory value;bool failed=false;std::unique_ptr<InstallTarge
 struct ScanRequest{HWND window;std::unique_ptr<InstallTarget> target;fs::path peInf;};
 struct PendingInstall{bool active=false;std::wstring instance;fs::path inf;};
 static HWND rollbackButton,closeButton,packButton,onlineButton,cancelButton,catalogProgress,downloadLocation;
-static HWND installedTitle,installedBox,hardwareButton,copyButton,hiddenButton;
+static HWND installedTitle,installedBox,hardwareButton,copyButton;
 static HWND packList,packFilter,packUpdate,packFolder;
 static bool showDownload=false,showPack=false,matchPack=false,showIds=false,catalogRescan=false;
 static network_catalog::Download downloadState;
@@ -350,9 +369,11 @@ static std::wstring adapterAction(const Device& device){
 static std::wstring deviceState(const Device& device){if(!device.problem)return L"No reported problem";if(device.problem==CM_PROB_DISABLED)return L"Disabled";if(device.problem==CM_PROB_NEED_RESTART)return L"Restart pending";return L"Problem code "+std::to_wstring(device.problem);}
 // Running-job card (progress_card) in place of the notice line while a scan, import or install runs; its detail line follows the notice text.
 static constexpr int CardId=112;
+static bool checkingUpdates=false;
+static std::wstring downloadNotice;
 static std::wstring cardTitle;static int sweep=0; // no total is known: the card's bar sweeps
 static progress_card::Card workCard(){progress_card::Card c;c.title=cardTitle;wchar_t t[512]{};GetWindowTextW(noticeLabel,t,512);c.detail=t;c.indeterminate=true;c.sweep=sweep;return c;}
-static void working(bool on,const wchar_t*title=L""){HWND w=GetParent(progressCard);cardTitle=title;sweep=0;ShowWindow(progressCard,on&&!showDownload?SW_SHOWNA:SW_HIDE);if(on){for(auto c:{installButton,rollbackButton})if(c){EnableWindow(c,FALSE);ShowWindow(c,SW_HIDE);}SetTimer(w,3,120,nullptr);SetWindowTextW(progressCard,progress_card::summary(workCard()).c_str());}else{KillTimer(w,3);showSelection();}networkLayout(w);}
+static void working(bool on,const wchar_t*title=L""){HWND w=GetParent(progressCard);cardTitle=title;if(!on)checkingUpdates=false;sweep=0;if(on){for(auto c:{installButton,rollbackButton})if(c){EnableWindow(c,FALSE);ShowWindow(c,SW_HIDE);}SetTimer(w,3,120,nullptr);SetWindowTextW(progressCard,progress_card::summary(workCard()).c_str());}else{KillTimer(w,3);showSelection();}networkLayout(w);}
 struct ImportRun {std::atomic<bool> cancel{false},done{false};std::wstring result;bool success=false;};
 static std::shared_ptr<ImportRun> importRun;
 // Driver folders already on a connected drive (a USB stick with a vendor download, a second disk): folders up to three levels
@@ -404,12 +425,14 @@ static void pollImport(HWND w){
 
 static void addCell(int row,int column,const std::wstring& text){ListView_SetItemText(listBox,row,column,const_cast<wchar_t*>(text.c_str()));}
 static std::uint64_t linkedDriver=0;
-static void renderRows(int selection=-1){rendering=true;SendMessageW(listBox,WM_SETREDRAW,FALSE,0);ListView_DeleteAllItems(listBox);rows.clear();unsigned problems=0,eligible=0,hidden=0;size_t matchIndex=0;const bool pe=peSession();
+static void renderRows(int selection=-1){rendering=true;SendMessageW(listBox,WM_SETREDRAW,FALSE,0);ListView_DeleteAllItems(listBox);rows.clear();unsigned problems=0,eligible=0,hidden=0,virtualCount=0;size_t matchIndex=0;const bool pe=peSession();
  for(size_t d=0;d<inventory.devices.size();++d){auto& device=inventory.devices[d];if(device.problem)++problems;
   const bool arrived=linkedDriver&&tool_links::identity(device.driver.file)==linkedDriver;
   if(arrived&&selection<0){selection=static_cast<int>(rows.size());linkedDriver=0;}
+  const bool optional=!arrived&&!device.problem&&network_filter::virtualAdapter(device.name);
+  if(optional)++virtualCount;
   if(!arrived&&onlyProblems&&!device.problem)continue;
-  if(!arrived&&!showVirtual&&!device.problem&&network_filter::virtualAdapter(device.name)){++hidden;continue;}
+  if(optional&&!showVirtual){++hidden;continue;}
   while(matchIndex<inventory.matches.size()&&inventory.matches[matchIndex].device<d)++matchIndex;
   const size_t firstMatch=matchIndex;
   auto add=[&](int m){VisibleRow row{d,m};LVITEMW item{};item.mask=LVIF_TEXT;item.iItem=(int)rows.size();item.pszText=const_cast<wchar_t*>(device.name.empty()?L"Unclassified device":device.name.c_str());int at=ListView_InsertItem(listBox,&item);rows.push_back(row);addCell(at,1,device.problem==CM_PROB_DISABLED?L"Disabled":device.problem?L"Problem":L"OK");if(m>=0){auto& match=inventory.matches[(size_t)m];auto& package=inventory.packages[match.package];const bool allowed=!package.healthyCompatible||!pe;addCell(at,2,device.driver.version.empty()?L"—":device.driver.version);addCell(at,4,package.origin.empty()?L"Windows":package.origin);addCell(at,3,!inventory.complete?L"Stale":allowed?L"Needs driver":L"Blocked");if(inventory.complete&&allowed)++eligible;}else{
@@ -422,8 +445,7 @@ static void renderRows(int selection=-1){rendering=true;SendMessageW(listBox,WM_
  auto count=[](size_t n,const wchar_t*one,const wchar_t*many){return std::to_wstring(n)+L" "+(n==1?one:many);};
  std::wstring summary=count(problems,L"problem",L"problems");if(eligible)summary+=L" · "+count(eligible,L"match",L"matches");if(inventory.complete&&!inventory.devices.empty())summary+=L" · Searched Windows"+(inventory.searched?L" + "+count(inventory.searched,L"package",L"packages"):std::wstring());
  if(inventory.rejected)summary+=L"  ·  "+count(inventory.rejected,L"package rejected",L"packages rejected");
- SetWindowTextW(hiddenButton,(std::to_wstring(hidden)+L" hidden").c_str());
- ShowWindow(hiddenButton,hidden&&!showPack?SW_SHOWNA:SW_HIDE);
+ SetWindowTextW(virtualButton,(L"Virtual adapters ("+std::to_wstring(virtualCount)+L")").c_str());
  SetWindowTextW(summaryLabel,summary.c_str());
  /* D2: an empty result shows a message instead of an empty grid */
  SetWindowTextW(emptyLabel,network_filter::emptyListText(onlyProblems,hidden));ShowWindow(emptyLabel,rows.empty()&&!showPack?SW_SHOWNA:SW_HIDE);ShowWindow(listBox,rows.empty()||showPack?SW_HIDE:SW_SHOWNA);
@@ -447,7 +469,8 @@ static void showSelection(){
  const auto banner=inventory.complete?(problems?std::to_wstring(problems)+(problems==1?L" adapter needs a driver":L" adapters need a driver"):
   std::to_wstring(count)+(count==1?L" adapter":L" adapters")+L" · no driver problems"):inventory.note;
  const auto pack=packSummary(false);
- SetWindowTextW(noticeLabel,(banner+(pack.empty()?L"":L"   ·   "+pack)).c_str());
+ const auto summary=banner+(pack.empty()?L"":L"   ·   "+pack);
+ SetWindowTextW(noticeLabel,(!inventory.complete||downloadNotice.empty()?summary:downloadNotice).c_str());
  InvalidateRect(noticeLabel,nullptr,FALSE);
  if(showPack)return;
  if(selection<0||size_t(selection)>=rows.size()){
@@ -542,7 +565,8 @@ static DWORD WINAPI scanWorker(LPVOID context){
    if(!peSession()){
     network_catalog::Cancel cancel{false};
     result->value.pack=network_catalog::inspectPack(network_catalog::loadInventory(runtimeRoot()),
-        network_catalog::packRoot(network_catalog::portableData()),network_catalog::packRoot(network_catalog::localData()),cancel);
+        network_catalog::packRoot(network_catalog::portableData()),network_catalog::packRoot(network_catalog::localData()),cancel,network_catalog::sharedSource());
+    GetSystemTimeAsFileTime(&result->value.checkedAt);
    }
   }
  }catch(const driver_import::PathTooLong&){result->failed=true;result->pathTooLong=true;}
@@ -559,12 +583,14 @@ static void scanControls(bool running,bool targeted=false){
  SetWindowTextW(scanButton,running?L"Scanning...":L"Scan devices");
  refreshCommands();
 }
-static void beginScan(HWND w,std::unique_ptr<InstallTarget> target={}){
+static void beginScan(HWND w,std::unique_ptr<InstallTarget> target={},bool updated=false){
  if(scanning||busy)return;
  const bool targeted=target!=nullptr,checking=pendingInstall.active||targeted;
  auto request=new ScanRequest{w,std::move(target),pendingInstall.active?pendingInstall.inf:fs::path{}};
  scanControls(true,targeted);
  SetWindowTextW(noticeLabel,checking?L"Rechecking the selected device and package before confirmation...":L"Scanning devices and verifying signed packages. Existing results remain visible.");
+ downloadNotice.clear();checkingUpdates=updated;
+ if(updated)SetWindowTextW(noticeLabel,L"Checking updated drivers…");
  working(true,checking?L"Rechecking before install":bundled!=1?L"Preparing Waymark network drivers":L"Scanning devices");
  scanThread=CreateThread(nullptr,0,scanWorker,request,0,nullptr);
  if(!scanThread){
@@ -703,7 +729,10 @@ static void networkLayout(HWND w){
   ui::place(cancelButton,width-180,paneY+cardHeight+5,140,30);
   paneY+=cardHeight+46;
  }
- if(!cardTitle.empty()&&!showDownload){ui::place(progressCard,40,paneY,span-32,74);paneY+=80;}
+ const bool workVisible=!showDownload&&!cardTitle.empty()&&!checkingUpdates;
+ ShowWindow(progressCard,workVisible?SW_SHOWNA:SW_HIDE);
+ for(auto control:{catalogProgress,downloadLocation,cancelButton})ShowWindow(control,showDownload?SW_SHOWNA:SW_HIDE);
+ if(workVisible){ui::place(progressCard,40,paneY,span-32,74);paneY+=80;}
  const int actionY=height-44;
  const int tableTop=paneY+42;
  const int detailHeight=156;
@@ -718,8 +747,8 @@ static void networkLayout(HWND w){
  ui::place(closeButton,width-112,actionY,88,34);
  ui::place(summaryLabel,40,paneY+5,span-452,32);
  ui::place(filterButton,width-458,paneY+6,156,28);
- ui::place(virtualButton,width-296,paneY+6,192,28);
- ui::place(hiddenButton,width-108,paneY+6,80,28);
+ ui::place(virtualButton,width-284,paneY+6,248,28);
+
  ui::place(listBox,32,tableTop,span-16,tableHeight);
  ui::place(emptyLabel,46,tableTop+8,span-44,30);
  const int viewWidth=ui::d(span-16)-ui::scrollbarWidth(listBox)-4;
@@ -795,34 +824,33 @@ static void showDrvloadResult(DWORD code,DWORD readError){
 }
 #include "network_catalog_waynet.hpp"
 static bool catalogActive(){return bool(catalogRun);}
+static const wchar_t* packSource(const network_catalog::PackEntry& p){
+ return p.portable?L"Toolkit":p.folder.parent_path().parent_path()==network_catalog::sharedRoot()?L"Shared":L"Account";
+}
 static std::wstring packSummary(bool all){
  if(inventory.pack.empty())return {};
- unsigned total=0,verified=0,damaged=0,older=0,usb=0;
+ unsigned total=0,verified=0,damaged=0,older=0;
  std::uint64_t bytes=0;
- FILETIME latest{};
+ std::set<std::wstring> sources;
  for(const auto& entry:inventory.pack){
   ++total;
   if(entry.state==network_catalog::PackState::Damaged)++damaged;
   if(entry.state==network_catalog::PackState::Older)++older;
   if(entry.state!=network_catalog::PackState::Verified)continue;
-  ++verified;usb+=entry.portable;bytes+=entry.row.extracted;
-  if(!all)continue;
-  WIN32_FILE_ATTRIBUTE_DATA info{};
-  if(GetFileAttributesExW((entry.folder/L"PROVENANCE.json").c_str(),GetFileExInfoStandard,&info)&&
-     CompareFileTime(&info.ftLastWriteTime,&latest)>0)latest=info.ftLastWriteTime;
+  ++verified;sources.insert(packSource(entry));bytes+=entry.row.extracted;
  }
  if(!total)return {};
- auto summary=L"Offline driver pack: "+std::to_wstring(verified)+L" of "+std::to_wstring(total)+L" verified";
- if(verified)summary+=usb==verified?L" on the USB":usb?L" on the USB and this PC":L" on this PC";
- if(!all)return summary;
+ if(!all)return L"Pack "+std::to_wstring(verified)+L" of "+std::to_wstring(total)+L" verified";
+ std::wstring summary=L"Offline driver pack";
+ for(const auto& source:sources)summary+=L" · "+source;
+ const auto date=net_windows::dateText(inventory.checkedAt);
+ if(!date.empty())summary+=L" · Checked "+date+L" UTC";
  if(!verified&&!damaged&&!older)return L"Offline driver pack: Not downloaded";
  if(verified==total)summary+=L" · Matches Waymark " WAYMARK_VERSION_TEXT;
  if(damaged)summary+=L" · "+std::to_wstring(damaged)+L" damaged";
  if(older)summary+=L" · "+std::to_wstring(older)+L" with newer drivers available";
  if(total>verified+damaged+older)summary+=L" · "+std::to_wstring(total-verified-damaged-older)+L" missing";
  if(bytes)summary+=L" · "+mb(bytes);
- const auto date=net_windows::dateText(latest);
- if(!date.empty())summary+=L" · Updated "+date;
  return summary;
 }
 static std::wstring connectionType(const std::wstring& name,bool bluetooth=false){
@@ -861,7 +889,9 @@ static void renderPack(){
     if(failed||downloadState.stopped)status+=L" · Download failed";
     else if(catalogActive())status+=L" · Downloading";
    }else if(p.state==network_catalog::PackState::Missing&&p.row.arch!=utf8(nativeArch()))status+=L" · Other architecture";
-   if(exact&&p.row.arch==utf8(nativeArch()))status+=L" · This PC";
+   if(p.state==network_catalog::PackState::Verified)
+    status+=std::wstring(L" · ")+packSource(p);
+   else if(exact&&p.row.arch==utf8(nativeArch()))status+=L" · This PC";
    const std::wstring values[]={catalogLabel(p.row.version),connectionType(name),mb(p.row.extracted),status};
    for(int c=0;c<4;++c)ListView_SetItemText(packList,at,c+1,const_cast<wchar_t*>(values[c].c_str()));
   }
@@ -975,13 +1005,13 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
  cancelButton=ui::button(w,L"Cancel download",114);
  hardwareButton=ui::button(w,L"Hardware IDs",115);SetPropW(hardwareButton,L"WaymarkLink",(HANDLE)1);
  copyButton=ui::glyphButton(w,L"Copy",116,0xE8C8);
- hiddenButton=ui::button(w,L"",117);SetPropW(hiddenButton,L"WaymarkLink",(HANDLE)1);
+
  const auto toggle=[&](const wchar_t* label,int id){
   auto c=CreateWindowW(L"BUTTON",label,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,w,(HMENU)(INT_PTR)id,nullptr,nullptr);
   SendMessageW(c,WM_SETFONT,(WPARAM)ui::body,TRUE);ui::toggle(c);return c;
  };
  filterButton=toggle(L"Only problems",103);
- virtualButton=toggle(L"Show virtual adapters",105);
+ virtualButton=toggle(L"Virtual adapters (0)",105);
  packFilter=toggle(L"Adapters in this PC",118);
  packUpdate=ui::glyphButton(w,L"Update pack",119,0xE896);SetPropW(packUpdate,L"WaymarkPrimary",(HANDLE)1);
  packFolder=ui::glyphButton(w,L"Open folder",120,0xE838);
@@ -1000,7 +1030,7 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
  closeButton=ui::button(w,L"Close",107);
  progressCard=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|SS_OWNERDRAW,0,0,1,1,w,(HMENU)(INT_PTR)CardId,nullptr,nullptr);
  catalogProgress=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|SS_OWNERDRAW,0,0,1,1,w,(HMENU)123,nullptr,nullptr);
- for(auto c:{packList,packFilter,packUpdate,packFolder,cancelButton,downloadLocation,hiddenButton,listBox,installButton,rollbackButton})ShowWindow(c,SW_HIDE);
+ for(auto c:{packList,packFilter,packUpdate,packFolder,cancelButton,downloadLocation,listBox,installButton,rollbackButton})ShowWindow(c,SW_HIDE);
  refreshCommands();
  return 0;}
  case WM_SIZE:networkLayout(w);return 0;
@@ -1019,7 +1049,7 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
     wchar_t text[512]{};GetWindowTextW(noticeLabel,text,_countof(text));
     unsigned problems=0;for(const auto& item:inventory.devices)if(repairable(item.problem))++problems;
     auto area=d->rcItem;
-    ui::banner(d->hDC,area,!inventory.complete||problems?2:inventory.devices.empty()?0:1,text,ui::ground);
+    ui::banner(d->hDC,area,scanning?0:!inventory.complete||problems||!downloadNotice.empty()?2:inventory.devices.empty()?0:1,text,ui::ground);
    });
    return TRUE;
   }
@@ -1045,11 +1075,11 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
   case 108:if(!peSession())openPack(w,!showPack);return 0;
   case 114:
    if(catalogRun)cancelCatalog();
-   else{showDownload=false;for(auto c:{catalogProgress,downloadLocation,cancelButton})ShowWindow(c,SW_HIDE);networkLayout(w);}
+   else{showDownload=false;networkLayout(w);}
    return 0;
   case 115:showIds=!showIds;showSelection();return 0;
   case 116:copyHardware(w);return 0;
-  case 117:showVirtual=!showVirtual;SendMessageW(virtualButton,BM_SETCHECK,showVirtual?BST_CHECKED:BST_UNCHECKED,0);renderRows();return 0;
+
   case 118:matchPack=SendMessageW(packFilter,BM_GETCHECK,0,0)==BST_CHECKED;renderPack();return 0;
   case 103:onlyProblems=SendMessageW(filterButton,BM_GETCHECK,0,0)==BST_CHECKED;renderRows();return 0;
   case 105:showVirtual=SendMessageW(virtualButton,BM_GETCHECK,0,0)==BST_CHECKED;renderRows();return 0;
@@ -1060,7 +1090,35 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
    fixture.hardware={L"PCI\\VEN_8086&DEV_272B"};inventory.devices.push_back(std::move(fixture));
    for(const auto& row:network_catalog::loadInventory(runtimeRoot()))
     inventory.pack.push_back({row,inventory.pack.size()%3?network_catalog::PackState::Missing:network_catalog::PackState::Verified});
-   inventory.note=packageNotice(false,false);renderRows(0);refreshCommands();}
+   Device virtualDevice;virtualDevice.name=L"WAN Miniport (VPN)";virtualDevice.network=true;inventory.devices.push_back(virtualDevice);
+   inventory.note=packageNotice(false,false);renderRows(0);refreshCommands();
+   if(wcsstr(GetCommandLineW(),L"--fixture-confirm"))
+    confirmShared(w,LR"(C:\Waymark\WayNet\Drivers\Network)",0,wcsstr(GetCommandLineW(),L"--fixture-confirm-remove")!=nullptr);
+   if(wcsstr(GetCommandLineW(),L"--fixture-pack")){
+    inventory.pack.clear();GetSystemTimeAsFileTime(&inventory.checkedAt);
+    for(const auto& row:network_catalog::loadInventory(fs::current_path())){
+     const auto index=inventory.pack.size()%4;
+     const auto base=index==0?network_catalog::sharedRoot():fs::path(LR"(C:\Fixture\Network)");
+     inventory.pack.push_back({row,index==3?network_catalog::PackState::Missing:network_catalog::PackState::Verified,
+                               base/network_catalog::packagePath(row),index==1});
+    }
+    openPack(w,true);
+   }
+   if(wcsstr(GetCommandLineW(),L"--fixture-place")){
+    using network_catalog::Where;
+    CatalogRun fixtureRun;
+    fixtureRun.places={{2001,Where::Usb,L"Next to Waymark",L"Travels with the toolkit and works with PE Builder.",LR"(C:\Waymark-Data\Drivers\Network)",{246920470,1283487916},204050000000},
+     {2002,Where::ThisPc,L"This Windows account",L"Available to your account on this PC.",LR"(C:\)" LR"(Users\Tech\AppData\Local\Waymark\Drivers\Network)",{246920470,1283487916},204050000000},
+     {2003,Where::Shared,L"Shared on this PC",L"Requires administrator permission. Remains after Waymark cleanup.",LR"(C:\Waymark\WayNet\Drivers\Network)",{246920470,1283487916},204050000000}};
+    Where ignored{};choosePackPlace(w,fixtureRun,ignored);
+   }
+   if(wcsstr(GetCommandLineW(),L"--fixture-rescan")){
+    showVirtual=true;SendMessageW(virtualButton,BM_SETCHECK,BST_CHECKED,0);renderRows(0);
+    showDownload=true;scanning=true;checkingUpdates=true;
+    SetWindowTextW(noticeLabel,L"Checking updated drivers…");working(true,L"Scanning devices");
+    SendMessageW(w,WM_COMMAND,114,0);
+   }
+  }
   return 0;
 #endif
   if(LOWORD(wp)==102&&importRun){importRun->cancel=true;SetWindowTextW(noticeLabel,L"Cancelling import; waiting for the current copy to stop.");return 0;}
@@ -1079,8 +1137,16 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
    auto dir=driverRoot();
    if(!peSession()){
     const auto usb=network_catalog::packRoot(network_catalog::portableData()),pc=network_catalog::packRoot(network_catalog::localData());
-    if(network_catalog::directoryExists(usb))dir=usb;
-    else if(network_catalog::directoryExists(pc))dir=pc;
+    std::vector<fs::path> availableRoots;
+    for(const auto& root:{usb,pc,network_catalog::sharedSource()})if(network_catalog::directoryExists(root))availableRoots.push_back(root);
+    if(availableRoots.size()==1)dir=availableRoots.front();
+    if(availableRoots.size()>1){
+     HMENU menu=CreatePopupMenu();if(!menu)return 0;
+     for(size_t i=0;i<availableRoots.size();++i)AppendMenuW(menu,MF_STRING,i+1,availableRoots[i].c_str());
+     RECT r{};GetWindowRect(packFolder,&r);
+     const auto pick=TrackPopupMenu(menu,TPM_NONOTIFY|TPM_RETURNCMD,r.left,r.bottom,0,w,nullptr);
+     DestroyMenu(menu);if(!pick)return 0;dir=availableRoots[pick-1];
+    }
    }
    if((INT_PTR)ShellExecuteW(w,L"open",dir.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)
     tell(w,TD_INFORMATION_ICON,L"Package folder is unavailable",L"Download the driver pack or add a driver package first.");
@@ -1108,14 +1174,14 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
    return 0;
   }
   if(result->failed||!result->value.complete){
-   inventory.complete=false;pendingInstall.active=false;
+   inventory.complete=false;pendingInstall.active=false;catalogRescan=false;
    inventory.note=(result->value.note.empty()?L"The scan did not finish.":result->value.note)+std::wstring(L" Try Scan devices again. Installation is unavailable.");
    const int selection=ListView_GetNextItem(listBox,-1,LVNI_SELECTED);
    working(false);renderRows(selection);
    if(rows.empty())SetWindowTextW(emptyLabel,L"The scan did not finish. Try Scan devices again.");
    return 0;}
   working(false);inventory=std::move(result->value);renderRows(0);refreshCommands();
-  if(catalogRescan){catalogRescan=false;beginScan(w);return 0;}if(inventory.longPaths||inventory.devices.empty()||(inventory.pack.empty()&&!inventory.searched&&std::none_of(inventory.devices.begin(),inventory.devices.end(),[](const Device& d){return d.problem!=0;})))SetWindowTextW(noticeLabel,inventory.note.c_str());
+  if(catalogRescan){catalogRescan=false;beginScan(w,{},true);return 0;}if(!inventory.note.empty()&&(inventory.longPaths||inventory.devices.empty()||(inventory.pack.empty()&&!inventory.searched&&std::none_of(inventory.devices.begin(),inventory.devices.end(),[](const Device& d){return d.problem!=0;}))))SetWindowTextW(noticeLabel,inventory.note.c_str());
   if(pendingInstall.active){auto pending=pendingInstall;pendingInstall.active=false;bool allowed=false;std::wstring adapter,before;for(auto& match:inventory.matches){auto& device=inventory.devices[match.device];auto& package=inventory.packages[match.package];if(device.instance==pending.instance&&package.inf==pending.inf&&(!package.healthyCompatible||!peSession())){allowed=true;adapter=device.name;before=device.driver.inf;break;}}if(allowed){
    const auto inf=result->peSnapshot?result->peInf:pending.inf;
    install(w,inf,adapter,pending.instance,before,false,std::move(result->peSnapshot));
@@ -1478,6 +1544,30 @@ static constexpr bool previewBuild=true;
 #else
 static constexpr bool previewBuild=false;
 #endif
-int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show){linkedDriver=tool_links::route(tool_links::Kind::Network);int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);bool cli=argc==2&&equal(argv[1],L"--scan-json");const bool buildPack=argc==2&&equal(argv[1],L"--build-driver-pack")&&!previewBuild&&!peSession();if(argv)LocalFree(argv);if(cli){const auto result=scanForReport();auto r=report(result);DWORD n=0;WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),r.data(),(DWORD)r.size(),&n,nullptr);return scanExit(result);}if(!nativeBinary()&&!previewBuild){tell(nullptr,TD_INFORMATION_ICON,L"Open the native WayNet build",L"Use the build made for this computer. ARM64 support requires a separately built ARM64 binary and native ARM64 drivers.");return 2;}ui::awareness();INITCOMMONCONTROLSEX common{sizeof(common),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&common);CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32|LOAD_LIBRARY_SEARCH_USER_DIRS);WNDCLASSW c{};c.lpfnWndProc=wnd;c.hInstance=instance;c.lpszClassName=L"WaymarkNetworkRescue";c.hCursor=LoadCursor(nullptr,IDC_ARROW);c.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);RegisterClassW(&c);HWND w=CreateWindowW(c.lpszClassName,previewBuild?L"Waymark - WayNet (preview, fixture data)":L"Waymark - WayNet",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,900,660,nullptr,nullptr,instance,nullptr);if(w){ui::initialSize(w,900,710);if(!buildPack)SendMessageW(w,WM_COMMAND,100,0);} // DPI-scaled, like the other suite tools; the first scan is under way (banner and progress card set) before the first paint
- ShowWindow(w,show);if(w&&buildPack){beginScan(w);startCatalog(w);}MSG m{};while(GetMessageW(&m,nullptr,0,0)>0){if(!IsDialogMessageW(w,&m)){TranslateMessage(&m);DispatchMessageW(&m);}}return (int)m.wParam;}
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show){linkedDriver=tool_links::route(tool_links::Kind::Network);int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);bool cli=argc==2&&equal(argv[1],L"--scan-json");
+ const bool buildPack=argc==2&&equal(argv[1],L"--build-driver-pack")&&!previewBuild&&!peSession();
+ const bool removePack=argc==2&&equal(argv[1],L"--remove-shared-pack")&&!previewBuild&&!peSession();
+ const bool reviewShared=argc>=2&&equal(argv[1],L"--review-shared-pack")&&!previewBuild&&!peSession();
+ std::set<std::string> selected;
+ if(reviewShared)for(int i=2;i<argc;++i){
+  const auto id=utf8(argv[i]);if(!network_catalog::updateId(id)){LocalFree(argv);return 2;}selected.insert(id);
+ }
+ if(argv)LocalFree(argv);
+ if(removePack){
+  ui::awareness();INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES};InitCommonControlsEx(&controls);
+  const auto root=network_catalog::sharedRoot();
+  if(!network_catalog::prepareShared(root,false)){
+   tell(nullptr,TD_WARNING_ICON,L"Shared pack unavailable",L"Check administrator permission and whether a safe shared pack exists.");return 1;
+  }
+  if(!confirmShared(nullptr,root,0,true))return 0;
+  const bool removed=network_catalog::prepareShared(root,false)&&network_catalog::removeCatalogTree(root);
+  if(!removed)tell(nullptr,TD_WARNING_ICON,L"Could not finish removing the shared pack",L"Close other WayNet windows and check for unexpected files or redirected folders.");
+  else tell(nullptr,TD_INFORMATION_ICON,L"Shared driver pack removed",root.wstring());
+  return removed?0:1;
+ }
+ if(cli){const auto result=scanForReport();auto r=report(result);DWORD n=0;WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),r.data(),(DWORD)r.size(),&n,nullptr);return scanExit(result);}if(!nativeBinary()&&!previewBuild){tell(nullptr,TD_INFORMATION_ICON,L"Open the native WayNet build",L"Use the build made for this computer. ARM64 support requires a separately built ARM64 binary and native ARM64 drivers.");return 2;}ui::awareness();INITCOMMONCONTROLSEX common{sizeof(common),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&common);CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32|LOAD_LIBRARY_SEARCH_USER_DIRS);WNDCLASSW c{};c.lpfnWndProc=wnd;c.hInstance=instance;c.lpszClassName=L"WaymarkNetworkRescue";c.hCursor=LoadCursor(nullptr,IDC_ARROW);c.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);RegisterClassW(&c);HWND w=CreateWindowW(c.lpszClassName,previewBuild?L"Waymark - WayNet (preview, fixture data)":L"Waymark - WayNet",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,900,660,nullptr,nullptr,instance,nullptr);if(w){ui::initialSize(w,900,710);if(!buildPack)SendMessageW(w,WM_COMMAND,100,0);} // DPI-scaled, like the other suite tools; the first scan is under way (banner and progress card set) before the first paint
+ ShowWindow(w,show);
+ if(w&&reviewShared&&IsUserAnAdmin()&&confirmShared(w,network_catalog::sharedRoot(),selected.size()))
+  startCatalog(w,selected,nullptr,network_catalog::Where::Shared);
+ if(w&&buildPack){beginScan(w);startCatalog(w);}MSG m{};while(GetMessageW(&m,nullptr,0,0)>0){if(!IsDialogMessageW(w,&m)){TranslateMessage(&m);DispatchMessageW(&m);}}return (int)m.wParam;}
 #endif

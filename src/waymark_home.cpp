@@ -24,6 +24,7 @@
 #include "pe_keyboard.hpp"
 #include "packed_runtime.hpp"
 #include "runtime_home.hpp"
+#include "update_dialog.hpp"
 #pragma comment(lib,"user32.lib")
 
 namespace {
@@ -58,7 +59,7 @@ bool offeredWayNet=false;
 std::wstring updateTipText,previewUpdate;
 std::string dismissedUpdate;
 home_updates::Result updateResult;
-bool updatePe=false,automaticUpdates=true,manualResult=false,checkingUpdate=false,followWithManual=false,updatePageError=false;
+bool updatePe=false,automaticUpdates=true,manualResult=false,checkingUpdate=false,followWithManual=false;
 ULONGLONG pulseStarted=0;
 struct UpdateWork {
  std::atomic<bool> ready{false};
@@ -66,13 +67,7 @@ struct UpdateWork {
  bool manual=false;
 };
 std::shared_ptr<UpdateWork> updateWork;
-bool updateAllowed(){
- HKEY key=nullptr;
- const LSTATUS status=RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet\\Control\\MiniNT",
-                                    0,KEY_QUERY_VALUE|KEY_WOW64_64KEY,&key);
- if(key)RegCloseKey(key);
- return status==ERROR_FILE_NOT_FOUND||status==ERROR_PATH_NOT_FOUND;
-}
+bool updateAllowed(){return !updater::peSession();}
 void closeUpdatePanel(bool restoreFocus=false);
 std::wstring updateText(const std::string& text){
  if(text.empty())return {};
@@ -412,14 +407,13 @@ void refreshUpdatePanel(){
  const bool failed=checked&&(updateResult.state==State::Offline||updateResult.state==State::Error)&&!checkingUpdate;
  const auto time=updateTime(L"h:mm tt");
  const auto checkedTime=time.empty()?L"":L"Checked "+time;
- std::wstring title=L"Check for updates",detail=L"Version " WAYMARK_VERSION_TEXT,tip,action=L"Check again";
+ std::wstring title=updatePe?L"Waymark release page":L"Check for updates",detail=L"Version " WAYMARK_VERSION_TEXT,tip,action=L"Check again";
  if(checkingUpdate)title=L"Checking\x2026";
  else if(newer){title=availableTitle();detail=L"Download: "+std::wstring(updateDownload());
-  if(const auto date=releaseDateText(updateResult.published);!date.empty())detail=date+L"  \x00b7  "+detail;action=L"Open release page";}
+  if(const auto date=releaseDateText(updateResult.published);!date.empty())detail=date+L"  \x00b7  "+detail;action=L"Review update";}
  else if(failed){title=L"Couldn't check for updates";detail=updateResult.state==State::Offline?L"You're offline.":L"GitHub didn't answer.";action=L"Try again";}
  else if(checked&&updateResult.state==State::NoReleases){title=L"No releases published yet";detail=checkedTime;}
  else if(checked){title=L"You're up to date";detail=WAYMARK_VERSION_TEXT L" \x00b7 checked "+time;tip=L"You have the latest version (" WAYMARK_VERSION_TEXT L")";}
- if(updatePageError&&newer)detail=L"Couldn't open the release page.";
  updateTipText=tip.empty()?title:tip;
  updateTipText+=checkedTime.empty()?L"\nLast check: Never":L"\n"+checkedTime;
  auto tool=updateTool();SendMessageW(updateTip,TTM_UPDATETIPTEXTW,0,reinterpret_cast<LPARAM>(&tool));
@@ -465,7 +459,6 @@ void refreshUpdatePanel(){
 }
 
 void createUpdateControls(HWND window){
- if(!updatePe){
   updateButton=ui::glyphButton(window,L"Check for updates",UpdateControl,0xE896,ui::ink,true);
   updateTip=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_NOPREFIX|TTS_ALWAYSTIP,
                             CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,window,nullptr,nullptr,nullptr);
@@ -482,10 +475,12 @@ void createUpdateControls(HWND window){
   updateMore=ui::text(updatePanel,L"",0,ui::body);ui::secondary(updateMore);
   updateAction=ui::button(updatePanel,L"Check again",UpdateAction);
   later=ui::button(updatePanel,L"Later",LaterCommand);SetPropW(later,L"WaymarkLink",(HANDLE)1);
- }
 }
 
 void presentUpdate(HWND window,home_updates::Result result,bool manual){
+ if(!manual&&!preview&&result.state==State::Newer&&updater::skipped(waymark_local::settingsFile(),result.version)){
+  updateResult={};refreshUpdatePanel();return;
+ }
  if(!result.checkedMs)result.checkedMs=home_updates::nowMs();
  if(!manual&&automaticUpdates&&result.state==State::Newer&&result.version!=updateResult.version&&
      result.version!=dismissedUpdate&&ui::glideOn()){
@@ -494,7 +489,6 @@ void presentUpdate(HWND window,home_updates::Result result,bool manual){
  updateResult=std::move(result);
  manualResult=manual;
  releaseHighlights=home_updates::highlights(updateResult.notes);
- updatePageError=false;
  refreshUpdatePanel();
 }
 
@@ -561,10 +555,29 @@ void finishUpdate(HWND window){
  refreshUpdatePanel();
 }
 
+bool openDocument(HWND,const std::wstring&);
+void reviewUpdate(HWND window){
+ closeUpdatePanel(true);
+ updater::Dialog dialog;
+ dialog.release=updateResult;
+ dialog.target=updater::currentTarget(updatePe);
+ dialog.preview=preview;
+ dialog.open=openDocument;
+ dialog.notes=updateText(home_updates::reviewNotes(updateResult.notes));
+ dialog.date=releaseDateText(updateResult.published);
+ auto result=dialog.show(window);
+ if(result==IDOK)PostMessageW(window,WM_CLOSE,0,0);
+ if(result==16){
+  updateResult={};pulseStarted=0;
+  refreshUpdatePanel();
+ }
+}
 void toggleUpdatePanel(HWND window){
- if(updatePe||catalogOpen)return;
+ if(catalogOpen)return;
+ if(updatePe){reviewUpdate(window);return;}
  if(IsWindowVisible(updatePanel)){closeUpdatePanel(true);return;}
  refreshUpdatePreference();
+ if(!checkingUpdate&&hasUpdateResult()&&updateResult.state==State::Newer){reviewUpdate(window);return;}
  if(!hasUpdateResult()&&!checkingUpdate)startUpdate(window,true);
  SetWindowPos(updatePanel,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
  refreshUpdatePanel();
@@ -917,7 +930,8 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
   KillTimer(window,76);
   const auto settings=network_catalog::settings();
   const bool hasCatalog=network_catalog::hasPack(network_catalog::packRoot(network_catalog::portableData()))||
-                        network_catalog::hasPack(network_catalog::packRoot(network_catalog::localData()));
+                        network_catalog::hasPack(network_catalog::packRoot(network_catalog::localData()))||
+                        (!updatePe&&network_catalog::hasPack(network_catalog::sharedSource()));
   if(offeredWayNet||!network_catalog::shouldPrompt(updatePe,a!=0,hasCatalog,
        network_catalog::suppressFirstStart(network_catalog::firstStartChoice(settings).value,home_updates::nowMs())))return 0;
   const auto runtime=network_catalog::runtime();
@@ -998,10 +1012,7 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
   }
   if(LOWORD(a)==UpdateAction&&HIWORD(a)==BN_CLICKED&&IsWindowVisible(updatePanel)&&!checkingUpdate){
    if(hasUpdateResult()&&updateResult.state==State::Newer){
-    if(!preview&&home_updates::safeUrl(updateResult.url)){
-     if(openDocument(window,updateText(updateResult.url)))closeUpdatePanel(true);
-     else{updatePageError=true;refreshUpdatePanel();}
-    }
+    reviewUpdate(window);
    }else startUpdate(window,true);
    return 0;
   }
@@ -1071,7 +1082,10 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
  struct Join{~Join(){if(statusWorker.joinable())statusWorker.join();}} joinStatus;
  int count=0;auto args=CommandLineToArgvW(GetCommandLineW(),&count);bool compact=false,uiTest=false;std::wstring report,packedRoot,packedOwner;
  int (*diagnostic)(HINSTANCE,int)=nullptr;bool keyboard=false;int layout=-1;
- if(args){for(int i=1;i<count;++i){if(!wcscmp(args[i],L"--preview"))preview=true;if(!wcscmp(args[i],L"--preview-blocked-launch"))previewBlocked=preview=true;if(!wcscmp(args[i],L"--plain-runtime"))SetEnvironmentVariableW(L"WAYMARK_EDITION",L"Plain");if(!wcscmp(args[i],L"--preview-update")){
+ std::wstring afterUpdate;
+ if(args){for(int i=1;i<count;++i){
+  if(!wcscmp(args[i],L"--after-update")&&i+1<count){afterUpdate=args[++i];continue;}
+  if(!wcscmp(args[i],L"--preview"))preview=true;if(!wcscmp(args[i],L"--preview-blocked-launch"))previewBlocked=preview=true;if(!wcscmp(args[i],L"--plain-runtime"))SetEnvironmentVariableW(L"WAYMARK_EDITION",L"Plain");if(!wcscmp(args[i],L"--preview-update")){
   previewUpdate=L"newer";
   if(i+1<count&&wcsncmp(args[i+1],L"--",2))previewUpdate=args[++i];
  }if(!wcscmp(args[i],L"--compact"))compact=true;if(!wcscmp(args[i],L"--pixel-test"))diagnostic=pixel_test::run;if(!wcscmp(args[i],L"--window-identifier"))diagnostic=window_identifier::run;if(!wcscmp(args[i],L"--network-drives"))diagnostic=network_drives::run;if(!wcscmp(args[i],L"--product-keys"))diagnostic=product_keys::run;if(!wcscmp(args[i],L"--pe-keyboard")){keyboard=true;if(i+1<count)layout=pe_keyboard::preset(args[++i]);}if(!wcscmp(args[i],L"--ui-test")&&i+1<count){uiTest=preview=true;report=args[++i];}
@@ -1113,7 +1127,7 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
              {board.job,L"",at-5400000,L"WDIAG",L"diagnostic-run",L"warning",L"warnings",L"Stability: Finished with warnings (9 tests, 0 failed, 1 with warnings)"},
              {board.job,L"",at-7200000,L"WayFix",L"repair",L"info",L"done",L"Reset network settings: done."}};
  }
- ui::awareness();INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES|ICC_LISTVIEW_CLASSES|ICC_BAR_CLASSES};InitCommonControlsEx(&controls);
+ ui::awareness();INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES|ICC_LISTVIEW_CLASSES|ICC_BAR_CLASSES|ICC_PROGRESS_CLASS};InitCommonControlsEx(&controls);
  WNDCLASSW cls{};cls.hInstance=image;cls.lpszClassName=L"Waymark.MainHome";cls.lpfnWndProc=proc;cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);RegisterClassW(&cls);
  // The ⋯ button's menu replaces the old Waymark / Tools / Help menu bar (same commands and ids).
  moreMenu=CreatePopupMenu();AppendMenuW(moreMenu,MF_STRING,34,L"All tools...");
@@ -1131,6 +1145,7 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
  startupTiming.record(L"show",paint);
  // The first WM_SIZE layout has already painted everything (ui::laidOut); paint only what is still invalid.
  RedrawWindow(window,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN);
+ if(!preview)updater::homeReady(afterUpdate);
  startupTiming.record(L"paint",paint);
  startupTiming.record(L"first paint",startupTiming.start);
  if(!catalog::list){const auto building=startupTiming.clock();catalog::create(window,blockedFeature);fonts();startupTiming.record(L"catalogue",building);}
@@ -1169,7 +1184,7 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
    if(automaticUpdates&&preferences.checkedMs&&!preferences.legacyResult){
     // Only a saved newer release is shown before this start's own check: a saved "up to date" may be another version's.
     const auto order=home_updates::compare(preferences.version,WAYMARK_VERSION_ASCII);
-    if(preferences.result==State::Newer&&order&&*order>0)
+    if(preferences.result==State::Newer&&order&&*order>0&&!updater::skipped(path,preferences.version))
      presentUpdate(window,{preferences.result,preferences.version,
                            preferences.url,preferences.notes,preferences.checkedMs,preferences.published},true);
     manualResult=false;

@@ -21,6 +21,11 @@ $out = Join-Path $work 'Downloads'
 if ($Edition -ceq 'Private' -and -not (Test-Path "$suite\resources\publisher_private.hpp" -PathType Leaf)) {
   throw 'The Private edition requires the local publisher header'
 }
+$updateKey = "$suite\resources\update_signing_key.private"
+if ($Edition -ceq 'Public' -and (!(Test-Path -LiteralPath $updateKey -PathType Leaf) -or
+    !(Test-Path -LiteralPath "$suite\resources\update_public_key.inc" -PathType Leaf))) {
+  throw 'Missing update key pair. Restore it or, for first use only, run update_sign.exe make-key resources\update_signing_key.private resources\update_public_key.inc'
+}
 $env:WAYMARK_RELEASE_VERSION = $Version
 $env:WAYMARK_RELEASE_PREVIOUS = $Previous
 Set-Location $suite
@@ -121,6 +126,13 @@ Step 'setup publisher' {
 }
 Step 'verify packed' { Py 'verify-packed.py' @() "$work\verify-packed.log" }
 Step 'assemble' { Py 'assemble.py' @() "$work\assemble.log" }
+if ($Edition -ceq 'Public') {
+  Step 'sign download checksums' {
+    CmdStep "$here\build-update-sign.cmd" @($work) "$work\update-sign.log"
+    & "$work\update_sign.exe" sign $updateKey "$out\SHA256SUMS.txt" "$out\SHA256SUMS.txt.sig"
+    if ($LASTEXITCODE -ne 0) { throw 'Update signing failed' }
+  }
+}
 Step 'publish verified downloads' {
   $expected = Get-ShippedFiles $here $out
   $streams = [Collections.ArrayList]::new()

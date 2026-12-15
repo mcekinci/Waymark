@@ -1,5 +1,6 @@
 #pragma once
 #include "knowledge_base.hpp"
+#include "windows_events.hpp"
 #include "report_privacy.hpp"
 #include <windows.h>
 #include <algorithm>
@@ -44,7 +45,8 @@ inline std::uint64_t word(const Bytes& b,std::uint64_t at,std::uint32_t size){re
 // b: the start of the file (for small dumps the first few MB hold everything), fileSize: the whole file's size.
 inline Dump parse(const Bytes& b,std::uint64_t fileSize){
  Dump d;
- if(b.size()<8||std::memcmp(b.data(),"PAGE",4)!=0||(std::memcmp(b.data()+4,"DU64",4)!=0&&std::memcmp(b.data()+4,"DUMP",4)!=0)){d.problem=L"Not a Windows crash dump.";return d;}
+ if(b.size()<8){d.problem=L"The dump is damaged. Its header is incomplete.";return d;}
+ if(std::memcmp(b.data(),"PAGE",4)!=0||(std::memcmp(b.data()+4,"DU64",4)!=0&&std::memcmp(b.data()+4,"DUMP",4)!=0)){d.problem=L"Not a Windows crash dump. This format is unsupported.";return d;}
  d.wide=std::memcmp(b.data()+4,"DU64",4)==0;const auto& L=d.wide?Wide:Narrow;
  if(b.size()<L.header||fileSize<L.header){d.problem=L"The dump is cut short: its header is incomplete (the PC may have lost power while writing it).";return d;}
  d.valid=true;d.build=get<std::uint32_t>(b,0x0C);d.machine=get<std::uint32_t>(b,L.machine);d.cpus=get<std::uint32_t>(b,L.cpus);d.code=get<std::uint32_t>(b,L.code);
@@ -128,44 +130,92 @@ inline std::wstring toolFor(Area area,const std::wstring& driver){
 
 // One crash as the list shows it: from a dump, from the event log only (dump not kept), or a live report (no blue screen).
 enum class Source {Dump,LogOnly,Live};
-inline const wchar_t* sourceName(Source s){return s==Source::Live?L"Live report (no blue screen)":s==Source::LogOnly?L"Event log only (no dump kept)":L"Dump file";}
-struct Crash {std::uint64_t time=0;std::uint32_t code=0;std::array<std::uint64_t,4> params{};Source source=Source::Dump;std::wstring path,problem;std::uint32_t build=0,type=0;Cause cause;std::vector<Module> modules;std::vector<std::size_t> stack;};
+inline const wchar_t* sourceName(Source s){return s==Source::Live?L"Live report (no blue screen)":s==Source::LogOnly?L"Event log only":L"Dump file";}
+struct Crash {std::uint64_t time=0;std::uint32_t code=0;std::array<std::uint64_t,4> params{};Source source=Source::Dump;std::wstring path,problem;std::uint32_t build=0,type=0;Cause cause;std::vector<Module> modules;std::vector<std::size_t> stack;std::wstring related;};
 inline Crash fromDump(const Dump& d,const std::wstring& path,bool live,const std::function<bool(const std::wstring&)>& microsoft){
  Crash c;c.time=d.time;c.code=d.code;c.params=d.params;c.source=live?Source::Live:Source::Dump;c.path=path;c.problem=d.problem;c.build=d.build;c.type=d.type;c.cause=causedBy(d,microsoft);c.modules=d.modules;c.stack=d.stack;return c;
 }
 
 // Event log: "The computer has rebooted from a bugcheck. The bugcheck was: 0x0000000a (0x..., 0x..., 0x..., 0x...)."
 // (event 1001, its first data value), and Kernel-Power 41's BugcheckCode.
-struct Logged {std::uint64_t time=0;std::uint32_t code=0;std::array<std::uint64_t,4> params{};std::wstring dump;};
+struct Logged {std::uint64_t time=0;std::uint32_t code=0;std::array<std::uint64_t,4> params{};std::wstring dump;unsigned id=1001;std::uint64_t record=0;std::wstring problem;};
 inline std::optional<Logged> parseBugcheck(const std::wstring& text){
- const auto at=text.find(L"0x");if(at==std::wstring::npos)return {};
+ const auto at=lower(text).find(L"0x");if(at==std::wstring::npos)return {};
  Logged l;wchar_t* end=nullptr;const auto code=wcstoull(text.c_str()+at,&end,16);if(end==text.c_str()+at||code>0xFFFFFFFFull)return {};l.code=static_cast<std::uint32_t>(code);
  auto p=text.find(L'(',static_cast<std::size_t>(end-text.c_str()));
- for(std::size_t i=0;i<4&&p!=std::wstring::npos;++i){const auto x=text.find(L"0x",p);if(x==std::wstring::npos)break;l.params[i]=wcstoull(text.c_str()+x,&end,16);p=static_cast<std::size_t>(end-text.c_str());}
+ for(std::size_t i=0;i<4&&p!=std::wstring::npos;++i){const auto x=lower(text).find(L"0x",p);if(x==std::wstring::npos)break;l.params[i]=wcstoull(text.c_str()+x,&end,16);p=static_cast<std::size_t>(end-text.c_str());}
  return l;
 }
 inline constexpr std::uint64_t Minute=60ull*10000000ull;
-// Adds logged crashes whose dump was not kept (deleted, never written, or the disk was full); a logged crash that
-// matches a dump (same code, logged up to an hour after the crash, or naming the dump file) is not listed twice.
-inline void merge(std::vector<Crash>& crashes,const std::vector<Logged>& logged){
- for(const auto& l:logged){
-  if(!l.code)continue;
-  const auto file=lower(l.dump.substr(l.dump.find_last_of(L"\\/")==std::wstring::npos?0:l.dump.find_last_of(L"\\/")+1));
-  bool known=false;
-  for(const auto& c:crashes){
-   const auto own=lower(c.path.substr(c.path.find_last_of(L"\\/")==std::wstring::npos?0:c.path.find_last_of(L"\\/")+1));
-   if((!file.empty()&&file==own)||((c.code&~0x10000000u)==(l.code&~0x10000000u)&&(c.time?(l.time+5*Minute>=c.time&&l.time<=c.time+60*Minute):l.time+5*Minute>=c.time))){known=true;break;}
+inline std::wstring when(std::uint64_t filetime);
+inline bool compatible(const std::array<std::uint64_t,4>& a,const std::array<std::uint64_t,4>& b){
+ return a==b||a==decltype(Logged::params){}||b==decltype(Logged::params){};
+}
+// Each dump can explain one restart. Never let a reused file name override
+// the stop code, time or parameters, or match a live recovery.
+inline std::size_t merge(std::vector<Crash>& crashes,const std::vector<Logged>& logged){
+ std::vector<win_events::RestartRecord> records;
+ std::set<std::uint64_t> ids;
+ for(std::size_t i=0;i<logged.size();++i){
+  const auto& l=logged[i];
+  if(l.record&&!ids.insert(l.record).second)continue;
+  records.push_back({i,static_cast<std::int64_t>(l.time),l.id,l.code,l.params});
+ }
+ std::size_t restarts=0;
+ for(const auto& group:win_events::correlate(std::move(records))){
+  Logged event;std::wstring related;
+  for(auto index:group){
+   const auto& l=logged[index];
+   related+=when(l.time)+L"   ·   Event "+std::to_wstring(l.id)+(l.record?L"   ·   Record "+std::to_wstring(l.record):L"")+L"\r\n";
+   if(!l.code)continue;
+   if(!event.code)event=l;
+   if(!l.dump.empty()){event.dump=l.dump;event.problem=l.problem;}
+   if(event.params==decltype(event.params){})event.params=l.params;
   }
-  if(known)continue;
-  Crash c;c.time=l.time;c.code=l.code;c.params=l.params;c.source=Source::LogOnly;c.path=l.dump;c.cause={L"",Confidence::None,L"Only the event log entry is left: no dump file to name a driver from."};crashes.push_back(std::move(c));
+  if(!event.code){++restarts;continue;}
+  Crash* best=nullptr;std::uint64_t distance=6*Minute;
+  for(auto& c:crashes){
+   if(c.source!=Source::Dump||!c.related.empty()||!event.time||!c.time||
+      ((c.code^event.code)&~0x10000000u)||!compatible(c.params,event.params))continue;
+   const auto delta=event.time>=c.time?event.time-c.time:c.time-event.time;
+   if(delta>5*Minute||(c.time>event.time&&delta>Minute))continue;
+   if(delta<distance||(delta==distance&&lower(c.path)==lower(event.dump))){best=&c;distance=delta;}
+  }
+  if(best){best->related=related;continue;}
+  Crash c;c.time=event.time;c.code=event.code;c.params=event.params;c.source=Source::LogOnly;
+  c.path=event.dump;c.problem=event.problem;c.related=related;
+  c.cause={L"",Confidence::None,L"Windows recorded this crash, but WayBSOD could not find a matching readable dump."};
+  crashes.push_back(std::move(c));
  }
  std::sort(crashes.begin(),crashes.end(),[](const Crash& a,const Crash& b){return a.time>b.time;});
+ return restarts;
 }
 
 inline std::wstring when(std::uint64_t filetime){
  if(!filetime)return L"Unknown time";FILETIME f{static_cast<DWORD>(filetime),static_cast<DWORD>(filetime>>32)};SYSTEMTIME u{},l{};
  if(!FileTimeToSystemTime(&f,&u)||!SystemTimeToTzSpecificLocalTime(nullptr,&u,&l))return L"Unknown time";
  wchar_t b[32];swprintf_s(b,L"%04u-%02u-%02u %02u:%02u",l.wYear,l.wMonth,l.wDay,l.wHour,l.wMinute);return b;
+}
+inline std::wstring datedDriver(const Crash& c){
+ if(c.cause.driver.empty())return L"Not named";
+ return c.cause.driver+L" · "+(c.time?when(c.time).substr(0,10):L"Date unknown");
+}
+inline std::wstring dumpSetting(DWORD mode){
+ switch(mode){
+  case 0:return L"Dumps off";
+  case 1:return L"Complete dumps";
+  case 2:return L"Kernel dumps";
+  case 3:return L"Small dumps";
+  case 7:return L"Automatic dumps";
+  default:return L"Dumps unknown";
+ }
+}
+inline std::wstring dumpReadiness(DWORD mode,bool pathIssue){
+ const auto setting=dumpSetting(mode);
+ if(!mode)return L"Crash dumps are disabled. In Startup and Recovery, choose a dump type to collect evidence at the next blue screen.";
+ if(setting==L"Dumps unknown")return L"Could not confirm crash dump settings for this Windows installation. Review Startup and Recovery.";
+ if(pathIssue)return setting+L" are enabled, but a configured path could not be confirmed. Check the dump location in Startup and Recovery.";
+ return setting+L" are enabled. Windows may save evidence at the next blue screen. Check paging or dedicated dump space and free space at the destination.";
 }
 // Patterns across blue screens (live reports are left out: Windows recovered from those). The first line is the headline.
 // changed(driver): when that driver's file was installed or updated on this disk (0 when unknown).
@@ -177,33 +227,68 @@ inline std::vector<std::wstring> patterns(const std::vector<Crash>& crashes,cons
  for(const auto* c:blue){if(c->cause.confidence>=Confidence::Medium&&!core(c->cause.driver))++drivers[lower(c->cause.driver)];++stops[c->code&~0x10000000u];}
  std::wstring topDriver;std::size_t driverCount=0;for(const auto& [n,k]:drivers)if(k>driverCount){driverCount=k;topDriver=n;}
  std::uint32_t topCode=0;std::size_t codeCount=0;for(const auto& [c,k]:stops)if(k>codeCount){codeCount=k;topCode=c;}
- if(driverCount>=2){std::wstring name=topDriver;for(const auto* c:blue)if(lower(c->cause.driver)==topDriver){name=c->cause.driver;break;}out.push_back(name+L" is named in "+of(driverCount)+L".");}
+ if(driverCount>=2){const Crash* latest=nullptr;
+  for(const auto* c:blue)if(c->cause.confidence>=Confidence::Medium&&lower(c->cause.driver)==topDriver&&(!latest||c->time>latest->time))latest=c;
+  out.push_back(latest->cause.driver+L" is named in "+of(driverCount)+L". Last named "+when(latest->time).substr(0,10)+L".");}
  if(codeCount>=2)out.push_back(codeText(topCode)+L" in "+of(codeCount)+L".");
  if(blue.size()>=3&&stops.size()>=3&&driverCount<2)out.push_back(std::to_wstring(stops.size())+L" different stop codes and no common driver: faulty memory or unstable hardware is more likely than one driver. Run the memory test in WDIAG.");
  // A driver installed or updated shortly before the first crash naming it.
  for(const auto& [n,k]:drivers){std::uint64_t first=0;std::wstring name;for(const auto* c:blue)if(lower(c->cause.driver)==n&&(!first||c->time<first)){first=c->time;name=c->cause.driver;}
   const auto t=changed?changed(name):0;if(t&&first&&t<=first&&first-t<=14ull*24*60*Minute){const auto days=(first-t)/(24*60*Minute);
-   out.push_back(name+L" was installed or updated on "+when(t).substr(0,10)+L", "+(days==0?std::wstring(L"the same day as"):std::to_wstring(days)+(days==1?L" day before":L" days before"))+L" its first crash.");}}
+   out.push_back(name+L" was installed or updated on "+when(t).substr(0,10)+L", "+(days==0?std::wstring(L"the same day as"):std::to_wstring(days)+(days==1?L" day before":L" days before"))+L" its first crash ("+when(first).substr(0,10)+L").");}}
  if(out.empty())out.push_back(blue.size()==1?L"One blue screen recorded.":std::to_wstring(blue.size())+L" blue screens with no common driver or stop code.");
  return out;
 }
 
 // Where crash records live in a Windows folder (this PC's, or an offline one picked in WinPE).
 struct Place {std::wstring path;bool live=false;};
-inline std::vector<Place> dumpFiles(const std::wstring& windows){
- std::vector<Place> out;const auto scan=[&](const std::wstring& folder,bool live){WIN32_FIND_DATAW f{};HANDLE h=FindFirstFileW((folder+L"\\*.dmp").c_str(),&f);if(h==INVALID_HANDLE_VALUE)return;
-  do{if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))out.push_back({folder+L"\\"+f.cFileName,live});}while(FindNextFileW(h,&f));FindClose(h);};
+// Resolve against the selected Windows, never the host's environment.
+// An offline drive other than the original system drive is ambiguous.
+inline std::wstring resolvePath(std::wstring path,const std::wstring& windows,bool local,wchar_t original=L'C'){
+ if(windows.size()<3)return {};
+ if(path.rfind(L"\\??\\",0)==0)path.erase(0,4);
+ const auto key=lower(path);
+ if(key.rfind(L"%systemroot%\\",0)==0)path=windows+path.substr(12);
+ else if(key.rfind(L"%windir%\\",0)==0)path=windows+path.substr(8);
+ else if(key.rfind(L"\\systemroot\\",0)==0)path=windows+path.substr(11);
+ else if(key.rfind(L"%systemdrive%\\",0)==0)path=windows.substr(0,2)+path.substr(13);
+ else if(!local&&!path.empty()){
+  if(towupper(path[0])!=towupper(original))return {};
+  path[0]=windows[0];
+ }
+ if(path.size()<4||!iswalpha(path[0])||path.substr(1,2)!=L":\\"||
+    path.find_first_of(L"/:*?\"<>|%",2)!=path.npos||path.find(L"\\..")!=path.npos)return {};
+ return path;
+}
+inline std::wstring systemLog(const std::wstring& windows){return windows+L"\\System32\\winevt\\Logs\\System.evtx";}
+inline std::wstring eventWarning(bool opened,DWORD error,bool limited){
+ if(!opened)return L"System event log unavailable (Windows error "+std::to_wstring(error)+L").";
+ std::wstring text=error?L"Partial System log read (Windows error "+std::to_wstring(error)+L").":L"";
+ if(limited)text+=(text.empty()?std::wstring{}:L" ")+L"Only the newest 2,000 restart reports were checked.";
+ return text;
+}
+inline std::wstring openProblem(DWORD error){
+ if(error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND)return L"The referenced dump is missing.";
+ if(error==ERROR_ACCESS_DENIED)return L"Access denied. Run WayBSOD as administrator to read this dump.";
+ return L"The dump is inaccessible (Windows error "+std::to_wstring(error)+L").";
+}
+inline std::vector<Place> dumpFiles(const std::wstring& windows,const std::wstring& folderOverride={},bool* partial=nullptr){
+ std::vector<Place> out;const auto scan=[&](const std::wstring& folder,bool live){WIN32_FIND_DATAW f{};HANDLE h=FindFirstFileW((folder+L"\\*.dmp").c_str(),&f);if(h==INVALID_HANDLE_VALUE){
+   const auto error=GetLastError();if(partial&&error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PATH_NOT_FOUND)*partial=true;return;
+  }
+  do{if(!(f.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))out.push_back({folder+L"\\"+f.cFileName,live});}while(FindNextFileW(h,&f));if(partial&&GetLastError()!=ERROR_NO_MORE_FILES)*partial=true;FindClose(h);};
+ if(!folderOverride.empty())scan(folderOverride,lower(folderOverride+L"\\").find(L"\\livekernelreports\\")!=std::wstring::npos);
  scan(windows+L"\\Minidump",false);
  if(GetFileAttributesW((windows+L"\\MEMORY.DMP").c_str())!=INVALID_FILE_ATTRIBUTES)out.push_back({windows+L"\\MEMORY.DMP",false});
  const auto live=windows+L"\\LiveKernelReports";scan(live,true);
  WIN32_FIND_DATAW f{};HANDLE h=FindFirstFileW((live+L"\\*").c_str(),&f);
- if(h!=INVALID_HANDLE_VALUE){do{if((f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)&&f.cFileName[0]!=L'.')scan(live+L"\\"+f.cFileName,true);}while(FindNextFileW(h,&f));FindClose(h);}
+ if(h!=INVALID_HANDLE_VALUE){do{if((f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)&&!(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)&&f.cFileName[0]!=L'.')scan(live+L"\\"+f.cFileName,true);}while(FindNextFileW(h,&f));FindClose(h);}
  return out;
 }
 // Reads only what a dump needs: small dumps up to 8 MB, other kinds just their header (a full dump can be tens of GB).
 inline Dump readDump(const std::wstring& path,std::wstring* error=nullptr){
  HANDLE h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
- if(h==INVALID_HANDLE_VALUE){const auto e=GetLastError();if(error)*error=e==ERROR_ACCESS_DENIED?L"Access denied: run WayBSOD as administrator to read this dump.":L"The dump could not be opened.";Dump d;d.problem=error?*error:L"";return d;}
+ if(h==INVALID_HANDLE_VALUE){const auto e=GetLastError();if(error)*error=openProblem(e);Dump d;d.problem=error?*error:L"";return d;}
  LARGE_INTEGER size{};GetFileSizeEx(h,&size);const auto total=static_cast<std::uint64_t>(size.QuadPart);
  Bytes b(static_cast<std::size_t>((std::min<std::uint64_t>)(total,0x2000)));DWORD got=0;
  if(!b.empty()&&ReadFile(h,b.data(),static_cast<DWORD>(b.size()),&got,nullptr))b.resize(got);else b.clear();
@@ -212,7 +297,9 @@ inline Dump readDump(const std::wstring& path,std::wstring* error=nullptr){
   const auto want=static_cast<std::size_t>((std::min<std::uint64_t>)(total,8ull<<20));const auto had=b.size();b.resize(want);
   if(want>had){DWORD more=0;if(ReadFile(h,b.data()+had,static_cast<DWORD>(want-had),&more,nullptr))b.resize(had+more);else b.resize(had);}
  }
- CloseHandle(h);return parse(b,total);
+ CloseHandle(h);
+ if(total&&!got){Dump d;d.problem=L"The dump is inaccessible.";if(error)*error=d.problem;return d;}
+ return parse(b,total);
 }
 
 // The plain-text report: overview, patterns, then each crash with its explanation and what to try.
@@ -227,7 +314,7 @@ inline std::wstring report(const std::vector<Crash>& crashes,const std::vector<s
   o+=L"   Parameters: ";for(std::size_t p=0;p<4;++p)o+=(p?L", ":L"")+hex(c.params[p]);o+=L"\r\n";
   if(c.build)o+=L"   Windows build "+std::to_wstring(c.build)+L" · "+dumpTypeName(c.type)+L"\r\n";
   if(!c.problem.empty())o+=L"   Note: "+c.problem+L"\r\n";
-  o+=L"   Likely driver: "+(c.cause.driver.empty()?std::wstring(L"not named"):c.cause.driver)+L" (confidence: "+confidenceName(c.cause.confidence)+L"). "+c.cause.why+L"\r\n";
+  o+=L"   Likely driver: "+(c.cause.driver.empty()?std::wstring(L"not named"):datedDriver(c))+L" (confidence: "+confidenceName(c.cause.confidence)+L"). "+c.cause.why+L"\r\n";
   if(const auto* driver=knowledge::driver(c.cause.driver))o+=L"   Driver: "+std::wstring(driver->meaning)+L"\r\n";
   if(!c.stack.empty()){o+=L"   On the stack: ";std::size_t n=0;for(const auto s:c.stack){if(n==8)break;o+=(n++?L" > ":L"")+c.modules[s].name;}o+=L"\r\n";}
   o+=L"   What it means: "+std::wstring(k?k->plain:L"No plain explanation for this code yet; search the code name on Microsoft Learn.")+L"\r\n";

@@ -423,7 +423,10 @@ static int Run(){
 #endif
  const bool pending=progressive&&!ToolsReady(root);
 #if defined(FAST_FILES)
- SetEnvironmentVariableW(L"WAYMARK_OWNER_EXE",nullptr);SetEnvironmentVariableW(L"WAYMARK_RUNTIME_ROOT",nullptr);
+ SetEnvironmentVariableW(L"WAYMARK_OWNER_EXE",nullptr);
+ SetEnvironmentVariableW(L"WAYMARK_FILE_OWNER",module);
+ SetEnvironmentVariableW(L"WAYMARK_RUNTIME_ROOT",root.c_str());
+ SetEnvironmentVariableW(L"WAYMARK_EDITION",L"Files");
 #else
  SetEnvironmentVariableW(L"WAYMARK_OWNER_EXE",module);SetEnvironmentVariableW(L"WAYMARK_RUNTIME_ROOT",root.c_str());
  SetEnvironmentVariableW(L"WAYMARK_EDITION",L"Packed");

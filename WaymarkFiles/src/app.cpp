@@ -25,6 +25,48 @@
 #include <dbt.h>
 #include <aclapi.h>
 #undef small
+#undef min
+#undef max
+#include "../../src/update_dialog.hpp"
+#include <future>
+
+static constexpr UINT ID_FILE_UPDATE=4811;
+static constexpr UINT_PTR UpdateTimer=4812;
+static std::future<home_updates::Result> fileCheck;
+static void CheckFileUpdate(HWND owner){
+    if(fileCheck.valid())return;
+    if(!SetTimer(owner,UpdateTimer,150,nullptr))return;
+    try{
+        std::promise<home_updates::Result> pending;
+        fileCheck=pending.get_future();
+        std::thread([result=std::move(pending)]() mutable {
+            try{result.set_value(home_updates::checkWindows(true,updater::peSession()).value_or(home_updates::Result{}));}
+            catch(...){result.set_value(home_updates::Result{});}
+        }).detach();
+    }catch(...){KillTimer(owner,UpdateTimer);fileCheck={};}
+}
+static void FileUpdateResult(HWND owner){
+    if(!fileCheck.valid()||fileCheck.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+    KillTimer(owner,UpdateTimer);
+    updater::Dialog review;
+    review.release=fileCheck.get();
+    review.target=updater::currentTarget(updater::peSession(),true);
+    if(review.release.state!=home_updates::State::Newer){
+        review.release.version.clear();
+        if(review.target.reason.empty())review.target.reason=review.release.state==home_updates::State::Current?
+            L"WayFile is up to date.":L"WayFile could not check for updates. Try again later.";
+    }
+    auto notes=home_updates::reviewNotes(review.release.notes);
+    int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,notes.data(),int(notes.size()),nullptr,0);
+    review.notes.resize(n);
+    if(n)MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,notes.data(),int(notes.size()),review.notes.data(),n);
+    review.open=[](HWND w,const std::wstring& url){
+        auto quoted=L"\""+url+L"\"";
+        return reinterpret_cast<INT_PTR>(ShellExecuteW(w,L"open",L"explorer.exe",quoted.c_str(),nullptr,SW_SHOWNORMAL))>32;
+    };
+    ui::init(owner);
+    if(review.show(owner)==IDOK)PostMessageW(owner,WM_CLOSE,0,0);
+}
 
 enum {
     ID_COPY_RIGHT=100, ID_COPY_LEFT, ID_PAUSE, ID_CANCEL, ID_VERIFY,
@@ -2539,7 +2581,7 @@ static ToolbarIcon ButtonIcon(UINT id) {
     case ID_PAUSE:return ToolbarIcon::Transfers;
     case ID_CANCEL:case ID_EXIT:return ToolbarIcon::Close;
     case ID_UNDO_RENAME:return ToolbarIcon::Rename;
-    case ID_HELP:return ToolbarIcon::Properties;
+    case ID_FILE_UPDATE:case ID_HELP:return ToolbarIcon::Properties;
     default:break;
     }
     for(const auto& action:ribbonActions) if(action.id==id)return action.icon;
@@ -2698,7 +2740,7 @@ static HMENU MakeMenu() {
     AppendMenuW(view,MF_STRING,ID_VIEW_SINGLE,L"Single pane"); AppendMenuW(view,MF_STRING,ID_TREES,L"Folder trees");
     AppendMenuW(view,MF_STRING,ID_TRANSFERS,L"Transfer panel"); AppendMenuW(view,MF_STRING,ID_SIZES,L"Calculate folder sizes");
     AppendMenuW(view,MF_STRING,ID_LOG_SCALE,L"Logarithmic size graphs");
-    AppendMenuW(view,MF_STRING,ID_REFRESH,L"Refresh folders\tCtrl+R"); AppendMenuW(help,MF_STRING,ID_COMPUTER,L"Computer and storage overview"); AppendMenuW(help,MF_STRING,ID_HELP,L"Help / About\tF1");
+    AppendMenuW(view,MF_STRING,ID_REFRESH,L"Refresh folders\tCtrl+R"); AppendMenuW(help,MF_STRING,ID_COMPUTER,L"Computer and storage overview"); if(!app.hasWaymarkHome||updater::environment(L"WAYMARK_EDITION")==L"Files") AppendMenuW(help,MF_STRING,ID_FILE_UPDATE,L"Check for WayFile updates..."); AppendMenuW(help,MF_STRING,ID_HELP,L"Help / About\tF1");
     AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(file),L"&File"); AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(commands),L"&Commands");
     AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(view),L"&View"); HMENU tools=CreatePopupMenu();
     if(app.hasWaymarkHome) {
@@ -3035,6 +3077,10 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         else if (id==ID_NEW_FOLDER) NewFolder();
         else if (id==ID_RENAME) Rename();
         else if (id==ID_REFRESH) RefreshAll();
+        else if(id==ID_FILE_UPDATE){
+            if(app.job||app.queuedCount)Status(L"Finish pending transfers before checking for updates.");
+            else {Status(L"Checking for WayFile updates...");CheckFileUpdate(h);}
+        }
         else if (id==ID_HELP) ShowHelp();
         else if (id==ID_DETAILS) ShowDetails();
         else if (id==ID_PAUSE && app.job && !app.job->canceled) {
@@ -3169,6 +3215,7 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         return 0;
     case WM_DEVICECHANGE: DeviceChange(w,l); return TRUE;
     case WM_TIMER:
+        if(w==UpdateTimer){if(!app.job&&!app.queuedCount){Status(L"");FileUpdateResult(h);}return 0;}
         if(w==6){PollDirectoryListings();return 0;}
         if (app.cutSequence && GetClipboardSequenceNumber()!=app.cutSequence) { app.cutSequence=0; for (Pane& pane:app.panes) ListView_SetItemState(pane.list,-1,0,LVIS_CUT); }
         if (w==1) {
@@ -3719,6 +3766,7 @@ int RunApplication(ToolAction* startup) {
     HWND h=CreateWindowExW(0,L"WaymarkFilesMain",L"Waymark - WayFile",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,windowWidth,windowHeight,nullptr,nullptr,app.instance,nullptr); // no menu bar: MakeMenu runs in CreateControls
     if (!h) return 1;
     ShowWindow(h,SW_SHOW); UpdateWindow(h); SetFocus(app.panes[0].list);
+    if(updater::environment(L"WAYMARK_EDITION")==L"Files")updater::homeReady({});
     if (openProfileBackup) PostMessageW(h,WM_COMMAND,ID_PROFILES,0); // started as Home's "Back up customer data"
     if (startup) {
         SetActivePane(0); Layout();

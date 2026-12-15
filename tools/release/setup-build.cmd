@@ -21,6 +21,7 @@ cl %CL_FLAGS% /DFAST_UNINSTALL /Fo"%OUT%uninstall.obj" /Fe"%OUT%Uninstall Waymar
 rem Trusted Signing (tools\sign_files.py; skipped with a warning when not configured): the uninstaller before Setup embeds it.
 python tools\sign_files.py "%OUT%Uninstall Waymark.exe" || exit /b 1
 > "%OUT%setup.rc" echo 1 ICON "%ROOTF%/resources/icons/waymark.ico"
+>>"%OUT%setup.rc" echo STRINGTABLE BEGIN 4901 "setup" END
 >>"%OUT%setup.rc" echo 300 RCDATA "%OUTF%Uninstall Waymark.exe"
 >>"%OUT%setup.rc" echo #include "%ROOTF%/resources/version.rc2"
 rc /nologo %WAYMARK_IDENTITY_RC% /D WAYMARK_SETUP /fo "%OUT%setup.res" "%OUT%setup.rc" || exit /b 1

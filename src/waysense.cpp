@@ -8,6 +8,8 @@
 #define NOMINMAX
 #include "waysense_sources.hpp"
 #include "native_ui.hpp"
+#include "portable_settings.hpp"
+#include "waymark_local.hpp"
 #include "tool_links.hpp"
 #include "bench_log.hpp"
 #include "pe_keyboard.hpp"
@@ -22,7 +24,7 @@
 
 namespace {
 using namespace waysense;
-enum {idHeading=10,idSubtitle,idPause,idReset,idSummary,idBanner,idPawn,idListTitle,idList,idSave,idLog,idStatus,idClose,idTimeline,idLogInterval,idDevice=40,idChip=50};
+enum {idHeading=10,idSubtitle,idPause,idReset,idSummary,idBanner,idPawn,idListTitle,idList,idSave,idLog,idStatus,idClose,idTimeline,idLogInterval,idPreset,idDevice=40,idChip=50};
 enum Column {SensorColumn,NowColumn,MinColumn,MaxColumn,AverageColumn,TrendColumn,Columns};
 constexpr ULONGLONG CsvIntervals[]={1000,5000,15000,60000};
 constexpr UINT TickReady=WM_APP+1,PawnDone=WM_APP+2;
@@ -31,9 +33,9 @@ const wchar_t* const Subtitle=L"Live temperatures, clocks, load, power and batte
 using Row=ViewRow; // Header and Cores: index into the board's groups; Sensor: into its rows; Core: its load, clock and temperature
 struct App {
  HWND timeline=nullptr,logInterval=nullptr;
- std::array<HWND,TimelineSeries> chips{};std::vector<SeriesKey> picked;bool pickedDefault=false; // the timeline's series, oldest first
+ std::array<HWND,TimelineSeries> chips{};std::vector<SeriesKey> picked;Preset preset=Preset::Overview;HWND graphMenu=nullptr;std::wstring drive;bool presetChecked=false; // the timeline's series, oldest first
 #ifdef WAYSENSE_PREVIEW
- bool csvPreview=false,threeSeries=false,pinHover=false;
+ bool storagePreview=false,csvPreview=false,threeSeries=false,pinHover=false;
 #endif
  std::array<HWND,6> devices{};int device=0,timelineX=-1;bool temperaturesOnly=false;
  std::vector<unsigned char> coreClasses; // per physical core, for the P and E labels
@@ -121,6 +123,14 @@ void work(HWND target){
 }
 void stopWorker(){if(!app.worker.joinable())return;{std::lock_guard<std::mutex> g(app.lock);app.stop=true;}app.wake.notify_all();app.worker.join();}
 
+#ifdef WAYSENSE_PREVIEW
+void storageSample(int i){
+ const std::wstring drive=L"Drive 0 · SanDisk 512 GB";
+ app.board.update({{drive,L"Temperature",Kind::Temperature,25,{}},{drive,L"Life used",Kind::Percent,1,{}},
+  {drive,L"Spare blocks left",Kind::Percent,100,{}},{drive,L"Powered on",Kind::Hours,176,{}},
+  {drive,L"Read activity",Kind::Throughput,0,{}},{drive,L"Write activity",Kind::Throughput,400000,{}}},i*5.0,L"15:21");
+}
+#endif
 // ---- list model ----
 void rebuildView(){
  std::vector<Row> v;
@@ -158,12 +168,17 @@ std::wstring coreExtras(const Row& r){
 }
 // "Core 3 · P" on a hybrid processor, else "Core 3".
 std::wstring coreName(const Row& r){const auto type=coreType(app.coreClasses,r.core);return L"Core "+std::to_wstring(r.core)+(type.empty()?L"":L" \x00B7 "+type);}
+std::wstring sensorLabel(const Series& s){
+ if(s.name==L"Life used")return L"Life used · lower is better";
+ if(s.name==L"Spare blocks left")return L"Spare blocks left · higher is better";
+ return s.name;
+}
 std::wstring cell(const Row& r,int col){
  if(app.device==5){const auto& e=app.board.events()[app.board.events().size()-1-r.index];return col==SensorColumn?e.time+L"  ·  "+e.description:L"";}
  if(r.type==RowType::Header){
   if(col!=SensorColumn)return L"";
   const auto* key=headerKey(r.index);
-  return app.board.groups()[r.index]+(key?L"  \x00B7  "+format(key->kind,key->last):L"")+(app.folded.count(app.board.groups()[r.index])?L"  (folded)":L"");
+  return app.board.groups()[r.index]+(key?std::wstring(key->kind==Kind::Temperature?L"  ·  Temperature  ":L"  ·  ")+format(key->kind,key->last):L"")+(app.folded.count(app.board.groups()[r.index])?L"  (folded)":L"");
  }
  if(r.type==RowType::Cores)return col==SensorColumn?L"Cores ("+std::to_wstring(r.cores)+L")":L"";
  const auto* found=primary(app.board,r);if(!found)return L"";
@@ -171,7 +186,7 @@ std::wstring cell(const Row& r,int col){
  if(r.type==RowType::Core&&col==SensorColumn){const auto extras=coreExtras(r);return coreName(r)+(extras.empty()?L"":L"  \x00B7  "+extras);}
  if(s.kind==Kind::Flag&&col>=MinColumn)return col==TrendColumn?flagHistory(s):L"";
  const std::wstring word=s.fresh?statusWord(s):L"";
- switch(col){case SensorColumn:return word.empty()?s.name:s.name+L"  \x00B7  "+word;case NowColumn:return s.fresh?format(s.kind,s.last):L"—";case MinColumn:return format(s.kind,s.low);case MaxColumn:return format(s.kind,s.high);
+ switch(col){case SensorColumn:return word.empty()?sensorLabel(s):sensorLabel(s)+L"  \x00B7  "+word;case NowColumn:return s.fresh?format(s.kind,s.last):L"—";case MinColumn:return format(s.kind,s.low);case MaxColumn:return format(s.kind,s.high);
   case AverageColumn:return s.count?format(s.kind,s.average()):L"—";default:return L"";}
 }
 // Widens lo..hi to cover a series' history and live value.
@@ -207,7 +222,7 @@ void figure(HDC dc,const std::wstring& value,RECT t,HFONT font,COLORREF colour,K
  words(dc,unitText,RECT{t.right-size.cx,t.top,t.right,t.bottom},ui::captionFont,ui::muted,DT_RIGHT|DT_VCENTER);
  words(dc,value.substr(0,space),RECT{t.left,t.top,t.right-size.cx-ui::d(4),t.bottom},font,colour,DT_RIGHT|DT_VCENTER);
 }
-void hairlineAt(HDC dc,RECT b){HBRUSH line=CreateSolidBrush(ui::hairline());RECT r{b.left,b.bottom-1,b.right,b.bottom};FillRect(dc,&r,line);DeleteObject(line);}
+void hairlineAt(HDC dc,RECT b){HBRUSH line=CreateSolidBrush(RGB(206,218,228));RECT r{b.left,b.bottom-ui::d(1),b.right,b.bottom};FillRect(dc,&r,line);DeleteObject(line);}
 void chevron(HDC dc,int x,int y,bool open,COLORREF colour){
  const int h=ui::d(3);HPEN pen=CreatePen(PS_SOLID,std::max(1,ui::d(1)),colour);auto old=SelectObject(dc,pen);
  const POINT right[]={{x-h/2,y-h},{x+h/2,y},{x-h/2,y+h+1}},down[]={{x-h,y-h/2},{x,y+h/2},{x+h+1,y-h/2-1}};
@@ -215,8 +230,8 @@ void chevron(HDC dc,int x,int y,bool open,COLORREF colour){
 }
 LRESULT drawRow(NMLVCUSTOMDRAW* c){
  if(c->nmcd.dwDrawStage==CDDS_PREPAINT)return CDRF_NOTIFYITEMDRAW;
- if(ui::highContrast)return CDRF_DODEFAULT;
  const auto row=static_cast<std::size_t>(c->nmcd.dwItemSpec);if(row>=app.view.size())return CDRF_DODEFAULT;const auto& r=app.view[row];HDC dc=c->nmcd.hdc;
+ if(ui::highContrast&&(app.device==5||r.type!=RowType::Header))return CDRF_DODEFAULT;
  const bool sel=ListView_GetItemState(app.list,static_cast<int>(row),LVIS_SELECTED)!=0,hover=static_cast<int>(row)==app.hot;
  const COLORREF ground=sel?ui::tintAccent():hover?ui::ground:ui::white;
  if(c->nmcd.dwDrawStage==CDDS_ITEMPREPAINT){
@@ -233,7 +248,9 @@ LRESULT drawRow(NMLVCUSTOMDRAW* c){
    const bool shut=app.folded.count(app.board.groups()[r.index])!=0;
    chevron(dc,b.right-ui::d(20),cy,!shut,ui::muted);
    if(shut)words(dc,L"Folded",RECT{now.right+ui::d(8),b.top,b.right-ui::d(32),b.bottom},ui::captionFont,ui::muted,DT_RIGHT|DT_VCENTER);
-   if(const auto* key=headerKey(r.index))figure(dc,format(key->kind,key->last),RECT{now.left+ui::d(8),b.top,now.right-ui::d(8),b.bottom},ui::strong,key->level()>=2?strongTone(key->level()):ui::ink,key->kind);
+   if(const auto* key=headerKey(r.index);key&&key->kind==Kind::Temperature)
+    words(dc,L"Temperature   "+format(key->kind,key->last),RECT{now.left,b.top,b.right-ui::d(88),b.bottom},ui::strong,key->level()>=2?strongTone(key->level()):ui::ink,DT_LEFT|DT_VCENTER);
+   else if(key)figure(dc,format(key->kind,key->last),RECT{now.left+ui::d(8),b.top,now.right-ui::d(8),b.bottom},ui::strong,key->level()>=2?strongTone(key->level()):ui::ink,key->kind);
   }else{
    HBRUSH back=CreateSolidBrush(ground);FillRect(dc,&b,back);DeleteObject(back);
    const bool open=app.coresOpen.count(app.board.groups()[r.index])!=0;
@@ -274,9 +291,11 @@ LRESULT drawRow(NMLVCUSTOMDRAW* c){
  }
  else if(col==MaxColumn){const int peak=waysense::level(s.limit,s.limit.low?s.low:s.high);figure(dc,cell(r,col),t,ui::body,peak>=2?strongTone(peak):ui::muted,s.kind);}
  else if(col==SensorColumn){
-  words(dc,s.name,t,ui::body,s.fresh?ui::ink:ui::muted,DT_LEFT|DT_VCENTER);
+  const auto label=sensorLabel(s);
+  const auto font=label!=s.name&&ui::textPx(app.list,ui::body,label.c_str())>t.right-t.left?ui::captionFont:ui::body;
+  words(dc,label,t,font,s.fresh?ui::ink:ui::muted,DT_LEFT|DT_VCENTER);
   if(const std::wstring word=s.fresh?statusWord(s):L"";!word.empty()){
-   auto old=SelectObject(dc,ui::body);SIZE size{};GetTextExtentPoint32W(dc,s.name.c_str(),static_cast<int>(s.name.size()),&size);SelectObject(dc,old);
+   auto old=SelectObject(dc,font);SIZE size{};GetTextExtentPoint32W(dc,label.c_str(),static_cast<int>(label.size()),&size);SelectObject(dc,old);
    const LONG at=t.left+size.cx+ui::d(8);if(at+ui::d(60)<t.right)ui::chip(dc,RECT{at,t.top,t.right,t.bottom},word,level,true);
   }
  }
@@ -298,12 +317,12 @@ void activateRow(int at,int key=0){
  }
  if(key==VK_LEFT||key==VK_RIGHT)return;
  const auto* s=primary(app.board,r);if(!s||s->kind==Kind::Flag)return;
- if(addSeries(app.picked,{s->group,s->name})){app.timelineX=-1;say(s->name+L" added to the session timeline",4000);refresh();}
+ if(addSeries(app.picked,{s->group,s->name})){app.preset=Preset::Custom;app.timelineX=-1;say(s->name+L" added to the session timeline",4000);refresh();}
 }
 LRESULT CALLBACK listHover(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR){
  if(m==WM_MOUSEMOVE||m==WM_MOUSELEAVE){
   int hot=-1;
-  if(m==WM_MOUSEMOVE){TRACKMOUSEEVENT leave{sizeof(leave),TME_LEAVE,w,0};TrackMouseEvent(&leave);LVHITTESTINFO hit{};hit.pt={static_cast<short>(LOWORD(b)),static_cast<short>(HIWORD(b))};hot=ListView_HitTest(w,&hit);}
+  if(m==WM_MOUSEMOVE){TRACKMOUSEEVENT leave{sizeof(leave),TME_LEAVE,w,0};TrackMouseEvent(&leave);LVHITTESTINFO hit{};hit.pt={static_cast<short>(LOWORD(b)),static_cast<short>(HIWORD(b))};hot=ListView_SubItemHitTest(w,&hit);}
   if(hot!=app.hot){const int old=app.hot;app.hot=hot;for(int row:{old,hot})if(row>=0)ListView_RedrawItems(w,row,row);}
  }
  return DefSubclassProc(w,m,a,b);
@@ -381,8 +400,46 @@ std::vector<Scale> scales(const std::vector<Shown>& shown,std::vector<int>& slot
 // "CPU · Load (total)": the device's short name and the sensor.
 std::wstring seriesLabel(const Series& s){const auto cut=s.group.find(L" \x00B7 ");return (cut==std::wstring::npos?s.group:s.group.substr(0,cut))+L" \x00B7 "+s.name;}
 // The chips under the title: one per series, labelled; a third kind's range is written in its chip.
+std::wstring selectedDrive(){
+ const int at=ListView_GetNextItem(app.list,-1,LVNI_SELECTED);
+ if(app.device!=2||at<0||static_cast<size_t>(at)>=app.view.size())return {};
+ const auto& row=app.view[static_cast<size_t>(at)];
+ if(row.type==RowType::Header)return app.board.groups()[row.index];
+ if(const auto* s=primary(app.board,row))return s->group;
+ return {};
+}
+void status();
+void selectPreset(Preset value,const std::wstring& drive){
+ app.preset=value;app.drive=drive;app.timelineX=-1;app.presetChecked=false;refresh();
+ if(!app.preview&&value!=Preset::Custom){
+  portable_settings::Lock lock;
+  if(lock.error||!portable_settings::write(waymark_local::settingsFile(),L"WaySense",L"Graph",presetNames[static_cast<int>(value)])){
+   say(L"Could not save the graph preset for next time.");status();
+  }
+ }
+}
+void graphChoices(){
+ const auto drive=selectedDrive();
+ HMENU menu=CreatePopupMenu();if(!menu)return;
+ for(int i=0;i<=static_cast<int>(Preset::Custom);++i){
+  const auto value=static_cast<Preset>(i);
+  const bool disabled=value!=Preset::Custom&&presetSeries(app.board,value,drive).empty();
+  AppendMenuW(menu,MF_STRING|(disabled?MF_GRAYED:0)|(value==app.preset?MF_CHECKED:0),static_cast<UINT_PTR>(i+1),presetNames[i]);
+ }
+ RECT r{};GetWindowRect(app.graphMenu,&r);
+ const int pick=TrackPopupMenu(menu,TPM_NONOTIFY|TPM_RETURNCMD,r.left,r.bottom,0,app.window,nullptr);
+ DestroyMenu(menu);
+ if(pick)selectPreset(static_cast<Preset>(pick-1),drive);
+}
 void refreshChips(){
- if(!app.pickedDefault)if(const auto* s=findFirst(L"CPU",L"Load (total)")){addSeries(app.picked,{s->group,s->name});app.pickedDefault=true;}
+ setLabel(app.graphMenu,std::wstring(L"Graph: ")+presetNames[static_cast<int>(app.preset)]+L"  \x25BE");
+ if(app.preset!=Preset::Custom&&!app.board.rows().empty()){
+  auto next=presetSeries(app.board,app.preset,app.drive);
+  if(!app.presetChecked||next!=app.picked){
+   if(next.size()<TimelineSeries)say(next.empty()?L"No current readings for this graph. Choose another preset.":L"Graph shows available sensors only.",5000);
+   app.picked=std::move(next);app.presetChecked=true;
+  }
+ }
 #ifdef WAYSENSE_PREVIEW
  if(app.threeSeries&&app.picked.size()<TimelineSeries){
   if(const auto* s=findFirst(L"CPU",L"Clock (average)"))addSeries(app.picked,{s->group,s->name});
@@ -396,6 +453,14 @@ void refreshChips(){
   if(i<app.picked.size()){
    const auto* s=app.board.find(app.picked[i].first,app.picked[i].second);label=s?seriesLabel(*s):app.picked[i].second;
    for(std::size_t k=0;k<shown.size();++k)if(shown[k].slot==i&&slots[k]==2){const auto& sc=ranges[2];auto low=format(sc.kind,sc.lo);const auto space=low.rfind(L' ');if(space!=std::wstring::npos&&sc.kind!=Kind::Duration)low.resize(space);label+=L"  "+low+L"\x2013"+format(sc.kind,sc.hi);}
+  }
+  RECT chip{};GetClientRect(app.chips[i],&chip);
+  if(label.rfind(L"Drive ",0)==0&&ui::textPx(app.window,ui::body,label.c_str())+ui::d(60)>chip.right){
+   const auto split=label.find(L" · ");
+   if(split!=label.npos){
+    const auto metric=label.substr(split+3);
+    label=L"D"+label.substr(6,split-6)+L" "+(metric==L"Temperature"?L"Temp":metric==L"Read activity"?L"Read":metric==L"Write activity"?L"Write":metric);
+   }
   }
   if(ui::highContrast&&!label.empty())label+=L"  \x00D7";
   setLabel(app.chips[i],label);
@@ -590,13 +655,14 @@ void pawnDone(){
 void layout(){
  RECT c{};GetClientRect(app.window,&c);const int w=MulDiv(c.right,96,static_cast<int>(ui::dpi)),h=MulDiv(c.bottom,96,static_cast<int>(ui::dpi)),pad=16,gap=8;
  ui::place(ui::brandControl,16,11,28,28);ui::place(app.heading,52,10,110,30);ui::place(app.pause,w-pad-100,10,100,30);ui::place(app.reset,w-pad-100-gap-100,10,100,30);
- const int subtitleRight=w-pad-208-12;SIZE need{};{HDC dc=GetDC(app.subtitle);auto old=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(app.subtitle,WM_GETFONT,0,0)));GetTextExtentPoint32W(dc,Subtitle,static_cast<int>(wcslen(Subtitle)),&need);SelectObject(dc,old);ReleaseDC(app.subtitle,dc);}
+ ui::place(app.graphMenu,w-pad-416,10,200,30);
+ const int subtitleRight=w-pad-416-12;SIZE need{};{HDC dc=GetDC(app.subtitle);auto old=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(app.subtitle,WM_GETFONT,0,0)));GetTextExtentPoint32W(dc,Subtitle,static_cast<int>(wcslen(Subtitle)),&need);SelectObject(dc,old);ReleaseDC(app.subtitle,dc);}
  ShowWindow(app.subtitle,ui::d(subtitleRight-170)>=need.cx?SW_SHOWNA:SW_HIDE);ui::place(app.subtitle,170,10,std::max(1,subtitleRight-170),30);
  const bool pawn=IsWindowVisible(app.pawn)!=FALSE;
  ui::place(app.summary,pad,48,w-2*pad,89);ui::place(app.banner,pad,143,w-2*pad-(pawn?150+gap:0),49);if(pawn)ui::place(app.pawn,w-pad-150,151,150,32);
  const int bar=h-58,top=355,bottom=bar-10;ui::actionBar(app.window,bar);ui::place(app.save,pad,h-45,112,32);ui::place(app.log,pad+120,h-45,112,32);ui::place(app.close,w-pad-90,h-45,90,32);
  ui::place(app.logInterval,pad+239,h-45,70,140);
- ui::place(app.status,pad+321,h-45,std::max(1,w-pad-100-(pad+321)),32);
+ ui::place(app.status,pad+321,h-47,std::max(1,w-pad-100-(pad+321)),40);
  ui::clearCards(app.window);ui::card(app.window,pad,200,w-2*pad,145);ui::card(app.window,pad,top,w-2*pad,bottom-top);
  ui::place(app.listTitle,pad+13,207,160,26);
  {const int room=w-pad*2-183,each=std::min(320,(room-2*gap)/static_cast<int>(TimelineSeries));for(std::size_t i=0;i<app.chips.size();++i)ui::place(app.chips[i],pad+170+static_cast<int>(i)*(each+gap),205,each,30);}
@@ -606,10 +672,26 @@ void layout(){
   ui::place(app.devices[i],deviceX,top+7,84,30);deviceX+=84; /* flush: one segmented track */
  }
  ui::place(app.list,pad+8,top+42,w-2*pad-16,std::max(1,bottom-top-50));
- const int room=w-2*pad-16-MulDiv(ui::scrollbarWidth(app.list),96,static_cast<int>(ui::dpi))-6;const bool wide=room>=820;const int fixed[]={105,96,96,wide?98:0,wide?175:140};int used=0;for(int f:fixed)used+=f;
- ListView_SetColumnWidth(app.list,0,ui::d(app.device==5?room:std::max(140,room-used)));
+ const int room=w-2*pad-16-MulDiv(ui::scrollbarWidth(app.list),96,static_cast<int>(ui::dpi))-6;const bool compact=room<820;
+ const int numberWidth=compact?76:98;
+ const int sensor=std::clamp(room-105-3*numberWidth-(compact?80:175),160,app.device==2?254:320);
+ const int fixed[]={105,app.device==2?numberWidth:96,app.device==2?numberWidth:96,
+  app.device==2?numberWidth:compact?0:98,app.device==2?std::max(80,room-sensor-105-3*numberWidth):compact?140:175};
+ int remaining=room;for(int width:fixed)remaining-=width;
+ ListView_SetColumnWidth(app.list,0,ui::d(app.device==5?room:app.device==2?sensor:std::max(140,remaining)));
  for(int i=0;i<5;++i)ListView_SetColumnWidth(app.list,i+1,app.device==5?0:ui::d(fixed[i]));
  LVCOLUMNW header{};header.mask=LVCF_TEXT;header.pszText=const_cast<wchar_t*>(app.device==5?L"Time and session event":L"Sensor");ListView_SetColumn(app.list,0,&header);
+ // Snap the viewport to complete sensor rows, including the native header.
+ RECT first{},bounds{};
+ if(ListView_GetItemRect(app.list,0,&first,LVIR_BOUNDS)&&first.bottom>first.top){
+  GetClientRect(app.list,&bounds);
+  const int excess=(bounds.bottom-first.top)%(first.bottom-first.top);
+  if(excess>0&&ListView_GetCountPerPage(app.list)>0){
+   GetWindowRect(app.list,&bounds);
+   SetWindowPos(app.list,nullptr,0,0,bounds.right-bounds.left,bounds.bottom-bounds.top-excess,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+  }
+ }
+ refreshChips();
  ui::laidOut(app.window);
 }
 HWND makeList(HWND w){
@@ -623,6 +705,8 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
  switch(m){
  case WM_CREATE:{app.window=w;SetPropW(w,L"WaymarkCanvas",(HANDLE)1);ui::init(w);ui::surface(w);ui::symbolSize(ui::brandControl,28);
   app.heading=ui::canvasText(w,L"WaySense",idHeading,ui::section);app.subtitle=ui::canvasText(w,Subtitle,idSubtitle,nullptr,SS_CENTERIMAGE|SS_ENDELLIPSIS);ui::secondary(app.subtitle);
+  app.graphMenu=ui::button(w,L"Graph",idPreset);
+  if(!app.preview)app.preset=savedPreset(portable_settings::read(waymark_local::settingsFile(),L"WaySense",L"Graph").value_or(L""));
   app.reset=ui::button(w,L"Reset",idReset);app.pause=ui::button(w,L"Pause",idPause,true);
   for(auto [slot,id]:{std::pair<HWND*,int>{&app.summary,idSummary},{&app.banner,idBanner}})*slot=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,w,(HMENU)(INT_PTR)id,nullptr,nullptr);
   app.pawn=ui::button(w,L"Install PawnIO…",idPawn);ShowWindow(app.pawn,SW_HIDE);
@@ -630,7 +714,10 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   app.timeline=CreateWindowExW(0,L"STATIC",L"Session timeline",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW|SS_NOTIFY,0,0,1,1,w,(HMENU)(INT_PTR)idTimeline,nullptr,nullptr);
   SetWindowSubclass(app.timeline,timelineProc,1,0);
   for(std::size_t i=0;i<app.chips.size();++i){app.chips[i]=ui::button(w,L"",idChip+static_cast<int>(i));ShowWindow(app.chips[i],SW_HIDE);}
-  app.coreClasses=coreClasses();
+#ifdef WAYSENSE_PREVIEW
+  if(!app.storagePreview)
+#endif
+   app.coreClasses=coreClasses();
   constexpr const wchar_t* labels[]={L"CPU",L"Graphics",L"Storage",L"Battery",L"System",L"Events"};
   for(std::size_t i=0;i<app.devices.size();++i)app.devices[i]=ui::button(w,labels[i],idDevice+static_cast<int>(i));
   if(app.reduced)ShowWindow(app.devices[1],SW_HIDE);
@@ -641,7 +728,11 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   for(const auto* interval:{L"1 s",L"5 s",L"15 s",L"60 s"})SendMessageW(app.logInterval,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(interval));
   SendMessageW(app.logInterval,CB_SETCURSEL,0,0);SendMessageW(app.logInterval,WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),FALSE);ui::dropdown(app.logInterval);
 #ifdef WAYSENSE_PREVIEW
-  if(app.csvPreview){
+  if(app.storagePreview){
+   app.preset=Preset::Storage;
+   for(int i=0;i<8;++i)storageSample(i);
+   setPaused(true);
+  }else if(app.csvPreview){
    SendMessageW(app.logInterval,CB_SETCURSEL,2,0);
    app.csvInterval=CsvIntervals[2];
    app.csvLines=8;
@@ -654,10 +745,10 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
    setPaused(true);
   }
 #endif
-  app.status=ui::text(w,L"",idStatus,ui::captionFont,SS_CENTERIMAGE|SS_ENDELLIPSIS);ui::secondary(app.status);
+  app.status=ui::text(w,L"",idStatus,ui::captionFont,SS_LEFT|SS_NOPREFIX);ui::secondary(app.status);
   app.pawnFolder=findPawnFolder();app.wantPawn=!app.preview&&(!app.reduced||pawnio::shipped(app.pawnFolder))&&pawnio::present();app.since=GetTickCount64();
 #ifdef WAYSENSE_PREVIEW
-  if(!app.csvPreview)
+  if(!app.csvPreview&&!app.storagePreview)
 #endif
    app.worker=std::thread(work,w);
   SetTimer(w,1,1000,nullptr);layout();refresh();return 0;}
@@ -685,10 +776,11 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
  case WM_COMMAND:{
   const int id=LOWORD(a);
   if(HIWORD(a)!=BN_CLICKED)return 0;
+  if(id==idPreset){graphChoices();return 0;}
   if(app.reduced&&id==idDevice+1)return 0;
   if(id>=idChip&&id<idChip+static_cast<int>(app.chips.size())){
    const auto i=static_cast<std::size_t>(id-idChip);
-   if(i<app.picked.size()){app.picked.erase(app.picked.begin()+static_cast<std::ptrdiff_t>(i));app.timelineX=-1;refresh();if(!app.picked.empty())SetFocus(app.chips[0]);else SetFocus(app.list);}
+   if(i<app.picked.size()){app.preset=Preset::Custom;app.picked.erase(app.picked.begin()+static_cast<std::ptrdiff_t>(i));app.timelineX=-1;refresh();if(!app.picked.empty())SetFocus(app.chips[0]);else SetFocus(app.list);}
    return 0;
   }
   if(id>=idDevice&&id<idDevice+static_cast<int>(app.devices.size())){
@@ -725,6 +817,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int){
  ui::awareness();INITCOMMONCONTROLSEX common{sizeof(common),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&common);
 #ifdef WAYSENSE_PREVIEW
  app.preview=true;
+ app.storagePreview=wcsstr(GetCommandLineW(),L"--fixture-storage")!=nullptr;
+ if(app.storagePreview)app.device=2;
  app.csvPreview=wcsstr(GetCommandLineW(),L"--preview-csv")!=nullptr;
  app.threeSeries=wcsstr(GetCommandLineW(),L"--three-series")!=nullptr; /* captures: the timeline starts with three series */
  app.pinHover=wcsstr(GetCommandLineW(),L"--pin-hover")!=nullptr; /* captures: the timeline's hover sits at 60% */
