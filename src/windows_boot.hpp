@@ -40,15 +40,25 @@ inline bool RecoveryReadDiskIdentity(HANDLE h,DWORD number,Recovery::DiskIdentit
   if(!ok||got<FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR,RawDeviceProperties))return false;
   const auto* descriptor=reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(storage);
   const auto offset=descriptor->SerialNumberOffset;
-  if(!offset||offset>=got)return false;
-  const auto* serial=reinterpret_cast<const char*>(storage+offset);
-  const auto size=strnlen_s(serial,got-offset);
-  if(!size||size==got-offset)return false;
-  std::string serialValue(serial,size);
-  const auto begin=serialValue.find_first_not_of(' ');
-  if(begin==serialValue.npos)return false;
-  serialValue=serialValue.substr(begin,serialValue.find_last_not_of(' ')-begin+1);
-  identity={number,static_cast<unsigned long long>(geometry.DiskSize.QuadPart),std::move(serialValue)};
+  std::string serialValue;
+  if(offset&&offset<got){
+   const auto* serial=reinterpret_cast<const char*>(storage+offset);
+   const auto size=strnlen_s(serial,got-offset);
+   if(size==got-offset)return false;
+   serialValue.assign(serial,size);
+   const auto begin=serialValue.find_first_not_of(' ');
+   serialValue=begin==serialValue.npos?std::string():serialValue.substr(begin,serialValue.find_last_not_of(' ')-begin+1);
+  }
+  unsigned long signature=0;
+  if(serialValue.empty()){ // no serial: pin the disk by its MBR signature, or refuse
+   std::vector<BYTE> bytes(65536);
+   if(!DeviceIoControl(h,IOCTL_DISK_GET_DRIVE_LAYOUT_EX,nullptr,0,bytes.data(),DWORD(bytes.size()),&got,nullptr)||
+      got<FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX,PartitionEntry))return false;
+   const auto& layout=*reinterpret_cast<const DRIVE_LAYOUT_INFORMATION_EX*>(bytes.data());
+   if(layout.PartitionStyle!=PARTITION_STYLE_MBR||!layout.Mbr.Signature)return false;
+   signature=layout.Mbr.Signature;
+  }
+  identity={number,static_cast<unsigned long long>(geometry.DiskSize.QuadPart),std::move(serialValue),signature};
   return true;
 }
 struct RecoveryBootCodeTarget {

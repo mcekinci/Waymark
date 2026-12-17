@@ -16,9 +16,13 @@ struct DiskIdentity {
  unsigned long number=0;
  unsigned long long bytes=0;
  std::string serial;
+ unsigned long signature=0; // MBR disk signature, read only when the disk reports no serial number
+ // A disk with no serial (Hyper-V, many USB and SD adapters) is pinned by its MBR signature instead; both reads must agree.
  bool matches(const DiskIdentity& other)const{
-  return bytes&&other.bytes==bytes&&!serial.empty()&&other.serial==serial&&other.number==number;
+  return bytes&&other.bytes==bytes&&other.number==number&&
+   (serial.empty()?other.serial.empty()&&signature&&other.signature==signature:other.serial==serial);
  }
+ std::wstring note()const{return serial.empty()?L"\r\nThis disk reports no serial number, so it is matched by its disk number, size and MBR signature ("+std::to_wstring(signature)+L").":L"";}
 };
 struct BootCodeIdentity {
  std::wstring volume;
@@ -133,7 +137,7 @@ inline bool BuildBootCode(FileSystem& fs,const std::wstring& rawTarget,const std
  out.arguments={L"/nt60",bootRoot.substr(0,2),L"/mbr"};out.facts=L"Boot code: the MBR code of the disk holding "+bootRoot.substr(0,2)+L" and that partition's boot sector are rewritten for the Windows boot manager. Partitions are not changed.";
  out.facts+=L"\r\nReviewed volume: "+out.bootCode.volume+L", disk "+std::to_wstring(out.bootCode.disk.number)+
   L", MBR signature "+std::to_wstring(out.bootCode.signature)+L", partition "+std::to_wstring(out.bootCode.partition)+
-  L", offset "+std::to_wstring(out.bootCode.offset)+L", length "+std::to_wstring(out.bootCode.length)+L".";
+  L", offset "+std::to_wstring(out.bootCode.offset)+L", length "+std::to_wstring(out.bootCode.length)+L"."+out.bootCode.disk.note();
  return true;}
 template<class Read> inline bool RecheckBootCode(const BootCodeIdentity& reviewed,Read read,std::wstring& error){
  BootCodeIdentity observed;
@@ -153,6 +157,7 @@ inline bool BuildMbr2Gpt(FileSystem& fs,const std::wstring& rawTarget,const std:
  if(out.disk.number!=disk||!out.disk.matches(out.disk)){error=L"The physical disk identity could not be verified.";return false;}
  out.arguments={convert?L"/convert":L"/validate",L"/disk:"+std::to_wstring(disk)};
  out.facts=convert?L"MBR to GPT: disk "+std::to_wstring(disk)+L" is checked by MBR2GPT, then its partition table is converted in place and an EFI System Partition is made. Files are not touched. Afterwards switch the PC's firmware to UEFI, or this Windows will not start.":L"MBR to GPT check: MBR2GPT only checks whether disk "+std::to_wstring(disk)+L" can be converted. Nothing is changed.";
+ out.facts+=out.disk.note();
  return true;}
 inline bool RecheckMbr2Gpt(FileSystem& fs,const std::wstring& windows,const Command& reviewed,std::wstring& error){
  DiskIdentity current;

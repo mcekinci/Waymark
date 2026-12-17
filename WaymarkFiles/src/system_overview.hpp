@@ -6,6 +6,7 @@ bool TestNativeSystemOverview();
 bool TestWebcamDetection();
 bool TestProductionReport();
 bool RouteSystemOverviewMessage(MSG& message);
+bool SystemOverviewOpen();
 #else
 inline bool RouteSystemOverviewMessage(MSG&) { return false; }
 #endif

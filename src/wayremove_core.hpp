@@ -19,7 +19,9 @@ struct Program {
     std::wstring key, productCode, parentKey, releaseType;
     std::uint32_t sizeKB = 0;
     bool systemComponent = false, minorUpgrade = false, windowsInstaller = false;
+    bool locationGuessed = false; // no InstallLocation: the folder was found from the icon or uninstaller path
     bool store = false; // a Store app of this account: removed with Remove-AppxPackage, no leftover scan
+    bool uninstallerMissing = false; // its uninstaller file and install folder are both gone
     Source source = Source::HKCU;
 };
 
@@ -28,6 +30,7 @@ struct Command {
     bool msi = false;
     bool perUser = false;
     bool store = false;
+    bool hidden = false; // started without a console window (the restore point helper)
 };
 
 struct Candidate {
@@ -188,11 +191,12 @@ inline bool sameProduct(const Program& a, const Program& b) {
            lower(trim(a.uninstall)) == lower(trim(b.uninstall));
 }
 
-inline std::vector<Program> visiblePrograms(std::vector<Program> inventory, bool showSystem) {
+// The User apps view shows normal entries; the System apps view only system components, updates and child entries.
+inline std::vector<Program> visiblePrograms(std::vector<Program> inventory, bool systemApps) {
     std::stable_sort(inventory.begin(), inventory.end(), [](const Program& a, const Program& b) { return a.source < b.source; });
     std::vector<Program> result;
     for (auto& program : inventory) {
-        if (trim(program.name).empty() || (!showSystem && hidden(program))) continue;
+        if (trim(program.name).empty() || hidden(program) != systemApps) continue;
         if (std::none_of(result.begin(), result.end(), [&](const Program& existing) { return sameProduct(existing, program); }))
             result.push_back(std::move(program));
     }
@@ -259,6 +263,228 @@ inline Command parseCommand(const std::wstring& raw, const std::wstring& fallbac
     }
     if (!productGuid(code) || (productGuid(fallbackCode) && lower(fallbackCode) != lower(code))) return {};
     return {L"msiexec.exe", L"/X " + code + (remainder.empty() ? L"" : L" " + remainder), true};
+}
+
+// Windows Installer removes any MSI product without prompts, even when its entry lists no quiet command.
+inline Command quietMsi(Command cmd) {
+    if (!cmd.msi) return {};
+    const auto args = L" " + lower(cmd.arguments);
+    if (args.find(L" /q") == std::wstring::npos && args.find(L" /passive") == std::wstring::npos) cmd.arguments += L" /qn";
+    return cmd;
+}
+
+// Often-unwanted software, as PC Decrapifier lists it: only a hint, nothing is ticked without the technician.
+// Drivers, makers' support tools and anything hidden in the System apps view are never suggested.
+inline std::wstring unwantedReason(const Program& program) {
+    if (hidden(program)) return {};
+    struct Rule { bool store, prefix; const wchar_t* text; const wchar_t* reason; };
+    static constexpr Rule rules[] = {
+        {false, true, L"mcafee", L"Often preinstalled as an antivirus trial"},
+        {false, true, L"norton ", L"Often preinstalled as an antivirus trial"},
+        {false, false, L"wildtangent", L"Preinstalled games"},
+        {false, false, L"toolbar", L"Browser toolbar"},
+        {false, false, L"booking.com", L"Preinstalled travel promotion"},
+        {false, true, L"dropbox promotion", L"Preinstalled promotion"},
+        {false, true, L"amazon assistant", L"Shopping add-on"},
+        {false, true, L"web companion", L"Often bundled with other downloads"},
+        {false, true, L"reimage", L"Often bundled with other downloads"},
+        {false, true, L"restoro", L"Often bundled with other downloads"},
+        {false, true, L"bytefence", L"Often bundled with other downloads"},
+        {false, true, L"segurazo", L"Often bundled with other downloads"},
+        {false, true, L"pc accelerate", L"Often bundled with other downloads"},
+        {false, true, L"advanced systemcare", L"Often bundled with other downloads"},
+        {false, true, L"driver booster", L"Often bundled with other downloads"},
+        {false, true, L"wajam", L"Often bundled with other downloads"},
+        {true, true, L"king.com.", L"Preinstalled game"},
+        {true, true, L"a278ab0d.", L"Preinstalled game"},
+        {true, false, L"microsoft.microsoftsolitairecollection", L"Preinstalled game"},
+        {true, true, L"disney.", L"Preinstalled streaming app"},
+        {true, false, L"amazonvideo.primevideo", L"Preinstalled streaming app"},
+        {true, false, L"bytedancepte.ltd.tiktok", L"Preinstalled social app"},
+        {true, false, L"facebook.facebook", L"Preinstalled social app"},
+        {true, false, L"facebook.instagram", L"Preinstalled social app"},
+        {true, true, L"pricelinepartnernetwork.", L"Preinstalled travel promotion"},
+        {true, false, L"5a894077.mcafeesecurity", L"Often preinstalled as an antivirus trial"},
+        {true, false, L"adobesystemsincorporated.adobephotoshopexpress", L"Preinstalled photo app trial"},
+        {true, false, L"microsoft.skypeapp", L"Skype closed in May 2025"},
+        {true, false, L"microsoft.mixedreality.portal", L"Needs a mixed reality headset"},
+    };
+    // Store entries match on the package name ("Store\\name_version_..."), desktop entries on the display name.
+    auto text = lower(trim(program.name));
+    if (program.store) {
+        const auto key = lower(program.key);
+        if (key.compare(0, 6, L"store\\") != 0) return {};
+        text = key.substr(6, key.find(L'_') == std::wstring::npos ? std::wstring::npos : key.find(L'_') - 6);
+    }
+    for (const auto& rule : rules) {
+        if (rule.store != program.store) continue;
+        const std::wstring_view needle(rule.text);
+        const bool hit = rule.prefix ? text.compare(0, needle.size(), needle) == 0
+                       : program.store ? text == needle : text.find(needle) != std::wstring::npos;
+        if (!hit) continue;
+        // "Norton" alone could be anyone's product; only Norton's own publishers count.
+        if (std::wstring_view(rule.text) == L"norton ") {
+            const auto publisher = lower(program.publisher);
+            if (publisher.find(L"norton") == std::wstring::npos && publisher.find(L"gen digital") == std::wstring::npos &&
+                publisher.find(L"symantec") == std::wstring::npos) continue;
+        }
+        return rule.reason;
+    }
+    return {};
+}
+
+// One identity per entry across Programs and Store apps.
+inline std::wstring entryId(const Program& program) {
+    return std::to_wstring(static_cast<int>(program.source)) + L"|" + program.key;
+}
+
+// Days since 1970-01-01 for "YYYYMMDD", or -1.
+inline int civilDay(const std::wstring& date) {
+    if (date.size() != 8 || date.find_first_not_of(L"0123456789") != std::wstring::npos) return -1;
+    int y = std::stoi(date.substr(0, 4));
+    const unsigned m = static_cast<unsigned>(std::stoi(date.substr(4, 2))), d = static_cast<unsigned>(std::stoi(date.substr(6, 2)));
+    if (y < 1980 || m < 1 || m > 12 || d < 1 || d > 31) return -1;
+    y -= m <= 2;
+    const int era = y / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    return era * 146097 + static_cast<int>(yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468;
+}
+
+// UserAssist stores program paths in ROT13.
+inline std::wstring rot13(std::wstring text) {
+    for (auto& c : text) {
+        if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(L'a' + (c - L'a' + 13) % 26);
+        else if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(L'A' + (c - L'A' + 13) % 26);
+    }
+    return text;
+}
+
+// "Microsoft 365 - fr-fr" -> "fr-fr"; empty when the name has no culture suffix.
+inline std::wstring officeLanguage(const std::wstring& name) {
+    const auto dash = name.rfind(L" - ");
+    if (dash == std::wstring::npos || lower(name).compare(0, 9, L"microsoft") != 0) return {};
+    const auto culture = lower(trim(name.substr(dash + 3)));
+    const auto hyphen = culture.find(L'-');
+    if (hyphen < 2 || hyphen > 3 || culture.size() - hyphen < 3 || culture.size() - hyphen > 5 ||
+        culture.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz-") != std::wstring::npos) return {};
+    return culture;
+}
+
+// What WayRemove found on this PC, read once per refresh; unknown values stay as they are here.
+struct Facts {
+    int today = -1, setupDay = -1;                       // days since 1970
+    std::vector<std::wstring> provisioned;               // lower package names Windows installs for every new account
+    bool openedKnown = false;                            // Windows keeps a run history for this account
+    std::vector<std::pair<std::wstring, int>> opened;    // lower program path or app id, day last opened
+    std::vector<std::pair<std::wstring, std::wstring>> antivirus; // lower product name, "turned off" / "expired" / "out of date"
+    std::vector<std::wstring> languages;                 // lower primary display languages, e.g. "en"
+};
+
+struct Signals {
+    bool antivirusOff = false, broken = false, cameWithPc = false, extraLanguage = false;
+    std::wstring antivirusState;
+    int openedDaysAgo = -2;    // -2 unknown, -1 never opened from Start or Explorer
+    int installedDaysAgo = -1; // -1 unknown
+};
+
+inline std::wstring storePackage(const Program& program) {
+    if (!program.store) return {};
+    const auto key = lower(program.key);
+    if (key.compare(0, 6, L"store\\") != 0) return {};
+    const auto underscore = key.find(L'_', 6);
+    return key.substr(6, underscore == std::wstring::npos ? std::wstring::npos : underscore - 6);
+}
+
+inline Signals signalsFor(const Program& program, const Facts& facts, const std::vector<Program>& inventory) {
+    Signals s;
+    s.broken = program.uninstallerMissing;
+    const auto package = storePackage(program);
+    const int installed = civilDay(program.installDate);
+    if (installed >= 0 && facts.today >= installed) s.installedDaysAgo = facts.today - installed;
+    s.cameWithPc = program.store ? std::find(facts.provisioned.begin(), facts.provisioned.end(), package) != facts.provisioned.end()
+                                 : installed >= 0 && facts.setupDay >= 0 && installed <= facts.setupDay + 1;
+    if (facts.openedKnown) {
+        const auto place = lower(program.location);
+        int last = -1;
+        for (const auto& [where, day] : facts.opened) {
+            const bool mine = program.store ? !package.empty() && where.compare(0, package.size() + 1, package + L"_") == 0
+                                            : !place.empty() && within(where, place);
+            if (mine) last = std::max(last, day);
+        }
+        if (program.store || !place.empty()) s.openedDaysAgo = last < 0 ? -1 : std::max(0, facts.today - last);
+    }
+    const auto name = lower(trim(program.name));
+    for (const auto& [product, state] : facts.antivirus) {
+        if (product.size() >= 4 && name.size() >= 4 &&
+            (name.find(product) != std::wstring::npos || product.find(name) != std::wstring::npos)) {
+            s.antivirusOff = true;
+            s.antivirusState = state;
+        }
+    }
+    // An Office language counts as extra only when another language of the same product matches the display language.
+    const auto matches = [&](const std::wstring& culture) {
+        const auto primary = culture.substr(0, culture.find(L'-'));
+        return std::find(facts.languages.begin(), facts.languages.end(), primary) != facts.languages.end();
+    };
+    if (const auto culture = officeLanguage(program.name); !culture.empty() && !matches(culture)) {
+        const auto base = lower(program.name.substr(0, program.name.rfind(L" - ")));
+        s.extraLanguage = std::any_of(inventory.begin(), inventory.end(), [&](const Program& other) {
+            const auto theirs = officeLanguage(other.name);
+            return !theirs.empty() && matches(theirs) && lower(other.name.substr(0, other.name.rfind(L" - "))) == base;
+        });
+    }
+    return s;
+}
+
+// Drivers, makers' tools, runtimes and background tools: they are rarely "opened", so they are never "worth a look".
+inline bool essential(const Program& program) {
+    const auto text = L" " + lower(program.name + L" " + program.publisher) + L" ";
+    if (program.store && text.find(L"microsoft") != std::wstring::npos) return true;
+    for (const wchar_t* word : {L"driver", L"chipset", L"firmware", L"bios", L"support", L"assist", L"update", L"service",
+            L"runtime", L"redistributable", L"framework", L"sdk", L".net", L"visual c++", L"audio", L"graphics", L"wireless",
+            L"wi-fi", L"bluetooth", L"network", L"touchpad", L" pen ", L"camera", L"intel", L"realtek", L"nvidia", L" amd ",
+            L"advanced micro devices", L"qualcomm", L"synaptics", L"elan", L"dolby", L"waves", L"killer", L"rivet", L"dell",
+            L" hp ", L"hewlett", L"lenovo", L"asus", L"acer", L" msi ", L"microsoft", L"windows", L"waymark", L"security",
+            L"antivirus", L"vpn", L"backup", L"sync", L"drive", L"printer", L"scanner"})
+        if (text.find(word) != std::wstring::npos) return true;
+    return false;
+}
+
+enum class Level { None, Look, Unwanted };
+struct Verdict {
+    Level level = Level::None;
+    std::wstring reason, context;
+    bool tickable = false; // Tick suggested takes it: strong and removable by Batch remove
+};
+
+inline Verdict judge(const Program& program, const Signals& s) {
+    Verdict v;
+    if (hidden(program)) return v;
+    const auto days = [](int n) { return n >= 60 ? std::to_wstring(n / 30) + L" months" : std::to_wstring(n) + (n == 1 ? L" day" : L" days"); };
+    if (s.cameWithPc) v.context = L"Came with the PC. ";
+    if (s.openedDaysAgo == -1) v.context += L"Never opened from Start or Explorer.";
+    else if (s.openedDaysAgo == 0) v.context += L"Last opened today.";
+    else if (s.openedDaysAgo > 0) v.context += L"Last opened " + days(s.openedDaysAgo) + L" ago.";
+    if (s.installedDaysAgo >= 0) v.context += (v.context.empty() || v.context.back() == L' ' ? L"" : L" ") +
+                                              std::wstring(L"Installed ") + days(s.installedDaysAgo) + L" ago.";
+    while (!v.context.empty() && v.context.back() == L' ') v.context.pop_back();
+
+    auto reason = unwantedReason(program);
+    if (reason.empty() && s.antivirusOff) reason = L"Antivirus " + s.antivirusState + L", as Windows Security reports";
+    if (!reason.empty()) { v.level = Level::Unwanted; v.reason = reason; v.tickable = true; return v; }
+    if (s.broken) { v.level = Level::Unwanted; v.reason = L"Broken entry: its uninstaller and folder are gone. Use Forced removal"; return v; }
+    if (essential(program) && !s.extraLanguage) return v;
+    // A bilingual owner may want a second Office language, so it is only worth a look.
+    // "Never opened" counts only for software that came with the PC: command-line tools and services are never
+    // started from Start or Explorer, so for software the owner installed only a real last-opened date counts.
+    const auto folded = lower(program.name + L" " + program.version);
+    if (s.extraLanguage) v.reason = L"Extra Office language the Windows display language does not use";
+    else if (folded.find(L"trial") != std::wstring::npos) v.reason = L"Trial version";
+    else if (s.openedDaysAgo == -1 && s.cameWithPc) v.reason = L"Came with the PC and never opened";
+    else if (s.openedDaysAgo >= 365) v.reason = L"Not opened for over a year";
+    if (!v.reason.empty()) v.level = Level::Look;
+    return v;
 }
 
 inline bool selectedProduct(const Program& program, const std::vector<Program>& targets) {
@@ -354,6 +580,28 @@ inline ProductPaths productPaths(const Program& program) {
     return paths;
 }
 
+// The nearest folder named exactly like the product above one of these files, kept below a Program Files root
+// (at most three levels up), for programs that record no InstallLocation.
+inline std::wstring guessedLocation(const Program& program, const std::vector<std::wstring>& files,
+                                    const std::vector<std::wstring>& programRoots) {
+    std::set<std::wstring> names;
+    for (const auto& name : productNameVariants(program))
+        if (name.size() >= 4 && !genericProductName(lower(name))) names.insert(lower(name));
+    for (const auto& file : files) {
+        const auto path = filePath(file);
+        for (const auto& entry : programRoots) {
+            const auto root = lower(filePath(entry));
+            if (path.empty() || root.empty() || !within(lower(path), root)) continue;
+            auto folder = path.substr(0, path.find_last_of(L'\\'));
+            for (int up = 0; up < 3 && folder.size() > root.size() + 1; ++up) {
+                if (names.count(lower(leaf(folder)))) return folder;
+                folder.resize(folder.find_last_of(L'\\'));
+            }
+        }
+    }
+    return {};
+}
+
 inline bool protectedSoftwarePath(const std::wstring& relative) {
     const auto split = relative.find(L'\\');
     const auto top = relative.substr(0, split);
@@ -440,8 +688,9 @@ inline std::vector<Match> matchLeftovers(const std::vector<Program>& targets, co
             if (item.kind == Kind::Folder) {
                 if (publishers.count(leaf(path)) != 0) continue;
                 if (path == location) {
-                    reason = L"Registered install folder for " + program.name;
-                    tick = true;
+                    reason = (program.locationGuessed ? L"Install folder (found from the program's own files) for " :
+                              L"Registered install folder for ") + program.name;
+                    tick = !program.locationGuessed;
                 } else {
                     for (const auto& root : foldedRoots) {
                         if (path == root || !within(path, root)) continue;
@@ -464,7 +713,8 @@ inline std::vector<Match> matchLeftovers(const std::vector<Program>& targets, co
                     reason = L"Exact product registry key name for " + program.name;
             } else if (!exe.empty() && !location.empty() && !protectedPath(location, roots) &&
                        exe != location && within(exe, location) && !shared(exe, false)) {
-                reason = L"Points inside the registered install folder for " + program.name;
+                reason = (program.locationGuessed ? L"Points inside the install folder for " :
+                          L"Points inside the registered install folder for ") + program.name;
                 // Startup entries and shortcuts into the program's own folder are dead once it is gone; services,
                 // tasks and file associations stay for the technician to tick.
                 tick = item.kind == Kind::Startup || item.kind == Kind::Shortcut;

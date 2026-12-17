@@ -96,18 +96,61 @@ struct HiveCopy {
  explicit HiveCopy(const std::wstring& hive,DWORD access=KEY_READ,const std::wstring& parent={},bool requireClean=false){
   prepare(parent);
   if(error)return;
-  error=copyHive(hive,copy,requireClean||(access&KEY_SET_VALUE)!=0);if(error)return;
+  const bool clean=requireClean||(access&KEY_SET_VALUE)!=0;
+  error=copyHive(hive,copy,clean);if(error)return;
+  if(!clean)copyLogs(hive);
   load(access);
  }
+ std::wstring mounted; // the HKLM name the copy is loaded under, if any
+ static void privilege(const wchar_t* name){
+  HANDLE token=nullptr;if(!OpenProcessToken(GetCurrentProcess(),TOKEN_ADJUST_PRIVILEGES|TOKEN_QUERY,&token))return;
+  TOKEN_PRIVILEGES p{};p.PrivilegeCount=1;p.Privileges[0].Attributes=SE_PRIVILEGE_ENABLED;
+  if(LookupPrivilegeValueW(nullptr,name,&p.Privileges[0].Luid))AdjustTokenPrivileges(token,FALSE,&p,0,nullptr,nullptr);CloseHandle(token);
+ }
+ // A hive not closed cleanly (crash, power loss) keeps its newest changes only in .LOG1/.LOG2; read-only copies take
+ // them along. Best effort: a missing log leaves the copy as the hive file has it.
+ void copyLogs(const std::wstring& hive){
+  for(auto suffix:{L".LOG1",L".LOG2"}){
+   FileHandle input{CreateFileW((hive+suffix).c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr)};
+   BY_HANDLE_FILE_INFORMATION info{};
+   if(!fileVersion(input.handle,info))continue;
+   bool failed=false;
+   {
+    FileHandle output{CreateFileW((copy+suffix).c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr)};
+    if(output.handle==INVALID_HANDLE_VALUE)continue;
+    failed=copyContents(input.handle,output.handle,false)!=ERROR_SUCCESS;
+   }
+   if(failed)DeleteFileW((copy+suffix).c_str());
+  }
+ }
+ // Windows replays those logs only when it loads a hive under HKLM, never as an application hive (both checked in
+ // Waymark PE on a real dirty SOFTWARE hive: 0 against 1009). Elevated, the copy is loaded under HKLM; otherwise, or if
+ // that fails, as an application hive.
  void load(DWORD access){
+  if(!directory.empty()){
+   privilege(L"SeBackupPrivilege");privilege(L"SeRestorePrivilege");
+   const auto name=directory.substr(directory.rfind(L'\\')+1);
+   if(RegLoadKeyW(HKEY_LOCAL_MACHINE,name.c_str(),copy.c_str())==ERROR_SUCCESS){
+    mounted=name;error=RegOpenKeyExW(HKEY_LOCAL_MACHINE,name.c_str(),0,access,&key);
+    if(error){key=nullptr;unload();}
+    return;
+   }
+  }
   error=RegLoadAppKeyW(copy.c_str(),&key,access,REG_PROCESS_APPKEY,0);
   if(error)key=nullptr;
+ }
+ // Closes the key and, for an HKLM load, unloads the hive so its file is complete and free.
+ DWORD unload(){
+  DWORD result=key?DWORD(RegCloseKey(key)):ERROR_SUCCESS;key=nullptr;
+  if(!mounted.empty()){const DWORD unloaded=DWORD(RegUnLoadKeyW(HKEY_LOCAL_MACHINE,mounted.c_str()));if(unloaded)return unloaded;mounted.clear();}
+  return result;
  }
  bool close(){
   if(key){RegCloseKey(key);key=nullptr;}
   if(directory.empty())return true;
   // The hive may stay locked briefly after its last handle closes.
   for(unsigned attempt=0;attempt<20;++attempt){
+   if(!mounted.empty()&&unload()){Sleep(25);continue;}
    for(auto suffix:{L"",L".LOG",L".LOG1",L".LOG2"})DeleteFileW((copy+suffix).c_str());
    if(RemoveDirectoryW(directory.c_str())){directory.clear();return true;}
    Sleep(25);

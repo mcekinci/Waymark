@@ -1,6 +1,7 @@
 #include "controller.hpp"
 #include <cassert>
 #include <iostream>
+#include <chrono>
 #include <thread>
 using namespace processes_ui;
 using sections::Group;
@@ -18,7 +19,7 @@ static Sample machine(){
   entry(50,L"updater.exe",L"C:\\Profiles\\Technician\\AppData\\Local\\updater.exe",40)};
  return s;
 }
-static void drain(Controller& c){for(unsigned i=0;c.busy()&&i<10000;++i){c.poll();std::this_thread::yield();}assert(!c.busy());}
+static void drain(Controller& c){const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(c.busy()&&std::chrono::steady_clock::now()<end){c.poll();std::this_thread::sleep_for(std::chrono::milliseconds(1));}assert(!c.busy());} // a time limit, not a yield count: the release builds run alongside
 static DWORD pid(const Controller& c,std::size_t n){const auto* d=c.row(n);return d?d->entry.pid:0;}
 static std::optional<std::size_t> header(const Controller& c,Group g){for(std::size_t n=0;n<c.lines();++n)if(const auto* l=c.line(n);l&&!l->d&&l->group==static_cast<int>(g))return n;return {};}
 int main(){

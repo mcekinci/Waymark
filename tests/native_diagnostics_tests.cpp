@@ -106,6 +106,16 @@ int main(){
  DWORD wrote=0;constexpr char malformed[]="Waymark synthetic invalid hive";
  assert(file!=INVALID_HANDLE_VALUE&&WriteFile(file,malformed,sizeof(malformed),&wrote,nullptr)&&wrote==sizeof(malformed));
  CloseHandle(file);
+ const std::wstring log=std::wstring(input)+L".LOG1";constexpr char logBytes[]="Waymark synthetic hive log";
+ file=CreateFileW(log.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+ assert(file!=INVALID_HANDLE_VALUE&&WriteFile(file,logBytes,sizeof(logBytes),&wrote,nullptr)&&wrote==sizeof(logBytes));CloseHandle(file);
+ { // a read-only copy takes the hive's logs along (Windows replays them on load); a copy for editing does not
+  offline_windows::HiveCopy reading(input),editing(input,KEY_READ|KEY_WRITE);
+  char copied[sizeof(logBytes)]{};file=CreateFileW((reading.copy+L".LOG1").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+  assert(file!=INVALID_HANDLE_VALUE&&ReadFile(file,copied,sizeof(copied),&wrote,nullptr)&&wrote==sizeof(copied)&&!memcmp(copied,logBytes,sizeof(copied)));CloseHandle(file);
+  assert(editing.copy.empty()||GetFileAttributesW((editing.copy+L".LOG1").c_str())==INVALID_FILE_ATTRIBUTES);
+ }
+ assert(DeleteFileW(log.c_str()));
  {
   offline_windows::HiveCopy fixture(input);
   assert(!fixture.key&&fixture.error!=ERROR_SUCCESS&&!fixture.directory.empty());

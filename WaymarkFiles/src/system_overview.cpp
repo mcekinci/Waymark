@@ -374,6 +374,7 @@ void ShowSystemOverview(HINSTANCE image,HWND owner){
  RECT work={};SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);int width=S(780),height=S(720);if(height>work.bottom-work.top-S(40))height=work.bottom-work.top-S(40);
  HWND h=CreateWindowW(cls.lpszClassName,L"Waymark - System Overview",WS_OVERLAPPEDWINDOW,work.left+S(40),work.top+S(20),width,height,owner,nullptr,image,nullptr);if(h)ShowWindow(h,SW_SHOWNORMAL);
 }
+bool SystemOverviewOpen(){return window!=nullptr;}
 bool RouteSystemOverviewMessage(MSG& message){
  if(!window || GetAncestor(message.hwnd,GA_ROOT)!=window)return false;
  if(message.message==WM_KEYDOWN && message.wParam==VK_F5){SendMessageW(window,WM_COMMAND,1,0);return true;}

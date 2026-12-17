@@ -1,10 +1,11 @@
 #include "controller.hpp"
 #include <cassert>
 #include <iostream>
+#include <chrono>
 #include <thread>
 using namespace processes_ui;
 static Sample frame(unsigned n,std::uint64_t creation=100){Sample s;s.nowMs=n*1000;s.topology=1;s.processors=4;s.wholeMachine=true;s.frame.state=process_provider::State::Known;s.frame.enumerationComplete=s.frame.identitiesComplete=true;process_provider::Entry e;e.pid=42;e.snapshotName=L"Synthetic.exe";e.identity={Knowledge::Known,Identity{42,creation},0};e.times={Knowledge::Known,process_provider::Times{n*10000000ull,0,n*10000000ull},0};e.memory={Knowledge::Known,process_provider::Memory{4096},0};s.frame.rows.push_back(e);return s;}
-static void drain(Controller& c){for(unsigned i=0;c.busy()&&i<10000;++i){c.poll();std::this_thread::yield();}assert(!c.busy());}
+static void drain(Controller& c){const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(c.busy()&&std::chrono::steady_clock::now()<end){c.poll();std::this_thread::sleep_for(std::chrono::milliseconds(1));}assert(!c.busy());} // a time limit, not a yield count: the release builds run alongside
 int main(){
  {Controller c;assert(!c.refresh()&&!c.canEnd()&&c.count()==0);}
  unsigned calls=0;Sample current=frame(1);Hooks hooks;hooks.sample=[&](const auto&){++calls;return current;};hooks.confirmClose=[](const auto&){return true;};

@@ -31,6 +31,39 @@ inline std::wstring statusLetters(unsigned flags){
  }
  return result;
 }
+// The Crash history panel: the selected program first when it crashed, then the most often (at most 15 lines).
+inline std::wstring crashHistoryText(const std::map<std::wstring,extras::Crashes>& crashes,const std::wstring& selected){
+ std::vector<std::pair<int,std::wstring>> order;for(const auto& [program,c]:crashes)order.push_back({c.crashes+c.hangs,program});
+ std::stable_sort(order.begin(),order.end(),[&](const auto& a,const auto& b){const bool x=a.second==selected,y=b.second==selected;return x!=y?x:a.first>b.first;});
+ std::wstring out;std::size_t shown=0;
+ for(const auto& [total,program]:order){
+  if(shown++==15){out+=L"And "+std::to_wstring(order.size()-15)+L" more programs. Save report lists them all.\n";break;}
+  const auto& c=crashes.at(program);out+=program+L": "+verdicts::crashSummary(c.crashes,c.module,c.hangs)+L"\n";
+ }
+ return out;
+}
+// The Status column's legend: each letter as the same chip the list draws, with its meaning when the row is wide enough.
+// Returns true when the meanings were drawn.
+inline bool statusLegend(HDC dc,RECT area,bool focus){
+ HBRUSH back=CreateSolidBrush(ui::white);FillRect(dc,&area,back);DeleteObject(back);
+ struct Item{const wchar_t* letter;const wchar_t* meaning;int level;};
+ constexpr Item items[]={{L"U",L"Unsigned",2},{L"S",L"Suspended",1},{L"O",L"Out of date",2},{L"A",L"Needs attention",3},{L"E",L"Exited",0}};
+ const auto old=SelectObject(dc,ui::captionFont);
+ const auto measure=[&](const wchar_t* s){SIZE z{};GetTextExtentPoint32W(dc,s,int(wcslen(s)),&z);return int(z.cx);};
+ const int gap=ui::d(5),space=ui::d(14);int full=0;
+ for(const auto& i:items)full+=measure(i.letter)+ui::d(22)+gap+measure(i.meaning)+space;
+ const bool labels=full-space<=area.right-area.left;
+ int x=area.left;SetBkMode(dc,TRANSPARENT);
+ for(const auto& i:items){
+  const RECT chip=ui::chip(dc,RECT{x,area.top,area.right,area.bottom},i.letter,i.level,true);
+  x=chip.right+(labels?gap:ui::d(4));if(!labels)continue;
+  SelectObject(dc,ui::captionFont);SetTextColor(dc,ui::highContrast?GetSysColor(COLOR_WINDOWTEXT):ui::muted);
+  RECT t{x,area.top,area.right,area.bottom};DrawTextW(dc,i.meaning,-1,&t,DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_NOPREFIX);
+  x+=measure(i.meaning)+space;
+ }
+ if(focus){RECT f{area.left,area.top,(std::min)(LONG(x),area.right),area.bottom};DrawFocusRect(dc,&f);}
+ SelectObject(dc,old);return labels;
+}
 inline std::wstring statusKey(unsigned flags){
  constexpr const wchar_t* meanings[]={L"S · Suspended",L"U · Unsigned",L"A · Needs attention",L"O · Out of date",L"E · Exited"};
  std::wstring result;
@@ -57,13 +90,13 @@ class Window {
  std::wstring wayLate_;
  HWND cellTip_=nullptr;std::wstring tipText_;
  std::map<Identity,Trace> traces_;std::deque<std::uint64_t> pcAt_,pcNetAt_;std::deque<float> pcCpu_,pcMemory_,pcIo_,pcNet_,pcGpu_;bool gpuRead_=false;int tab_=0;std::vector<std::wstring> actions_;std::wstring message_;ULONGLONG messageUntil_=0;
- std::thread worker_;std::mutex lock_;std::condition_variable wake_;bool stop_=false;extras::Reading reading_;std::map<std::wstring,verdicts::Trust> trusts_;std::vector<std::wstring> pending_;std::set<std::wstring> asked_;std::uint64_t lastSample_=0;double largestIo_=1.0;
+ std::thread worker_;std::mutex lock_;std::condition_variable wake_;bool stop_=false,readingArrived_=false;extras::Reading reading_;std::map<std::wstring,verdicts::Trust> trusts_;std::vector<std::wstring> pending_;std::set<std::wstring> asked_;std::uint64_t lastSample_=0;double largestIo_=1.0;
  // Programs (by lower-case path) running at the last sample, and when each started while none of it was running (last 10 minutes).
  std::set<std::wstring> alive_;std::map<std::wstring,std::deque<std::uint64_t>> starts_;const unsigned cores_=std::thread::hardware_concurrency();
  // The whole PC over the last few minutes for memory and disk pressure, and what it found (with the programs named).
  verdicts::Pc pc_;std::vector<verdicts::PcFinding> pcFindings_;bool pressureRead_=false;
  // The Application log's crash history by program file name, for the findings and the report.
- bool crashesRead_=false;std::map<std::wstring,extras::Crashes> crashes_;
+ bool crashesRead_=false,extrasArrived_=false;std::map<std::wstring,extras::Crashes> crashes_;
  // What the sections of All processes are built from: processes with a visible window, and the services each process hosts.
  std::set<DWORD> windowed_;std::map<DWORD,std::wstring> services_;
  static constexpr int Base=200;static constexpr UINT Timer=1;
@@ -147,7 +180,7 @@ class Window {
     try{trust=environment_.trust(p);}catch(...){}
     done.emplace_back(verdicts::lower(p),std::move(trust));
    }
-   guard.lock();if(fresh)reading_=std::move(reading);for(auto& d:done)trusts_[d.first]=d.second;wake_.wait_for(guard,std::chrono::milliseconds(1000),[&]{return stop_||!pending_.empty();});}
+   guard.lock();if(fresh){reading_=std::move(reading);readingArrived_=true;}for(auto& d:done)trusts_[d.first]=d.second;wake_.wait_for(guard,std::chrono::milliseconds(1000),[&]{return stop_||!pending_.empty();});}
  }
  bool stopping(){std::lock_guard<std::mutex> guard(lock_);return stop_;}
  void signalStop(){{std::lock_guard<std::mutex> guard(lock_);stop_=true;}wake_.notify_all();} // later signature lookups do not start; the one in progress finishes
@@ -161,7 +194,7 @@ class Window {
   {std::set<std::wstring> alive;controller_->eachRow([&](const Display& d){if(!d.exited&&!d.stale&&d.entry.image.state==Knowledge::Known&&d.entry.image.value&&!d.entry.image.value->empty())alive.insert(verdicts::lower(*d.entry.image.value));});
    if(contiguous)for(const auto& p:alive)if(!alive_.count(p)&&p.find(L":\\windows\\")==std::wstring::npos)starts_[p].push_back(now);
    for(auto i=starts_.begin();i!=starts_.end();){while(!i->second.empty()&&now-i->second.front()>10*verdicts::Minute)i->second.pop_front();if(i->second.empty())i=starts_.erase(i);else ++i;}alive_.swap(alive);}
-  extras::Reading reading;std::map<std::wstring,verdicts::Trust> trusts;{std::lock_guard<std::mutex> guard(lock_);reading=reading_;trusts=trusts_;}gpuRead_=reading.gpuRead;bool asked=false;
+  extras::Reading reading;std::map<std::wstring,verdicts::Trust> trusts;{std::lock_guard<std::mutex> guard(lock_);reading=reading_;trusts=trusts_;extrasArrived_=readingArrived_;}gpuRead_=reading.gpuRead;bool asked=false;
   if(reading.windowsRead){windowed_.clear();for(const auto& pair:reading.windows)windowed_.insert(pair.first);}if(reading.servicesRead)services_=reading.services;
  
   kernel_.name=L"System";kernel_.findings.clear();
@@ -299,9 +332,9 @@ class Window {
  }
  void layout(){
   RECT r{};GetClientRect(window_,&r);const int dpi=static_cast<int>(ui::dpi);
-  const auto width=[&](const wchar_t* caption){return MulDiv(ui::textPx(window_,ui::captionFont,caption),96,dpi)+14;};
+  const auto width=[&](const wchar_t* caption){return MulDiv(ui::textPx(window_,ui::body,caption),96,dpi)+24;};
   const auto s=surface(MulDiv(r.right,96,dpi),MulDiv(r.bottom,96,dpi),
-   width(wayLate_.empty()&&!environment_.preview?L"WayLate unavailable":L"Measure latency"),width(L"Crash history"),width(L"Status key"));
+   width(wayLate_.empty()&&!environment_.preview?L"WayLate unavailable":L"Measure latency"),width(L"Crash history"));
   for(int i=0;i<ControlCount;++i){const auto& b=s.boxes[static_cast<std::size_t>(i)];ShowWindow(controls_[i],b.shown?SW_SHOWNA:SW_HIDE);
    if(b.shown||i==Details)ui::place(controls_[i],b.x,b.y,b.w,i==RateCombo||i==PaneCombo||i==FindScope?240:b.h);}
   const auto& identity=s.boxes[Selected];
@@ -383,15 +416,10 @@ class Window {
   child(Notice,L"STATIC",L"Attention",SS_OWNERDRAW);button(ShowAttention,L"Show");
   wayLate_=environment_.preview?std::wstring{}:home::availableConnectedTool(home::WayMonTool,home::WayLateTool);
   if(!wayLate_.empty()||environment_.preview){
-   auto measure=child(MeasureLatency,WC_LINK,L"<a id=\"latency\">Measure latency</a>",WS_TABSTOP|LWS_TRANSPARENT);
-   SetPropW(measure,L"WaymarkFont",(HANDLE)3);
-   SendMessageW(measure,WM_SETFONT,reinterpret_cast<WPARAM>(ui::captionFont),FALSE);
+   SetPropW(button(MeasureLatency,L"Measure latency"),L"WaymarkLink",(HANDLE)1);
   }else ui::secondary(label(MeasureLatency,L"WayLate unavailable",ui::captionFont));
-  for(auto id:{CrashHistory,StatusLegend}){
-   auto link=child(id,WC_LINK,id==CrashHistory?L"<a>Crash history</a>":L"<a>Status key</a>",WS_TABSTOP|LWS_TRANSPARENT);
-   SetPropW(link,L"WaymarkFont",(HANDLE)3);
-   SendMessageW(link,WM_SETFONT,reinterpret_cast<WPARAM>(ui::captionFont),FALSE);
-  }
+  SetPropW(button(CrashHistory,L"Crash history"),L"WaymarkLink",(HANDLE)1);
+  child(StatusLegend,L"BUTTON",L"Status key",WS_TABSTOP|BS_OWNERDRAW);
   label(ViewTitle,L"All processes",ui::strong);ui::secondary(label(ViewHint,L""));
   button(TabAll,L"All processes");
   auto exited=child(ShowExited,L"BUTTON",L"Show exited",WS_TABSTOP|BS_AUTOCHECKBOX);ui::toggle(exited);
@@ -551,6 +579,29 @@ class Window {
   const wchar_t* header=tab_==4?L"Connections":tab_==5?L"GPU now":L"I/O now";
   LVCOLUMNW c{};c.mask=LVCF_TEXT;c.pszText=const_cast<wchar_t*>(header);ListView_SetColumn(controls_[Entries],IoColumn,&c);render();
  }
+ // Always answers: the programs that crashed or hung, or why there is nothing to show; WayLog opens from here.
+ void showCrashHistory(){
+  const auto days=std::to_wstring(verdicts::CrashDays);
+  if(!extrasArrived_&&environment_.extras){ui::notify(window_,L"WayMon",L"Crash history is still loading",L"WayMon is reading the Windows Application log. Try again in a moment.",TD_INFORMATION_ICON);return;}
+  if(!crashesRead_){ui::notify(window_,L"WayMon",L"Crash history could not be read",L"Windows did not let WayMon read the Application log.",TD_WARNING_ICON);return;}
+  std::wstring program;
+  if(const auto* d=controller_->current()){
+   const auto* path=selectedPath();program=verdicts::lower(path?*path:d->entry.snapshotName);
+   if(const auto slash=program.find_last_of(L"\\/");slash!=program.npos)program.erase(0,slash+1);
+  }
+  const bool selectedCrashed=crashes_.count(program)!=0;
+  const auto instruction=crashes_.empty()?std::wstring(L"No program crashes recorded"):
+   std::to_wstring(crashes_.size())+(crashes_.size()==1?L" program crashed or stopped responding":L" programs crashed or stopped responding");
+  const auto content=(crashes_.empty()?std::wstring(L"The Windows Application log has no program crashes or hangs."):crashHistoryText(crashes_,program))+
+   L"\nLast "+days+L" days, from the Windows Application log.";
+  TASKDIALOG_BUTTON buttons[]={{100,selectedCrashed?L"Open in WayLog":L"Open WayLog"},{IDCANCEL,L"Close"}};
+  TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=window_;c.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;
+  c.pszWindowTitle=L"WayMon";c.pszMainIcon=TD_INFORMATION_ICON;c.pszMainInstruction=instruction.c_str();c.pszContent=content.c_str();
+  c.cButtons=2;c.pButtons=buttons;c.nDefaultButton=IDCANCEL;
+  if(ui::askConfig(c)!=100||environment_.preview)return;
+  tool_links::open(window_,tool_links::path(L"Workspace",L"WaymarkJob.exe"),
+                   selectedCrashed?tool_links::encode(tool_links::Kind::Program,tool_links::identity(program)):std::wstring(L"--page log"),L"WayLog");
+ }
  const std::wstring* selectedPath()const{const auto* d=controller_->current();return d&&d->entry.image.state==Knowledge::Known&&d->entry.image.value&&!d->entry.image.value->empty()?&*d->entry.image.value:nullptr;}
  bool fileExists()const{const auto* p=selectedPath();if(!p)return false;const auto a=GetFileAttributesW(p->c_str());return a!=INVALID_FILE_ATTRIBUTES&&!(a&FILE_ATTRIBUTE_DIRECTORY);}
  void openFolder(){if(!fileExists())return;const auto argument=L"/select,\""+*selectedPath()+L"\"";ShellExecuteW(window_,nullptr,L"explorer.exe",argument.c_str(),nullptr,SW_SHOWNORMAL);}
@@ -697,36 +748,16 @@ class Window {
    for(auto id:resourceCards)if(owner==id){ui::buffered(item,[this,id](DRAWITEMSTRUCT* q){resourceCard(q->hDC,q->rcItem,id,q->itemState);});return TRUE;}
    if(owner==Selected){ui::buffered(item,[this](DRAWITEMSTRUCT* q){identity(q->hDC,q->rcItem);});return TRUE;}
    if(owner==Notice){ui::buffered(item,[this](DRAWITEMSTRUCT* q){notice(q->hDC,q->rcItem);});return TRUE;}
+   if(owner==StatusLegend){ui::buffered(item,[](DRAWITEMSTRUCT* q){statusLegend(q->hDC,q->rcItem,(q->itemState&ODS_FOCUS)!=0);});return TRUE;}
    if(ui::drawButton(b))return TRUE;break;}
   case WM_NOTIFY:{if(LRESULT drawn=0;ui::customDraw(b,drawn))return drawn;auto header=reinterpret_cast<NMHDR*>(b);
-   if((header->hwndFrom==controls_[MeasureLatency]||header->hwndFrom==controls_[CrashHistory]||header->hwndFrom==controls_[StatusLegend])&&(header->code==NM_CLICK||header->code==NM_RETURN)){
-    if(header->hwndFrom==controls_[StatusLegend]){
-     ui::notify(window_,L"WayMon",L"Process status key",L"U   Unsigned\nS   Suspended\nO   Out of date\nA   Needs attention\nE   Exited",TD_INFORMATION_ICON);
-     return 0;
-    }
-    if(header->hwndFrom==controls_[CrashHistory]){
-     if(!environment_.preview){
-      const auto* selected=controller_->current();
-      if(selected){
-       const auto* path=selectedPath();
-       const auto name=path?*path:selected->entry.snapshotName;
-       tool_links::open(window_,tool_links::path(L"Workspace",L"WaymarkJob.exe"),
-                        tool_links::encode(tool_links::Kind::Program,tool_links::identity(name)),L"WayLog");
-      }
-     }
-     return 0;
-    }
-    if(!environment_.preview&&!home::openConnectedTool(window_,home::availableConnectedTool(home::WayMonTool,home::WayLateTool)))
-     ui::notify(window_,L"WayMon",L"WayLate could not open",L"Check that WayLate is available in this Waymark installation.",TD_ERROR_ICON);
-    return 0;
-   }
    if(header->hwndFrom!=controls_[Entries])break;if(header->code==NM_CUSTOMDRAW)return listDraw(reinterpret_cast<NMLVCUSTOMDRAW*>(b));if(header->code==LVN_GETDISPINFOW){auto info=reinterpret_cast<NMLVDISPINFOW*>(b);if(info->item.iItem>=0&&(info->item.mask&LVIF_TEXT)){const auto value=cellText(static_cast<std::size_t>(info->item.iItem),info->item.iSubItem,ui::highContrast);if(info->item.pszText&&info->item.cchTextMax>0)wcsncpy_s(info->item.pszText,static_cast<std::size_t>(info->item.cchTextMax),value.c_str(),_TRUNCATE);}return 0;}if(!updating_&&header->code==LVN_ITEMCHANGED){const int row=ListView_GetNextItem(controls_[Entries],-1,LVNI_SELECTED);if(row>=0){controller_->select(static_cast<std::size_t>(row));render();}return 0;}if(header->code==NM_CLICK||header->code==NM_DBLCLK){const auto item=reinterpret_cast<NMITEMACTIVATE*>(b);if(item->iItem>=0)if(const auto* l=controller_->line(static_cast<std::size_t>(item->iItem))){bool hit=!l->d||(folded(l)&&header->code==NM_DBLCLK);
    if(!hit&&folded(l)){RECT name{};ListView_GetSubItemRect(controls_[Entries],item->iItem,NameColumn,LVIR_BOUNDS,&name);hit=item->ptAction.x<name.left+ui::d(8+16);}
    if(hit&&controller_->toggle(static_cast<std::size_t>(item->iItem)))render();}return 0;}
   if(header->code==LVN_KEYDOWN){const auto key=reinterpret_cast<NMLVKEYDOWN*>(b)->wVKey;const int row=ListView_GetNextItem(controls_[Entries],-1,LVNI_FOCUSED);
    if(row>=0&&(key==VK_LEFT||key==VK_RIGHT||key==VK_SPACE))if(const auto* l=controller_->line(static_cast<std::size_t>(row));l&&(!l->d||folded(l))&&(key==VK_SPACE||(key==VK_RIGHT)!=l->open)&&controller_->toggle(static_cast<std::size_t>(row)))render();return 0;}
   if(header->code==LVN_COLUMNCLICK){const auto info=reinterpret_cast<NMLISTVIEW*>(b);if(info->iSubItem>=0&&info->iSubItem<ColumnCount&&source[info->iSubItem]>=0&&source[info->iSubItem]<4){if(tab_)setTab(0);controller_->sort(static_cast<Sort>(source[info->iSubItem]));render();}return 0;}break;}
-  case WM_COMMAND:{if(updating_)return 0;const int id=LOWORD(a)-Base,event=HIWORD(a);if((id==Filter&&event==EN_CHANGE)||(id==FindScope&&event==CBN_SELCHANGE)){queryChanged();render();return 0;}if(id==RateCombo&&event==CBN_SELCHANGE){const Rate rates[]={Rate::Fast,Rate::Normal,Rate::Slow,Rate::Paused};const auto index=SendMessageW(controls_[RateCombo],CB_GETCURSEL,0,0);if(index>=0&&index<4)controller_->rate(rates[index]);render();return 0;}if(id==PaneCombo&&event==CBN_SELCHANGE){const auto index=SendMessageW(controls_[PaneCombo],CB_GETCURSEL,0,0);if(index>=0&&index<8)controller_->requestPane(static_cast<Pane>(index));render();return 0;}if(event!=BN_CLICKED)return 0;switch(id){case ShowPath:layout();break;case ShowAttention:setTab(6);return 0;case Refresh:controller_->refresh();break;case FindRun:controller_->find(findScope(),text(controls_[Filter]));break;case ShowExited:controller_->showExited(SendMessageW(controls_[ShowExited],BM_GETCHECK,0,0)==BST_CHECKED);break;case Reset:controller_->resetCounters();pcNetAt_.clear();pcNet_.clear();for(auto& pair:traces_)pair.second.ioAt=0;break;case ClearHistory:controller_->clearHistory();break;case Reveal:controller_->reveal(!controller_->revealed());break;case Copy:controller_->copy();break;case End:if(controller_->end())act(L"End process");break;case EndTree:if(controller_->endTree())act(L"End tree");break;case OpenFolder:openFolder();break;case Properties:properties();break;case SaveReport:saveReport();break;case AttentionCard:case TabAll:case TabCpu:case TabMemory:case TabDisk:case TabNetwork:case TabGpu:{const int view=cardView(static_cast<Control>(id));setTab(view==tab_?0:view);return 0;}case Cancel:controller_->cancel();break;case Close:SendMessageW(window_,WM_CLOSE,0,0);return 0;}render();return 0;}
+  case WM_COMMAND:{if(updating_)return 0;const int id=LOWORD(a)-Base,event=HIWORD(a);if((id==Filter&&event==EN_CHANGE)||(id==FindScope&&event==CBN_SELCHANGE)){queryChanged();render();return 0;}if(id==RateCombo&&event==CBN_SELCHANGE){const Rate rates[]={Rate::Fast,Rate::Normal,Rate::Slow,Rate::Paused};const auto index=SendMessageW(controls_[RateCombo],CB_GETCURSEL,0,0);if(index>=0&&index<4)controller_->rate(rates[index]);render();return 0;}if(id==PaneCombo&&event==CBN_SELCHANGE){const auto index=SendMessageW(controls_[PaneCombo],CB_GETCURSEL,0,0);if(index>=0&&index<8)controller_->requestPane(static_cast<Pane>(index));render();return 0;}if(event!=BN_CLICKED)return 0;switch(id){case StatusLegend:ui::notify(window_,L"WayMon",L"Process status key",L"U   Unsigned\nS   Suspended\nO   Out of date\nA   Needs attention\nE   Exited",TD_INFORMATION_ICON);return 0;case CrashHistory:showCrashHistory();return 0;case MeasureLatency:if(!environment_.preview&&!home::openConnectedTool(window_,home::availableConnectedTool(home::WayMonTool,home::WayLateTool)))ui::notify(window_,L"WayMon",L"WayLate could not open",L"Check that WayLate is available in this Waymark installation.",TD_ERROR_ICON);return 0;case ShowPath:layout();break;case ShowAttention:setTab(6);return 0;case Refresh:controller_->refresh();break;case FindRun:controller_->find(findScope(),text(controls_[Filter]));break;case ShowExited:controller_->showExited(SendMessageW(controls_[ShowExited],BM_GETCHECK,0,0)==BST_CHECKED);break;case Reset:controller_->resetCounters();pcNetAt_.clear();pcNet_.clear();for(auto& pair:traces_)pair.second.ioAt=0;break;case ClearHistory:controller_->clearHistory();break;case Reveal:controller_->reveal(!controller_->revealed());break;case Copy:controller_->copy();break;case End:if(controller_->end())act(L"End process");break;case EndTree:if(controller_->endTree())act(L"End tree");break;case OpenFolder:openFolder();break;case Properties:properties();break;case SaveReport:saveReport();break;case AttentionCard:case TabAll:case TabCpu:case TabMemory:case TabDisk:case TabNetwork:case TabGpu:{const int view=cardView(static_cast<Control>(id));setTab(view==tab_?0:view);return 0;}case Cancel:controller_->cancel();break;case Close:SendMessageW(window_,WM_CLOSE,0,0);return 0;}render();return 0;}
   case WM_TIMER:if(a==Timer){const auto now=GetTickCount64();const auto elapsed=now-lastTick_;lastTick_=now;pulse();if(window_&&!controller_->closing())controller_->tick(elapsed);return 0;}break;
   case WM_CLOSE:pulse();if(window_){if(controller_->requestClose()){signalStop();DestroyWindow(window_);}else render();}return 0;
   case WM_NCDESTROY:{auto w=window_;KillTimer(w,Timer);ui::clearCards(w);ui::actionBar(w,-1);window_=nullptr;return DefWindowProcW(w,m,a,b);}

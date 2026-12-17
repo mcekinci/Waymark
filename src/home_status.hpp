@@ -16,7 +16,12 @@
 
 namespace home_status {
 struct Recent {std::wstring when,operation,image,result;int count=1;};
-struct Figures {bool ready=false;std::wstring windows,version,model,serial,storageDisk;ULONGLONG freeBytes=0,totalBytes=0;wchar_t drive=L'C';int crashes=-1,storage=-1,problems=-1,warnings=0,health=-1;std::vector<Recent> recent;home_findings::Board board;}; // health: Drive Health's level for the system drive (-1 unread); storageDisk: "Disk 2" when every disk error names that disk
+inline const wchar_t* crashLabel(int blue,int restarts){
+ if(!restarts)return blue==1?L"blue screen this week":L"blue screens this week";
+ if(!blue)return restarts==1?L"unexpected restart this week":L"unexpected restarts this week";
+ return L"blue screens and unexpected restarts this week";
+}
+struct Figures {bool ready=false;std::wstring windows,version,model,serial,storageDisk;ULONGLONG freeBytes=0,totalBytes=0;wchar_t drive=L'C';int crashes=-1,restarts=0,storage=-1,problems=-1,warnings=0,health=-1;std::vector<Recent> recent;home_findings::Board board;}; // health: Drive Health's level for the system drive (-1 unread); storageDisk: "Disk 2" when every disk error names that disk
 inline void countWayFix(Figures& f){
  f.problems=0;f.warnings=0;
  for(const auto& fix:fixes::catalog()){
@@ -48,9 +53,11 @@ inline void collect(Figures& f){
  f.version=(display.empty()?L"":display+L"  \x00B7  ")+L"build "+build;
  wchar_t dir[MAX_PATH]{};if(GetWindowsDirectoryW(dir,MAX_PATH)){f.drive=dir[0];const wchar_t root[]={dir[0],L':',L'\\',0};ULARGE_INTEGER freeBytes{},total{};if(GetDiskFreeSpaceExW(root,&freeBytes,&total,nullptr)){f.freeBytes=freeBytes.QuadPart;f.totalBytes=total.QuadPart;}}
  // Every group, not only crashes: disk and driver errors are counted too.
- std::vector<win_events::Event> events;if(win_events::read(events,7,2000)){f.crashes=f.storage=0;int disk=-1;bool oneDisk=true;for(auto& e:events){if(e.level>2)continue;const int g=win_events::classify(e);if(g==win_events::Crashes)++f.crashes;else if(g==win_events::Storage||g==win_events::Hardware){++f.storage;
+ std::vector<win_events::Event> events;if(win_events::read(events,7,2000)){f.crashes=f.storage=0;int disk=-1;bool oneDisk=true;for(auto& e:events){if(e.level>2)continue;const int g=win_events::classify(e);if(g==win_events::Storage||g==win_events::Hardware){++f.storage;
   const auto at=e.message.find(L"Harddisk");if(g==win_events::Storage&&at!=std::wstring::npos&&iswdigit(e.message[at+8])){const int n=_wtoi(e.message.c_str()+at+8);if(disk<0)disk=n;else if(disk!=n)oneDisk=false;}else oneDisk=false;}} // \Device\Harddisk2\DR12 names Disk 2; an event naming no disk means the count is not one disk's
-  if(disk>=0&&oneDisk)f.storageDisk=L"Disk "+std::to_wstring(disk);}
+  if(disk>=0&&oneDisk)f.storageDisk=L"Disk "+std::to_wstring(disk);
+  // Count incidents the way WayLog does: one blue screen writes several log entries (Kernel-Power 41, BugCheck 1001).
+  for(const auto& group:win_events::restartGroups(events))++(win_events::isCrashGroup(events,group)?f.crashes:f.restarts);}
  if(GetWindowsDirectoryW(dir,MAX_PATH))f.health=systemDriveHealth(dir[0]);
  countWayFix(f);
  constexpr DWORD smbios=(DWORD('R')<<24)|(DWORD('S')<<16)|(DWORD('M')<<8)|DWORD('B');
@@ -80,7 +87,7 @@ inline Cell cell(int index){
  case 0:return {f.ready?f.windows:L"Checking...",f.ready?f.version:L"This PC",-1};
  case 1:{const int tone=std::max(driveTone(f),f.health==2?3:f.health==1?2:-1);const std::wstring health=f.health>=0?std::wstring(L"  \x00B7  health ")+drive_health::word(f.health):L"";
   return {f.totalBytes?gb(f.freeBytes)+L" free":L"-",std::wstring(L"of ")+(f.totalBytes?gb(f.totalBytes):L"?")+L" on "+f.drive+L":"+health,tone,f.health>=0?std::wstring(L"on ")+f.drive+L":"+health:std::wstring()};}
- case 2:if(f.crashes>0)return {std::to_wstring(f.crashes),f.crashes==1?L"Windows crash this week":L"Windows crashes this week",3}; // a crash outranks disk and driver errors
+ case 2:if(f.crashes>0||f.restarts>0)return {std::to_wstring(f.crashes+f.restarts),crashLabel(f.crashes,f.restarts),3}; // a crash outranks disk and driver errors
   {const std::wstring where=f.storageDisk.empty()||f.storage<=0?L"":L" on "+f.storageDisk;
   return {f.storage<0?L"-":std::to_wstring(f.storage),(f.storage==1?L"disk or driver error this week":L"disk and driver errors this week")+where,f.storage>0?2:f.storage==0?1:-1,(f.storage==1?L"error this week":L"errors this week")+where};}
  default:return f.problems==0&&f.warnings>0?Cell{std::to_wstring(f.warnings),f.warnings==1?L"item to check in WayFix":L"items to check in WayFix",2}: /* warnings are "worth a look" in WayFix, not suggested fixes */

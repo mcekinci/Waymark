@@ -16,7 +16,6 @@
 #include "app_preferences.hpp"
 #include "workspace_ui.hpp"
 #include "home_status.hpp"
-#include "desktop_info_ui.hpp"
 #include "pixel_test.hpp"
 #include "window_identifier.hpp"
 #include "network_drives.hpp"
@@ -25,6 +24,7 @@
 #include "packed_runtime.hpp"
 #include "runtime_home.hpp"
 #include "update_dialog.hpp"
+#include "tool_links.hpp"
 #pragma comment(lib,"user32.lib")
 
 namespace {
@@ -77,37 +77,9 @@ std::wstring updateText(const std::string& text){
  return result;
 }
 DWORD (*loadWorkspacePrefs)(app_preferences::Snapshot&)=nullptr;
-constexpr UINT DesktopCloseTimer=103;
-constexpr int DesktopCommand=36;
-desktop_info_ui::Hooks desktopHooks;
-std::unique_ptr<desktop_info_ui::Panel> desktopPanel;
-bool desktopStartupAttempted=false,homeClosing=false;
-void updateDesktopMenu(HWND window){if(auto menu=moreMenu?moreMenu:GetMenu(window))CheckMenuItem(menu,DesktopCommand,MF_BYCOMMAND|(desktopPanel&&desktopPanel->controller().visible()?MF_CHECKED:MF_UNCHECKED));}
-UINT_PTR (*armDesktopClose)(HWND)=[](HWND window){return SetTimer(window,DesktopCloseTimer,40,nullptr);};
-void desktopFailure(HWND window,const wchar_t* text)noexcept{try{message(window,text);}catch(...){SetWindowTextW(subtitle,text);}}
-void showDesktop(HWND window,const app_preferences::Config& config,bool activate)noexcept{try{
- if(homeClosing)return;
- if(!desktopPanel){auto panel=std::make_unique<desktop_info_ui::Panel>(desktopHooks);if(!panel->create(window)){message(window,L"Desktop Information could not open. Try again from Tools.");return;}desktopPanel=std::move(panel);}
- desktopPanel->show(config.desktopFields,activate);updateDesktopMenu(window);
- }catch(...){desktopFailure(window,L"Desktop Information could not open or refresh. Try again from Tools.");}
-}
-void initializeDesktop(HWND window)noexcept{
- if(desktopStartupAttempted)return;desktopStartupAttempted=true;if(preview||!loadWorkspacePrefs)return;
- try{app_preferences::Snapshot saved;const DWORD error=loadWorkspacePrefs(saved);if(error)desktopFailure(window,L"Desktop Information preferences could not be read. Review Preferences and retry from Tools.");else if(saved.config.desktopOnStartup)showDesktop(window,saved.config,false);}catch(...){desktopFailure(window,L"Desktop Information preferences could not be read. Review Preferences and retry from Tools.");}
-}
-void toggleDesktop(HWND window)noexcept{try{
- if(homeClosing)return;
- if(desktopPanel&&desktopPanel->controller().visible()){desktopPanel->hide();updateDesktopMenu(window);return;}
- app_preferences::Snapshot saved;const DWORD error=loadWorkspacePrefs?loadWorkspacePrefs(saved):ERROR_NOT_READY;
- if(error){message(window,L"Desktop Information preferences could not be read (Windows error "+std::to_wstring(error)+L"). Review Preferences and retry from Tools.");return;}
- showDesktop(window,saved.config,true);
- }catch(...){desktopFailure(window,L"Desktop Information could not open or refresh. Try again from Tools.");}
-}
-void closeHome(HWND window){
- homeClosing=true;
- if(desktopPanel&&!desktopPanel->beginShutdown()){EnableWindow(window,FALSE);if(!armDesktopClose(window)){EnableWindow(window,TRUE);desktopFailure(window,L"Waiting for Desktop Information to finish its refresh. Close Waymark again in a moment.");}return;}
- desktopPanel.reset();KillTimer(window,DesktopCloseTimer);DestroyWindow(window);
-}
+constexpr int OverviewCommand=37;
+bool homeClosing=false;
+void closeHome(HWND window){homeClosing=true;DestroyWindow(window);}
 inline constexpr wchar_t workspacePreferenceWarning[]=L"Saved workspace preferences could not be read. The current Home appearance is retained. Review Preferences before saving changes.";
 void showCatalog(HWND window,bool show);
 void fonts();
@@ -705,7 +677,7 @@ home_findings::Host findingsHost(HWND window){
  host.changed=[window]{home_findings::sync(home_status::now.board);layoutHome(window);InvalidateRect(window,nullptr,FALSE);};
  return host;
 }
-void showMore(HWND window){RECT r{};GetWindowRect(moreButton,&r);updateDesktopMenu(window);
+void showMore(HWND window){RECT r{};GetWindowRect(moreButton,&r);
  const UINT align=GetSystemMetrics(SM_MENUDROPALIGNMENT)?TPM_LEFTALIGN:TPM_RIGHTALIGN;TrackPopupMenu(moreMenu,align|TPM_TOPALIGN|TPM_RIGHTBUTTON,r.right,r.bottom+ui::d(4),0,window,nullptr);}
 void dispatchFeature(HWND window,const workspace::Feature& feature){
  if(const auto reason=blockedFeature(feature)){message(window,reason);return;}
@@ -754,7 +726,7 @@ void refreshWorkspacePreferences(HWND window){
   wchar_t previous[1024]{};GetWindowTextW(catalog::status,previous,1024);if(!wcscmp(previous,workspacePreferenceWarning))SetWindowTextW(catalog::status,catalog::countStatus.c_str());
   if(noticeText==workspacePreferenceWarning){noticeText.clear();SetWindowTextW(notice,L"");if(!catalogOpen)layoutHome(window);}
  }
- workspacePrefsError=0;if(desktopPanel&&desktopPanel->controller().visible()&&desktopPanel->controller().mask()!=saved.config.desktopFields)showDesktop(window,saved.config,false);if(homeLargeIcons==saved.config.largeWorkspaceIcons)return;
+ workspacePrefsError=0;if(homeLargeIcons==saved.config.largeWorkspaceIcons)return;
  homeLargeIcons=saved.config.largeWorkspaceIcons;fonts();InvalidateRect(window,nullptr,TRUE);
 }
 struct Probe {int shell=0,power=0,ask=0,defaultButton=0;std::wstring file,params,label;DWORD shellError=0;workspace::Power lastPower=workspace::Power::None;int answer=IDCANCEL;HWND found=nullptr,forwarded=nullptr;int forwards=0,copies=0;std::wstring copied,imageChecked;bool sameImage=true;} probe;
@@ -1035,7 +1007,7 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
    }
    return 0;
   }
-  if(LOWORD(a)==DesktopCommand){toggleDesktop(window);return 0;}
+  if(LOWORD(a)==OverviewCommand){tool_links::open(window,tool_links::path(L"Files",L"WaymarkFileManager.exe"),L"--system-overview",L"System overview");return 0;}
   if(LOWORD(a)==32){SendMessageW(window,WM_CLOSE,0,0);return 0;}break;}
  case WM_CTLCOLORSTATIC:return ui::color((HDC)a,(HWND)b);
  case StatusReady:if(statusWorker.joinable()){statusWorker.join();if(collectedStatus.ready){home_findings::arrived(collectedStatus.board,home_status::now.board);home_status::now=std::move(collectedStatus);if(!catalogOpen)home_findings::sync(home_status::now.board);labelStatus();refreshAvailability();if(!catalogOpen){layoutHome(window); /* the context line, its copy button and the Recent card follow the new figures */InvalidateRect(recentCard,nullptr,FALSE);}}refreshStatus(window);}return 0;
@@ -1070,10 +1042,9 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
   InvalidateRect(updateButton,nullptr,FALSE);
   if(checkingUpdate&&IsWindowVisible(updatePanel))InvalidateRect(updatePanel,nullptr,FALSE);
   return 0;
- }if(a==UpdateRetryTimer){KillTimer(window,UpdateRetryTimer);startUpdate(window,false);return 0;}if(a==UpdateTimer){finishUpdate(window);return 0;}if(a==19){const int before=scrollPosition;homeScrollTo(window,ui::glideStep(scrollPosition,homeGlide));if(scrollPosition==homeGlide||scrollPosition==before){KillTimer(window,19);homeGliding=false;}return 0;}if(a==DesktopCloseTimer&&homeClosing){if(desktopPanel)desktopPanel->poll();if(!desktopPanel||desktopPanel->readyToDestroy())closeHome(window);return 0;}break;
- case WM_INITMENUPOPUP:updateDesktopMenu(window);return 0;
+ }if(a==UpdateRetryTimer){KillTimer(window,UpdateRetryTimer);startUpdate(window,false);return 0;}if(a==UpdateTimer){finishUpdate(window);return 0;}if(a==19){const int before=scrollPosition;homeScrollTo(window,ui::glideStep(scrollPosition,homeGlide));if(scrollPosition==homeGlide||scrollPosition==before){KillTimer(window,19);homeGliding=false;}return 0;}break;
  case WM_SYSCOMMAND:if((a&0xFFF0)==SC_KEYMENU&&b==0&&!catalogOpen&&moreMenu){showMore(window);return 0;}break; // Alt or F10 opens the ⋯ menu, as it opened the old menu bar
- case WM_DESTROY:desktopPanel.reset();ui::cleanup();PostQuitMessage(0);return 0;
+ case WM_DESTROY:ui::cleanup();PostQuitMessage(0);return 0;
  }return DefWindowProcW(window,m,a,b);
 }
 }
@@ -1112,7 +1083,7 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
   if(len&&len<_countof(root)&&runtime_home::facts(std::wstring(root)+L"\\.waymark-verified",startupStampFact))
    startupTiming.open(root);
  }
- if(!preview){loadWorkspacePrefs=app_preferences::load;isPEEnvironment=pe_keyboard::isPE;desktopHooks.collect=desktop_info::collect;desktopHooks.allowClipboard=true;}
+ if(!preview){loadWorkspacePrefs=app_preferences::load;isPEEnvironment=pe_keyboard::isPE;}
  updatePe=preview?previewUpdate==L"pe":!updateAllowed();
  if(!uiTest&&previewUpdate.empty())home_status::collector=home_status::collect;
  if(!uiTest&&preview&&!previewUpdate.empty()){
@@ -1132,7 +1103,7 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
  // The ⋯ button's menu replaces the old Waymark / Tools / Help menu bar (same commands and ids).
  moreMenu=CreatePopupMenu();AppendMenuW(moreMenu,MF_STRING,34,L"All tools...");
  AppendMenuW(moreMenu,MF_STRING,workspace::ProcessesCommand,L"WayMon");
- AppendMenuW(moreMenu,MF_STRING,DesktopCommand,L"Desktop Information");AppendMenuW(moreMenu,MF_STRING,33,L"Preferences...");AppendMenuW(moreMenu,MF_SEPARATOR,0,nullptr);if(exists(fullPath(L"Waymark-Help.html")))AppendMenuW(moreMenu,MF_STRING,31,L"Quick guide (offline)");AppendMenuW(moreMenu,MF_STRING,35,L"About Waymark...");AppendMenuW(moreMenu,MF_SEPARATOR,0,nullptr);AppendMenuW(moreMenu,MF_STRING,32,L"Exit");
+ AppendMenuW(moreMenu,MF_STRING,OverviewCommand,L"System overview");AppendMenuW(moreMenu,MF_STRING,33,L"Preferences...");AppendMenuW(moreMenu,MF_SEPARATOR,0,nullptr);if(exists(fullPath(L"Waymark-Help.html")))AppendMenuW(moreMenu,MF_STRING,31,L"Quick guide (offline)");AppendMenuW(moreMenu,MF_STRING,35,L"About Waymark...");AppendMenuW(moreMenu,MF_SEPARATOR,0,nullptr);AppendMenuW(moreMenu,MF_STRING,32,L"Exit");
  struct MenuOwner{~MenuOwner(){if(moreMenu)DestroyMenu(moreMenu);moreMenu=nullptr;}} ownMenu;
  const auto creating=startupTiming.clock();
  HWND window=CreateWindowExW(WS_EX_COMPOSITED,cls.lpszClassName,preview?L"Waymark - Interface preview (tools disabled)":L"Waymark",WS_OVERLAPPEDWINDOW|WS_VSCROLL|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,1040,800,nullptr,nullptr,image,nullptr);if(!window)return 1;
@@ -1151,7 +1122,6 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
  if(!catalog::list){const auto building=startupTiming.clock();catalog::create(window,blockedFeature);fonts();startupTiming.record(L"catalogue",building);}
  firstPaintPending=false;
  refreshStatus(window);
- initializeDesktop(window);
  if(preview){
   if(previewBlocked)start(window,fullPath(L"..\\..\\Support\\WaymarkWayFix.exe"),nullptr,SW_SHOWNORMAL,L"WayFix");
   if(previewUpdate==L"newer"){
@@ -1198,6 +1168,6 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
    else if(!home_updates::onlineSuccess(preferences.result))SetTimer(window,UpdateRetryTimer,UINT(delay),nullptr);
   }
  }
- MSG message{};while(GetMessageW(&message,nullptr,0,0)>0){if(!(desktopPanel&&desktopPanel->translate(&message))&&!updateInput(message)&&!statusKey(window,message)&&!findKey(message)&&!catalogKey(window,message)&&!IsDialogMessageW(window,&message)){TranslateMessage(&message);DispatchMessageW(&message);}}return int(message.wParam);
+ MSG message{};while(GetMessageW(&message,nullptr,0,0)>0){if(!updateInput(message)&&!statusKey(window,message)&&!findKey(message)&&!catalogKey(window,message)&&!IsDialogMessageW(window,&message)){TranslateMessage(&message);DispatchMessageW(&message);}}return int(message.wParam);
 }
 

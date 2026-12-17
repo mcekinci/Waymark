@@ -79,7 +79,7 @@ int main(){
  click(idStart);check(IsWindowEnabled(app.mark)&&IsWindowEnabled(app.save),"mark and export are available during capture");
  check(focusedFault()&&focusedFault()->process.pid==21&&visible(app.faultLink)&&
        label(app.faultHeading).find(L"3 unattributed")!=std::wstring::npos,"hard-fault selection keeps the top row and exposes unattributed counts");
- NMHDR link{app.faultLink,0,NM_RETURN};SendMessageW(w,WM_NOTIFY,0,reinterpret_cast<LPARAM>(&link));
+ SendMessageW(w,WM_COMMAND,MAKEWPARAM(idFaultLink,BN_CLICKED),reinterpret_cast<LPARAM>(app.faultLink));
  SendMessageW(app.faultProcesses,CB_SETCURSEL,1,0);SendMessageW(w,WM_COMMAND,MAKEWPARAM(idFaults+1,CBN_SELCHANGE),0);
  check(focusedFault()&&focusedFault()->process.pid==18&&!visible(app.faultLink),"an unknown process creation time remains plain text");
  app.preview=false;app.wayMon.clear();

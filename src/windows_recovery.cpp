@@ -54,7 +54,7 @@ struct NativeFS:FileSystem {
   const bool ok=DeviceIoControl(h,IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,nullptr,0,&x,sizeof(x),&got,nullptr)&&got>=sizeof(x)&&x.NumberOfDiskExtents==1&&DeviceIoControl(h,IOCTL_DISK_GET_PARTITION_INFO_EX,nullptr,0,&p,sizeof(p),&got,nullptr)&&got>=sizeof(p);CloseHandle(h);
   if(!ok||(p.PartitionStyle!=PARTITION_STYLE_MBR&&p.PartitionStyle!=PARTITION_STYLE_GPT)){e=L"The disk of this Windows cannot be identified (a spanned or unusual volume).";return false;}disk=x.Extents[0].DiskNumber;mbr=p.PartitionStyle==PARTITION_STYLE_MBR;return true;}
  bool ReadDiskIdentity(const std::wstring& windows,DiskIdentity& identity,std::wstring& error)override{
-  error=L"The physical disk number, serial and size could not be verified.";
+  error=L"The physical disk number, size and serial (or, without a serial, MBR signature) could not be verified.";
   const auto resolved=FinalPath(windows);
   const auto end=resolved.find(L"}\\");
   if(end==resolved.npos)return false;

@@ -12,6 +12,9 @@
 #include <wincrypt.h>
 #include <winhttp.h>
 #include <wintrust.h>
+#include <map>
+#include <mutex>
+#include "atomic_text_save.hpp"
 #pragma comment(lib,"advapi32.lib")
 #pragma comment(lib,"crypt32.lib")
 #pragma comment(lib,"setupapi.lib")
@@ -356,6 +359,63 @@ inline bool installed(const fs::path& target,const Row& row,const Cancel& cancel
   });
  })&&json.end()&&count&&origin=="catalog"&&sha==row.digest;
 }
+// Pack status on screen (Verified or Damaged) may reuse an earlier full check while every file's size and write time
+// are unchanged. Copies, staging, planning and installs never use this: they call installed() and hash again, and an
+// install also re-checks the Windows signature. Results for your own packs (portable, local) are kept between launches
+// in %LOCALAPPDATA%\Waymark\WayNet; the shared pack, which other accounts can write, is reused within one scan only.
+inline std::wstring folderStamp(const fs::path& folder){
+ std::error_code ec;std::uint64_t count=0,bytes=0,times=0;
+ for(fs::recursive_directory_iterator it(folder,ec),end;!ec&&it!=end;it.increment(ec)){
+  WIN32_FILE_ATTRIBUTE_DATA a{};
+  if(!GetFileAttributesExW(it->path().c_str(),GetFileExInfoStandard,&a)||(a.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return {};
+  if(a.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)continue;
+  ++count;bytes+=(std::uint64_t(a.nFileSizeHigh)<<32)|a.nFileSizeLow;
+  times+=((std::uint64_t(a.ftLastWriteTime.dwHighDateTime)<<32)|a.ftLastWriteTime.dwLowDateTime)*count;
+ }
+ return ec||!count?std::wstring{}:std::to_wstring(count)+L":"+std::to_wstring(bytes)+L":"+std::to_wstring(times);
+}
+struct PackCheck {std::wstring stamp;std::set<std::wstring,install_plan::PathLess> files;};
+struct CheckMemo {std::mutex lock;std::map<std::wstring,PackCheck> scan,kept;bool loaded=false;fs::path file;};
+inline CheckMemo& checkMemo(){static CheckMemo memo;return memo;}
+inline void keptChecks(CheckMemo& m){
+ if(m.loaded)return;
+ m.loaded=true;
+ if(m.file.empty()){const auto local=localData();if(!local.empty())m.file=local/L"WayNet"/L"pack-checks.txt";}
+ if(m.file.empty())return;
+ const auto bytes=readBounded(m.file,1024*1024);
+ std::wstring text(bytes.size(),L'\0');
+ text.resize(size_t(MultiByteToWideChar(CP_UTF8,0,bytes.data(),int(bytes.size()),text.data(),int(text.size()))));
+ std::wistringstream lines(text);
+ for(std::wstring line;std::getline(lines,line);){
+  const auto tab=line.find(L'\t');
+  if(tab!=line.npos&&m.kept.size()<4096)m.kept[line.substr(tab+1)]={line.substr(0,tab),{}};
+ }
+}
+inline void beginScanChecks(){auto& m=checkMemo();std::lock_guard<std::mutex> hold(m.lock);m.scan.clear();}
+inline bool checkedPackage(const fs::path& folder,const Row& row,const Cancel& cancel,bool keep,
+                           std::set<std::wstring,install_plan::PathLess>* files=nullptr){
+ auto& m=checkMemo();
+ const auto key=folder.wstring()+L"|"+std::wstring(row.digest.begin(),row.digest.end());
+ const auto stamp=folderStamp(folder);
+ if(!stamp.empty()){
+  std::lock_guard<std::mutex> hold(m.lock);keptChecks(m);
+  if(const auto it=m.scan.find(key);it!=m.scan.end()&&it->second.stamp==stamp){if(files)*files=it->second.files;return true;}
+  if(const auto it=m.kept.find(key);keep&&!files&&it!=m.kept.end()&&it->second.stamp==stamp)return true;
+ }
+ std::set<std::wstring,install_plan::PathLess> found;
+ if(!installed(folder,row,cancel,&found))return false;
+ if(files)*files=found;
+ if(stamp.empty()||folderStamp(folder)!=stamp)return true; // changed while it was hashed: report this result, keep nothing
+ std::lock_guard<std::mutex> hold(m.lock);
+ m.scan[key]={stamp,std::move(found)};
+ if(keep&&!m.file.empty()&&m.kept[key].stamp!=stamp){
+  m.kept[key]={stamp,{}};
+  std::wstring text;for(const auto& [k,v]:m.kept)text+=v.stamp+L"\t"+k+L"\n";
+  std::error_code ec;fs::create_directories(m.file.parent_path(),ec);
+  atomic_text_save::save(m.file.wstring(),text);
+ }
+ return true;
+}
 struct Staging {
  fs::path root;
  explicit Staging(const fs::path& parent){
@@ -405,7 +465,7 @@ inline PackEntry inspectPackage(const Row& row,const fs::path& portable,const fs
   const auto folder=base/packagePath(row);
   const auto flags=GetFileAttributesW(folder.c_str());
   if(flags==INVALID_FILE_ATTRIBUTES)continue;
-  if((flags&FILE_ATTRIBUTE_DIRECTORY)&&!(flags&FILE_ATTRIBUTE_REPARSE_POINT)&&installed(folder,row,cancel))
+  if((flags&FILE_ATTRIBUTE_DIRECTORY)&&!(flags&FILE_ATTRIBUTE_REPARSE_POINT)&&checkedPackage(folder,row,cancel,base!=shared))
    return {row,PackState::Verified,folder,base==portable};
   result={row,PackState::Damaged,folder,base==portable};
  }
@@ -451,7 +511,7 @@ inline std::vector<PackEntry> inspectPack(const std::vector<Row>& rows,const fs:
     const auto version=home_updates::versionParts(previous.version);
     if(!version)continue;
     std::set<std::wstring,install_plan::PathLess> files;
-    if(!installed(dir->path(),previous,cancel,&files))continue;
+    if(!checkedPackage(dir->path(),previous,cancel,false,&files))continue;
     for(auto entry:candidates){
      if(home_updates::versionParts(entry->row.version)<=version||
         !matchingInf(dir->path(),files,entry->row.models,cancel,arch))continue;

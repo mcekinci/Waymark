@@ -13,7 +13,7 @@
 #include <optional>
 namespace {
 using namespace waylate;
-enum {idHeading=10,idSubtitle,idDuration,idStart,idSummary,idBanner,idGraph,idList,idAdvice,idSave,idStatus,idClose,idMark,idLoss,idEvidence,idFaults=idEvidence+3,idUnpin=idFaults+4};
+enum {idHeading=10,idSubtitle,idDuration,idStart,idSummary,idBanner,idGraph,idList,idAdvice,idSave,idStatus,idClose,idMark,idLoss,idEvidence,idFaults=idEvidence+3,idUnpin=idFaults+4,idFaultLink,idDriveLink};
 enum Column {DriverColumn,DeviceColumn,HighestColumn,OverColumn,CountColumn,TotalColumn,ColumnCount};
 // Where measurements come from: the PC itself, or (preview) a replay of typical data, so the screen can be checked unelevated.
 struct Sources {bool wake=false,trace=false,ping=false;std::wstring gateway;bool internet=false,cpu=false,wifi=false;std::wstring wifiName;};
@@ -665,9 +665,9 @@ void layout(){
  ShowWindow(app.faultHeading,hasFaultSummary?SW_SHOWNA:SW_HIDE);
  ui::place(app.faultHeading,pad+12,faultTop,cardW-24,20);
  ui::place(app.faultProcesses,pad+12,faultTop+23,cardW-28-linkWidth,120);
- ui::place(app.faultLink,pad+cardW-linkWidth-8,faultTop+27,linkWidth,20);
+ ui::place(app.faultLink,pad+cardW-linkWidth-8,faultTop+26,linkWidth,22);
  ShowWindow(app.driveLink,hasFaultSummary&&!app.preview?SW_SHOWNA:SW_HIDE);
- ui::place(app.driveLink,pad+cardW-linkWidth-8,faultTop+5,linkWidth,20);
+ ui::place(app.driveLink,pad+cardW-linkWidth-8,faultTop+3,linkWidth,22);
  const int rx=wide?w-pad-rail:pad,ry=wide?top:top+cardH+10,rw=wide?rail:w-2*pad,rh=wide?bottom-top:bottom-(top+cardH+10);ui::card(app.window,rx,ry,rw,rh);ui::place(app.advice,rx+14,ry+12,rw-28,std::max(1,rh-24));
  const int room=cardW-16-MulDiv(ui::scrollbarWidth(app.list),96,static_cast<int>(ui::dpi))-6;int widths[ColumnCount]={0,room>=700?200:0,170,84,70,90};int used=0;for(int i:widths)used+=i;widths[DriverColumn]=std::max(150,room-used);
  for(int i=0;i<ColumnCount;++i)ListView_SetColumnWidth(app.list,i,ui::d(widths[i]));ui::laidOut(app.window);
@@ -989,13 +989,9 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
    0,0,1,1,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(idFaults+1)),nullptr,nullptr);
   SendMessageW(app.faultProcesses,WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),FALSE);
   ui::dropdown(app.faultProcesses);SendMessageW(app.faultProcesses,CB_SETITEMHEIGHT,WPARAM(-1),ui::d(22));
-  app.faultLink=CreateWindowExW(0,WC_LINK,L"<a>Open in WayMon</a>",WS_CHILD|WS_TABSTOP|LWS_TRANSPARENT,
-   0,0,1,1,w,nullptr,nullptr,nullptr);
-  SendMessageW(app.faultLink,WM_SETFONT,reinterpret_cast<WPARAM>(ui::captionFont),FALSE);
+  app.faultLink=ui::button(w,L"Open in WayMon",idFaultLink);SetPropW(app.faultLink,L"WaymarkLink",(HANDLE)1);
   EnableWindow(app.faultLink,!app.preview);
-  app.driveLink=CreateWindowExW(0,WC_LINK,L"<a>Drive Health</a>",WS_CHILD|WS_TABSTOP|LWS_TRANSPARENT,
-       0,0,1,1,w,nullptr,GetModuleHandleW(nullptr),nullptr);
-  SendMessageW(app.driveLink,WM_SETFONT,reinterpret_cast<WPARAM>(ui::captionFont),FALSE);
+  app.driveLink=ui::button(w,L"Drive Health",idDriveLink);SetPropW(app.driveLink,L"WaymarkLink",(HANDLE)1);
   app.save=ui::button(w,L"Save report",idSave);app.mark=ui::button(w,L"Mark symptom",idMark);app.close=ui::button(w,L"Close",idClose);
   for(auto [slot,id]:{std::pair<HWND*,int>{&app.status,idStatus},{&app.loss,idLoss}}){*slot=ui::text(w,L"",id,ui::captionFont,SS_LEFT|SS_NOPREFIX);ui::secondary(*slot);}
   EnableWindow(app.save,FALSE);EnableWindow(app.mark,FALSE);
@@ -1010,19 +1006,6 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   if(id==idGraph){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawGraph(q->hDC,q->rcItem);});return TRUE;}if(id==idAdvice){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawAdvice(q->hDC,q->rcItem);});return TRUE;}
   if(ui::drawButton(b))return TRUE;break;}
  case WM_NOTIFY:{auto header=reinterpret_cast<NMHDR*>(b);
-  if(header->hwndFrom==app.driveLink&&(header->code==NM_CLICK||header->code==NM_RETURN)){
-   if(!app.preview)tool_links::open(w,tool_links::path(L"Support",L"WaymarkDiskImageClone.exe"),L"--drive-health",L"Drive Health");
-   return 0;
-  }
-  if(header->hwndFrom==app.faultLink&&(header->code==NM_CLICK||header->code==NM_RETURN)){
-   if(const auto* row=focusedFault();!app.preview&&row&&row->process.created){
-    const auto args=home::inspectArguments(row->process);
-    if(!home::openConnectedTool(w,home::availableConnectedTool(home::WayLateTool,home::WayMonTool),args.c_str())){
-     app.message=L"WayMon could not open.";app.messageUntil=GetTickCount64()+8000;status();
-    }
-   }
-   return 0;
-  }
   if(header->hwndFrom!=app.list)break;if(header->code==NM_CUSTOMDRAW)return drawRow(reinterpret_cast<NMLVCUSTOMDRAW*>(b));
   if(header->code==LVN_GETDISPINFOW){auto info=reinterpret_cast<NMLVDISPINFOW*>(b);const auto row=static_cast<std::size_t>(info->item.iItem);if(row<app.table.size()&&(info->item.mask&LVIF_TEXT)&&info->item.pszText){const auto& d=*app.table[row];const std::wstring v=info->item.iSubItem==DriverColumn?d.file:info->item.iSubItem==DeviceColumn?d.device:info->item.iSubItem==HighestColumn?millis(d.highest):info->item.iSubItem==OverColumn?std::to_wstring(d.over):info->item.iSubItem==CountColumn?std::to_wstring(d.count):millis(d.total);wcsncpy_s(info->item.pszText,static_cast<std::size_t>(info->item.cchTextMax),v.c_str(),_TRUNCATE);}return 0;}
   if(header->code==LVN_ITEMCHANGED){
@@ -1037,6 +1020,16 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   const int id=LOWORD(a);
   if(id==idFaults+1&&HIWORD(a)==CBN_SELCHANGE){refreshFaultLink();return 0;}
   if(HIWORD(a)!=BN_CLICKED)return 0;
+  if(id==idDriveLink){if(!app.preview)tool_links::open(w,tool_links::path(L"Support",L"WaymarkDiskImageClone.exe"),L"--drive-health",L"Drive Health");return 0;}
+  if(id==idFaultLink){
+   if(const auto* row=focusedFault();!app.preview&&row&&row->process.created){
+    const auto args=home::inspectArguments(row->process);
+    if(!home::openConnectedTool(w,home::availableConnectedTool(home::WayLateTool,home::WayMonTool),args.c_str())){
+     app.message=L"WayMon could not open.";app.messageUntil=GetTickCount64()+8000;status();
+    }
+   }
+   return 0;
+  }
   if(id==idUnpin||(id==IDCANCEL&&app.pinned))clearPin();else if(id==idStart)start();else if(id==idSave)saveReport();else if(id==idGraph){POINT p{};GetCursorPos(&p);ScreenToClient(app.graph,&p);pickSpike(p);}else if(id==idAdvice)pickFinding();else if(id==idMark){
    if(collecting())markSymptom();
    else if(const auto worst=worstSpike()){

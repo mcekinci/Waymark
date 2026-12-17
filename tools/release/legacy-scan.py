@@ -292,6 +292,21 @@ class Image:
             yield pos, begin, end, info + tail, version >> 3
             last = end
 
+    def jump_table(self, entry):
+        # MSVC x64 switch tables: 4-byte RVAs into one function's code. The entry and at least three of the two
+        # entries on each side must land in the same function (from the exception directory).
+        def function(addr):
+            try:
+                pos, s = self.map(addr, 4)
+            except ValueError:
+                return None
+            if not s.readonly() or self.directory_overlap(addr, 4):
+                return None
+            value = self.word(pos)
+            return next(((begin, end) for _, begin, end, _, _ in self.records if begin <= value < end), None)
+        own = function(entry)
+        return bool(own) and sum(function(entry + 4*k) == own for k in (-2, -1, 1, 2)) >= 3
+
     def action_table(self, addr, starts, handlers):
         # MSVC compressed exception data. Follow a language handler's FuncInfo
         # to a short unwind map of funclet RVAs (one-byte counts and links).
@@ -414,6 +429,9 @@ class Image:
                 return reason
             if s.readonly() and self.action_table(addr, starts, handlers):
                 return 'exception action RVA'
+            # The label sits inside one 4-byte entry of a switch jump table.
+            if s.readonly() and addr % 4 + stop-pos <= 4 and self.jump_table(addr - addr % 4):
+                return 'switch jump-table RVA'
         except (ValueError, IndexError, struct.error):
             return
 

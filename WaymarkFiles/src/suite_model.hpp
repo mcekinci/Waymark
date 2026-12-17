@@ -1,7 +1,7 @@
 #pragma once
 // How WayFile was started. --profile-backup opens WayFile with Profile backup in front (Waymark Home's "Back up
 // customer data"). --toolkit is still accepted from older shortcuts and opens WayFile; the Toolkit page is gone.
-enum class EntryMode { Files, ProfileBackup, SelfTest };
+enum class EntryMode { Files, ProfileBackup, SelfTest, SystemOverview };
 inline bool EntryWord(const wchar_t* value,const wchar_t* expected) {
     unsigned i=0; while (value[i] && expected[i] && value[i]==expected[i]) ++i;
     return value[i]==expected[i];
@@ -22,6 +22,7 @@ inline EntryMode ParseEntryMode(const wchar_t* command) {
             if (EntryWord(token,L"--self-test")) selfTest=true;
             else if (EntryWord(token,L"--files") || EntryWord(token,L"--toolkit")) mode=EntryMode::Files;
             else if (EntryWord(token,L"--profile-backup")) mode=EntryMode::ProfileBackup;
+            else if (EntryWord(token,L"--system-overview")) mode=EntryMode::SystemOverview;
         }
     }
     return selfTest ? EntryMode::SelfTest : mode;

@@ -104,6 +104,8 @@ cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\knowledge_base-test
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\windows_events-tests.obj" tests\windows_events_tests.cpp /link /subsystem:console /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%OUT%\windows_events-tests.exe"
 if errorlevel 1 exit /b 1
+cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\drive_history-tests.obj" tests\drive_history_tests.cpp /link /subsystem:console /out:"%OUT%\drive_history-tests.exe"
+if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\waylate_ui-tests.obj" tests\waylate_ui_tests.cpp /link /subsystem:console /out:"%OUT%\waylate_ui-tests.exe"
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /DTEMP_CLEANER_FORCE_PREVIEW /Fo"%OUT%\cleaner-preview.obj" src\temp_cleaner.cpp "%OUT%\cleaner.res" /link /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%OUT%\WaymarkWayClean-preview.exe"
@@ -121,7 +123,7 @@ for %%N in (FAST_SETUP FAST_UNINSTALL) do (
  if errorlevel 1 exit /b 1
 )
 rem The unit tests share one set of flags: one /MP compile uses every core, then each test links on its own.
-set "TESTS=imaging_scroll_paint pe_builder pe_hub_dpi imaging_small_screen support_compact_layout recovery_async_ui network_import_ui home_theme shared_theme windows_recovery windows_fixes temp_cleaner disk_image_clone native_layout home_model home_updates home_entry workspace_model home_scroll home_launch report_io image_worker_startup recovery_dpi recovery_metadata native_diagnostics physical_clone physical_clone_ui image_naming progress_card bootstrap_ui distribution waymark_job network_filter atomic_bytes app_preferences app_preferences_provider workspace_routes home_preferences waymark_preferences waymark_session home_desktop desktop_preferences_schema desktop_info_ui window_bounds clone_discovery_lock drive_health"
+set "TESTS=imaging_scroll_paint pe_builder pe_hub_dpi imaging_small_screen support_compact_layout recovery_async_ui network_import_ui home_theme shared_theme windows_recovery windows_fixes temp_cleaner disk_image_clone native_layout home_model home_updates home_entry workspace_model home_scroll home_launch report_io image_worker_startup recovery_dpi recovery_metadata native_diagnostics physical_clone physical_clone_ui image_naming progress_card bootstrap_ui distribution waymark_job network_filter atomic_bytes app_preferences app_preferences_provider workspace_routes home_preferences waymark_preferences waymark_session desktop_preferences_schema window_bounds clone_discovery_lock drive_health"
 set "SOURCES="
 for %%N in (%TESTS%) do call set "SOURCES=%%SOURCES%% tests\%%N_tests.cpp"
 cl /nologo /MP /c /std:c++17 /utf-8 /O1 /MT /EHsc %WAYMARK_IDENTITY_CL% /I tests\fixtures /Fo"%OUT%\\" %SOURCES%

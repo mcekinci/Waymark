@@ -5,6 +5,7 @@
 #define _UNICODE
 #define NOMINMAX
 #include "waybsod_core.hpp"
+#include "file_version.hpp"
 #include "crash_dump_readiness.hpp"
 #include "offline_windows.hpp"
 #include "tool_links.hpp"
@@ -22,7 +23,7 @@
 #pragma comment(lib,"wevtapi.lib")
 namespace {
 using namespace waybsod;
-enum {idHeading=10,idSubtitle,idWindows,idRescan,idSummary,idBanner,idCrashTitle,idCrashes,idDriverTitle,idDrivers,idDetail,idSave,idCopy,idStatus,idClose,idSuggested,idRelated,idScanDetails};
+enum {idHeading=10,idSubtitle,idWindows,idRescan,idSummary,idBanner,idCrashTitle,idCrashes,idDriverTitle,idDrivers,idDetail,idSave,idCopy,idStatus,idClose,idSuggested,idRelated,idScanDetails,idSuggested2};
 enum CrashColumn {WhenColumn,CodeColumn,CauseColumn,ConfidenceColumn,SourceColumn,CrashColumns};
 enum DriverColumn {NameColumn,PublisherColumn,VersionColumn,InstalledColumn,StackColumn,DriverColumns};
 constexpr UINT ScanDone=WM_APP+1;
@@ -49,8 +50,7 @@ DriverInfo readDriver(const std::wstring& windows,const std::wstring& name,const
  if(path.empty())if(const auto it=store.find(lower(name));it!=store.end())path=it->second;
  if(path.empty())return info;
  info.found=true;WIN32_FILE_ATTRIBUTE_DATA a{};if(GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&a))info.installed=ticks(a.ftCreationTime);
- DWORD ignored=0;const DWORD size=GetFileVersionInfoSizeW(path.c_str(),&ignored);if(!size)return info;
- std::vector<BYTE> block(size);if(!GetFileVersionInfoW(path.c_str(),0,size,block.data()))return info;
+ auto block=fileVersionBlock(path);if(block.empty())return info;
  VS_FIXEDFILEINFO* fixed=nullptr;UINT len=0;
  if(VerQueryValueW(block.data(),L"\\",reinterpret_cast<void**>(&fixed),&len)&&fixed&&len>=sizeof(VS_FIXEDFILEINFO)){wchar_t v[48];swprintf_s(v,L"%u.%u.%u.%u",HIWORD(fixed->dwFileVersionMS),LOWORD(fixed->dwFileVersionMS),HIWORD(fixed->dwFileVersionLS),LOWORD(fixed->dwFileVersionLS));info.version=v;}
  struct Lang {WORD language,codepage;}* langs=nullptr;
@@ -241,7 +241,7 @@ std::vector<std::wstring> installs(){
 std::wstring askedWindows(){int n=0;std::wstring out;if(auto** args=CommandLineToArgvW(GetCommandLineW(),&n)){if(n==3&&!_wcsicmp(args[1],L"--windows"))out=args[2];LocalFree(args);}
  while(!out.empty()&&(out.back()==L'\\'||out.back()==L'/'))out.pop_back();return out;}
 struct App {
- HWND window=nullptr,heading=nullptr,subtitle=nullptr,windowsBox=nullptr,rescan=nullptr,summary=nullptr,banner=nullptr,crashTitle=nullptr,crashes=nullptr,driverTitle=nullptr,drivers=nullptr,detail=nullptr,scanDetails=nullptr,related=nullptr,suggested=nullptr,save=nullptr,copy=nullptr,status=nullptr,close=nullptr;
+ HWND window=nullptr,heading=nullptr,subtitle=nullptr,windowsBox=nullptr,rescan=nullptr,summary=nullptr,banner=nullptr,crashTitle=nullptr,crashes=nullptr,driverTitle=nullptr,drivers=nullptr,detail=nullptr,scanDetails=nullptr,related=nullptr,suggested=nullptr,suggested2=nullptr,save=nullptr,copy=nullptr,status=nullptr,close=nullptr;
  HIMAGELIST rows=nullptr;std::vector<std::wstring> places;std::unique_ptr<Scan> scan;bool busy=false,preview=false;std::size_t current=0;
  std::vector<std::size_t> driverRows; // the selected crash's modules: stack ones first, in stack order, then by name
  std::wstring message;ULONGLONG messageUntil=0;std::uint64_t dumpRoute=0;
@@ -341,27 +341,30 @@ std::wstring recommendation(const Crash& c){
  return toolFor(code?code->area:Area::Driver,c.cause.confidence>=Confidence::Medium?c.cause.driver:L"");
 }
 std::wstring tipName(const std::wstring& advice){const auto end=advice.find(L':');return end==std::wstring::npos?L"":advice.substr(0,end);}
-std::wstring suggestionMarkup(const std::wstring& name){
+// A suggested tool gets a link button only when this installation can open it.
+bool routable(const std::wstring& name){
  const auto* route=suggestedRoute(name);
- if(route&&(app.preview||!suggestedPath(*route).empty()))return L"<a id=\""+name+L"\">"+name+L"</a>";
- return name;
+ return route&&(app.preview||!suggestedPath(*route).empty());
 }
+std::wstring suggestedNames[2];
 void refreshSuggestion(){
- std::wstring text;
+ std::vector<std::wstring> names;
  const auto* current=selected();
  const bool related=current&&!current->related.empty();
  ShowWindow(app.related,related?SW_SHOWNA:SW_HIDE);
  if(const auto* c=current;c&&!related){
   const auto name=tipName(recommendation(*c));
-  const auto markup=suggestionMarkup(name);
-  if(markup!=name)text=L"Open "+markup;
+  if(routable(name))names.push_back(name);
  }else if(app.scan&&!app.busy&&app.scan->crashes.empty()){
-  const auto late=suggestionMarkup(L"WayLate"),drive=suggestionMarkup(L"Drive Health");
-  if(late!=L"WayLate"||drive!=L"Drive Health")text=L"Check "+late+L" or "+drive;
+  for(const wchar_t* name:{L"WayLate",L"Drive Health"})if(routable(name))names.push_back(name);
  }
- const bool shown=(GetWindowLongPtrW(app.suggested,GWL_STYLE)&WS_VISIBLE)!=0;
- setLabel(app.suggested,text);
- if(shown!=!text.empty())ShowWindow(app.suggested,text.empty()?SW_HIDE:SW_SHOWNA);
+ HWND buttons[2]={app.suggested,app.suggested2};
+ for(int i=0;i<2;++i){
+  suggestedNames[i]=i<int(names.size())?names[i]:L"";
+  const bool shown=(GetWindowLongPtrW(buttons[i],GWL_STYLE)&WS_VISIBLE)!=0;
+  if(!suggestedNames[i].empty())setLabel(buttons[i],L"Open "+suggestedNames[i]);
+  if(shown==suggestedNames[i].empty())ShowWindow(buttons[i],suggestedNames[i].empty()?SW_HIDE:SW_SHOWNA);
+ }
  layout();
 }
 void drawDetail(HDC dc,RECT area){
@@ -536,7 +539,10 @@ void layout(){
  const int inset=compact?8:12;
  ui::place(app.detail,rx+14,ry+inset,rw-28,std::max(1,rh-(suggested?50:2*inset)));
  ui::place(app.related,rx+14,ry+rh-36,174,30);
- ui::place(app.suggested,rx+14,ry+rh-30,rw-28,22);
+ const auto linkWidth=[](HWND b){wchar_t s[64]{};GetWindowTextW(b,s,64);return MulDiv(ui::textPx(b,ui::body,s),96,static_cast<int>(ui::dpi))+24;};
+ const int first=std::min(linkWidth(app.suggested),rw-28);
+ ui::place(app.suggested,rx+14,ry+rh-32,first,26);
+ ui::place(app.suggested2,rx+14+first+6,ry+rh-32,std::max(1,std::min(linkWidth(app.suggested2),rw-34-first)),26);
  const auto fit=[](HWND list,std::initializer_list<int> fixed,int width){const int room=width-16-MulDiv(ui::scrollbarWidth(list),96,static_cast<int>(ui::dpi))-6;int used=0;for(int i:fixed)used+=i;int col=0;
   ListView_SetColumnWidth(list,col++,ui::d(std::max(140,room-used)));for(int i:fixed)ListView_SetColumnWidth(list,col++,ui::d(i));};
  fit(app.crashes,{200,cardW>=760?160:120,110,cardW>=760?120:0},cardW);fit(app.drivers,{cardW>=760?220:150,cardW>=760?120:0,96,110},cardW);
@@ -573,8 +579,9 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   app.related=ui::button(w,L"View related events",idRelated);SetPropW(app.related,L"WaymarkLink",(HANDLE)1);ShowWindow(app.related,SW_HIDE);
   app.scanDetails=ui::button(w,L"Scan details",idScanDetails);SetPropW(app.scanDetails,L"WaymarkLink",(HANDLE)1);ShowWindow(app.scanDetails,SW_HIDE);
   app.status=ui::text(w,L"",idStatus,ui::captionFont,SS_LEFT|SS_NOPREFIX);ui::secondary(app.status);
-  app.suggested=CreateWindowExW(0,WC_LINK,L"",WS_CHILD|WS_TABSTOP|LWS_TRANSPARENT,0,0,1,1,w,(HMENU)(INT_PTR)idSuggested,nullptr,nullptr);
-  SendMessageW(app.suggested,WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),FALSE);
+  for(auto [slot,id]:{std::pair<HWND*,int>{&app.suggested,idSuggested},{&app.suggested2,idSuggested2}}){
+   *slot=ui::button(w,L"",id);SetPropW(*slot,L"WaymarkLink",(HANDLE)1);ShowWindow(*slot,SW_HIDE);
+  }
   SetTimer(w,1,1000,nullptr);layout();startScan();return 0;}
  case ScanDone:{std::unique_ptr<Scan> result(reinterpret_cast<Scan*>(b));app.scan=std::move(result);app.busy=false;
   if(app.dumpRoute){
@@ -607,9 +614,23 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   if(id==idDetail){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawDetail(q->hDC,q->rcItem);});return TRUE;}
   if(ui::drawButton(b))return TRUE;break;}
  case WM_NOTIFY:{auto header=reinterpret_cast<NMHDR*>(b);
-  if(header->hwndFrom==app.suggested&&(header->code==NM_CLICK||header->code==NM_RETURN)){
+  if(header->hwndFrom==app.crashes){
+   if(header->code==NM_CUSTOMDRAW)return drawCrashRow(reinterpret_cast<NMLVCUSTOMDRAW*>(b));
+   if(header->code==LVN_GETDISPINFOW){auto info=reinterpret_cast<NMLVDISPINFOW*>(b);const auto row=static_cast<std::size_t>(info->item.iItem);if(app.scan&&row<app.scan->crashes.size()&&(info->item.mask&LVIF_TEXT)&&info->item.pszText)wcsncpy_s(info->item.pszText,static_cast<std::size_t>(info->item.cchTextMax),crashCell(row,info->item.iSubItem).c_str(),_TRUNCATE);return 0;}
+   if(header->code==LVN_ITEMCHANGED){const auto* changed=reinterpret_cast<NMLISTVIEW*>(b);if((changed->uNewState&LVIS_SELECTED)&&!(changed->uOldState&LVIS_SELECTED)){app.current=static_cast<std::size_t>(changed->iItem);showDrivers();}return 0;}
+  }
+  if(header->hwndFrom==app.drivers){
+   if(header->code==NM_CUSTOMDRAW)return drawDriverRow(reinterpret_cast<NMLVCUSTOMDRAW*>(b));
+   if(header->code==LVN_GETDISPINFOW){auto info=reinterpret_cast<NMLVDISPINFOW*>(b);const auto row=static_cast<std::size_t>(info->item.iItem);const auto* x=selected();if(x&&row<app.driverRows.size()&&(info->item.mask&LVIF_TEXT)&&info->item.pszText)wcsncpy_s(info->item.pszText,static_cast<std::size_t>(info->item.cchTextMax),driverCell(*x,row,info->item.iSubItem).c_str(),_TRUNCATE);return 0;}
+  }
+  break;}
+ case WM_COMMAND:{
+  const int id=LOWORD(a);
+  if(id==idWindows&&HIWORD(a)==CBN_SELCHANGE){startScan();return 0;}
+  if(HIWORD(a)!=BN_CLICKED)return 0;
+  if(id==idSuggested||id==idSuggested2){
    if(app.preview)return 0;
-   const auto* tool=suggestedRoute(reinterpret_cast<NMLINK*>(b)->item.szID);
+   const auto* tool=id==idSuggested2?suggestedRoute(suggestedNames[1]):suggestedRoute(suggestedNames[0]);
    if(tool){
     const auto path=suggestedPath(*tool);
     std::wstring args=tool->args?tool->args:L"";
@@ -625,20 +646,6 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
    }
    return 0;
   }
-  if(header->hwndFrom==app.crashes){
-   if(header->code==NM_CUSTOMDRAW)return drawCrashRow(reinterpret_cast<NMLVCUSTOMDRAW*>(b));
-   if(header->code==LVN_GETDISPINFOW){auto info=reinterpret_cast<NMLVDISPINFOW*>(b);const auto row=static_cast<std::size_t>(info->item.iItem);if(app.scan&&row<app.scan->crashes.size()&&(info->item.mask&LVIF_TEXT)&&info->item.pszText)wcsncpy_s(info->item.pszText,static_cast<std::size_t>(info->item.cchTextMax),crashCell(row,info->item.iSubItem).c_str(),_TRUNCATE);return 0;}
-   if(header->code==LVN_ITEMCHANGED){const auto* changed=reinterpret_cast<NMLISTVIEW*>(b);if((changed->uNewState&LVIS_SELECTED)&&!(changed->uOldState&LVIS_SELECTED)){app.current=static_cast<std::size_t>(changed->iItem);showDrivers();}return 0;}
-  }
-  if(header->hwndFrom==app.drivers){
-   if(header->code==NM_CUSTOMDRAW)return drawDriverRow(reinterpret_cast<NMLVCUSTOMDRAW*>(b));
-   if(header->code==LVN_GETDISPINFOW){auto info=reinterpret_cast<NMLVDISPINFOW*>(b);const auto row=static_cast<std::size_t>(info->item.iItem);const auto* x=selected();if(x&&row<app.driverRows.size()&&(info->item.mask&LVIF_TEXT)&&info->item.pszText)wcsncpy_s(info->item.pszText,static_cast<std::size_t>(info->item.cchTextMax),driverCell(*x,row,info->item.iSubItem).c_str(),_TRUNCATE);return 0;}
-  }
-  break;}
- case WM_COMMAND:{
-  const int id=LOWORD(a);
-  if(id==idWindows&&HIWORD(a)==CBN_SELCHANGE){startScan();return 0;}
-  if(HIWORD(a)!=BN_CLICKED)return 0;
   if(id==idRelated){
    if(const auto* c=selected())ui::notify(w,L"WayBSOD",L"Related System events",c->related.c_str(),TD_INFORMATION_ICON);
    return 0;

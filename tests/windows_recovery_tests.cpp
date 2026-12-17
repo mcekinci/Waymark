@@ -14,9 +14,9 @@ struct MockFS:FileSystem {
  bool BootPartition(const std::wstring&,const std::wstring&,bool,std::wstring& e)override{if(!partitionOK)e=L"Partition mismatch";return partitionOK;}
  std::string diskSerial="fixture-serial";
  unsigned long long diskBytes=4096;
- unsigned long diskNumber=2;
+ unsigned long diskNumber=2,diskSignature=0;
  bool ReadDiskIdentity(const std::wstring&,DiskIdentity& id,std::wstring&)override{
-  id={diskNumber,diskBytes,diskSerial};return !diskSerial.empty();
+  id={diskNumber,diskBytes,diskSerial,diskSignature};return !diskSerial.empty()||diskSignature;
  }
  BootCodeIdentity bootCode{L"fixture-volume",{2,4096,"fixture-serial"},11,1,512,2048,7,29};
  bool ReadBootCodeIdentity(const std::wstring&,BootCodeIdentity& out)override{out=bootCode;return true;}
@@ -113,6 +113,8 @@ int main(){unsigned count=0,failed=0;auto check=[&](bool ok,const char* label){+
  Command c;MockFS fs;Target t;std::wstring err;
  {using namespace recovery_metadata;Image target{IMAGE_FILE_MACHINE_AMD64,10,0,22621,100},tool{IMAGE_FILE_MACHINE_AMD64,10,0,26100,200};
  check(ToolSupports(target,tool,26100,IMAGE_FILE_MACHINE_AMD64,true,err),"matching modern native servicing facts accepted");
+ {wchar_t system[MAX_PATH]{};GetSystemDirectoryW(system,MAX_PATH);Image kernel;
+  check(ReadImage(std::wstring(system)+L"\\kernel32.dll",kernel)&&kernel.major==10&&kernel.build>=10240,"real Windows file versions are read (no 6.2 compatibility version in a program without a Windows 10 manifest)");}
  tool.build=19041;check(!ToolSupports(target,tool,19045,IMAGE_FILE_MACHINE_AMD64,false,err),"Windows 10 DISM cannot service a Windows 11 target");tool.build=26100;
  target.machine=IMAGE_FILE_MACHINE_I386;check(!ToolSupports(target,tool,26100,IMAGE_FILE_MACHINE_AMD64,true,err),"x64 PE rejects an x86 target in the offered workflow");target.machine=IMAGE_FILE_MACHINE_AMD64;
  target.build=7601;check(!ToolSupports(target,tool,26100,IMAGE_FILE_MACHINE_AMD64,false,err),"Windows 11 environment rejects Windows 7 target");target.build=22621;
@@ -182,6 +184,15 @@ int main(){unsigned count=0,failed=0;auto check=[&](bool ok,const char* label){+
   check(!RecheckMbr2Gpt(fs,LR"(D:\Windows)",c,err),"a changed byte length is refused");
   fs.diskBytes/=2;++fs.diskNumber;
   check(!RecheckMbr2Gpt(fs,LR"(D:\Windows)",c,err),"a changed disk number is refused");--fs.diskNumber;
+  check(c.facts.find(L"no serial")==std::wstring::npos,"a disk with a serial gets no no-serial note");
+  fs.diskSerial.clear();fs.diskSignature=0x1234abcd;
+  check(BuildMbr2Gpt(fs,LR"(D:\Windows)",LR"(C:\Windows\System32)",true,c,err)&&c.facts.find(L"no serial number")!=std::wstring::npos,"a disk with no serial is accepted by its MBR signature and the review says so");
+  check(RecheckMbr2Gpt(fs,LR"(D:\Windows)",c,err),"the same signature passes the prelaunch check");
+  fs.diskSignature=0x1234abce;check(!RecheckMbr2Gpt(fs,LR"(D:\Windows)",c,err),"a changed MBR signature is refused when there is no serial");
+  fs.diskSignature=0x1234abcd;fs.diskBytes*=2;check(!RecheckMbr2Gpt(fs,LR"(D:\Windows)",c,err),"a changed size is refused when there is no serial");fs.diskBytes/=2;
+  fs.diskSerial="appeared";check(!RecheckMbr2Gpt(fs,LR"(D:\Windows)",c,err),"a serial appearing after a no-serial review is refused");
+  fs.diskSerial.clear();fs.diskSignature=0;check(!BuildMbr2Gpt(fs,LR"(D:\Windows)",LR"(C:\Windows\System32)",true,c,err),"no serial and no signature is still refused");
+  fs.diskSerial="fixture-serial";
   fs.missing.insert(LR"(c:\windows\system32\mbr2gpt.exe)");
   check(!BuildMbr2Gpt(fs,LR"(D:\Windows)",LR"(C:\Windows\System32)",true,c,err),"missing PE MBR2GPT blocks conversion even when the offline copy exists");fs.missing.clear();
   fs.mbrDisk=false;check(!BuildMbr2Gpt(fs,LR"(D:\Windows)",LR"(C:\Windows\System32)",true,c,err),"a GPT disk is not converted");fs.mbrDisk=true;
@@ -199,6 +210,12 @@ int main(){unsigned count=0,failed=0;auto check=[&](bool ok,const char* label){+
   changed=saved;changed.offset+=512;attempt(changed);
   check(reads==3&&!starts&&err.find(L"was not started")!=err.npos,"changed mapping, physical disk, and extent block Bootsect");
   attempt(saved);check(starts==1,"reviewed Bootsect identity permits launch");
+  {auto keep=fs.bootCode;fs.bootCode.disk.serial.clear();fs.bootCode.disk.signature=11;
+   check(BuildBootCode(fs,LR"(D:\Windows)",LR"(S:\)",LR"(C:\Windows\System32)",c,err)&&c.facts.find(L"no serial number")!=std::wstring::npos,"Bootsect accepts a disk with no serial by its MBR signature and says so");
+   auto other=fs.bootCode;other.disk.signature=12;starts=0;attempt(other);check(!starts,"a changed signature blocks Bootsect on a disk with no serial");
+   attempt(fs.bootCode);check(starts==1,"the same no-serial disk permits Bootsect");
+   fs.bootCode.disk.signature=0;check(!BuildBootCode(fs,LR"(D:\Windows)",LR"(S:\)",LR"(C:\Windows\System32)",c,err),"no serial and no signature still blocks Bootsect");
+   fs.bootCode=keep;check(BuildBootCode(fs,LR"(D:\Windows)",LR"(S:\)",LR"(C:\Windows\System32)",c,err),"restored reviewed command");}
   fs.partitionOK=false;check(!BuildBootCode(fs,LR"(D:\Windows)",LR"(S:\)",LR"(C:\Windows\System32)",c,err),"boot code needs the active MBR partition of the same disk");fs.partitionOK=true;
   fs.missing.insert(LR"(c:\windows\system32\bootsect.exe)");check(!BuildBootCode(fs,LR"(D:\Windows)",LR"(S:\)",LR"(C:\Windows\System32)",c,err),"bootsect must exist");fs.missing.clear();
   const std::wstring store=L"Windows Boot Manager\r\n--------------------\r\nidentifier              {9dea862c-5cdd-4e70-acc1-f32b344d4795}\r\ndevice                  partition=S:\r\ndefault                 {aaaa}\r\n\r\n"

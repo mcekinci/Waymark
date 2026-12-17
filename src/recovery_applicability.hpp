@@ -3,15 +3,16 @@
 #include <string>
 #include <vector>
 #include <set>
-#pragma comment(lib,"version.lib")
+#include "file_version.hpp"
+#include "offline_windows.hpp"
 namespace recovery_metadata {
 struct Image {WORD machine=0;DWORD major=0,minor=0,build=0,revision=0;};
 inline bool ReadImage(const std::wstring& path,Image& out){
  HANDLE h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);if(h==INVALID_HANDLE_VALUE)return false;
  IMAGE_DOS_HEADER dos{};DWORD got=0;bool ok=ReadFile(h,&dos,sizeof(dos),&got,nullptr)&&got==sizeof(dos)&&dos.e_magic==IMAGE_DOS_SIGNATURE&&dos.e_lfanew>=sizeof(dos)&&dos.e_lfanew<16*1024*1024;
  DWORD signature=0;IMAGE_FILE_HEADER header{};if(ok){SetFilePointer(h,dos.e_lfanew,nullptr,FILE_BEGIN);ok=ReadFile(h,&signature,4,&got,nullptr)&&signature==IMAGE_NT_SIGNATURE&&ReadFile(h,&header,sizeof(header),&got,nullptr)&&got==sizeof(header);}
- DWORD dummy=0,size=ok?GetFileVersionInfoSizeW(path.c_str(),&dummy):0;std::vector<BYTE> data(size);VS_FIXEDFILEINFO* version=nullptr;UINT bytes=0;
- ok=ok&&size&&GetFileVersionInfoW(path.c_str(),0,size,data.data())&&VerQueryValueW(data.data(),L"\\",(void**)&version,&bytes)&&bytes>=sizeof(*version)&&version->dwSignature==0xfeef04bd;
+ auto data=ok?fileVersionBlock(path):std::vector<BYTE>{};VS_FIXEDFILEINFO* version=nullptr;UINT bytes=0;
+ ok=ok&&!data.empty()&&VerQueryValueW(data.data(),L"\\",(void**)&version,&bytes)&&bytes>=sizeof(*version)&&version->dwSignature==0xfeef04bd;
  if(ok){out.machine=header.Machine;out.major=HIWORD(version->dwFileVersionMS);out.minor=LOWORD(version->dwFileVersionMS);out.build=HIWORD(version->dwFileVersionLS);out.revision=LOWORD(version->dwFileVersionLS);}CloseHandle(h);return ok;
 }
 inline std::wstring Describe(const Image& i){return (i.machine==IMAGE_FILE_MACHINE_AMD64?L"x64 ":i.machine==IMAGE_FILE_MACHINE_I386?L"x86 ":i.machine==IMAGE_FILE_MACHINE_ARM64?L"ARM64 ":L"Unknown architecture ")+std::to_wstring(i.major)+L"."+std::to_wstring(i.minor)+L"."+std::to_wstring(i.build)+L"."+std::to_wstring(i.revision);}
@@ -45,12 +46,14 @@ inline SourceFacts ReadSourceFacts(const std::wstring& windows){
  // Running hives already have an authoritative mounted view. RegLoadAppKey on
  // their backing files can fail even when the live keys are readable.
  if(RunningDirectory(windows)){HKEY software=nullptr;if(RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"SOFTWARE",0,KEY_READ|KEY_WOW64_64KEY,&software)!=ERROR_SUCCESS)return {};auto out=FactsFromKeys(software,L"Microsoft\\Windows NT\\CurrentVersion",HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet\\Control\\MUI\\UILanguages");RegCloseKey(software);return out;}
- SourceFacts out;HKEY software=nullptr,system=nullptr;
- if(RegLoadAppKeyW((windows+L"\\System32\\config\\SOFTWARE").c_str(),&software,KEY_READ,REG_PROCESS_APPKEY,0)!=ERROR_SUCCESS)return out;
- if(RegLoadAppKeyW((windows+L"\\System32\\config\\SYSTEM").c_str(),&system,KEY_READ,REG_PROCESS_APPKEY,0)!=ERROR_SUCCESS){RegCloseKey(software);return out;}
+ SourceFacts out;
+ // Private read-only copies: the offline Windows' own hive files are never loaded or locked.
+ offline_windows::HiveCopy softwareCopy(windows+L"\\System32\\config\\SOFTWARE"),systemCopy(windows+L"\\System32\\config\\SYSTEM");
+ if(!softwareCopy.key||!systemCopy.key)return out;
+ const HKEY software=softwareCopy.key,system=systemCopy.key;
  DWORD current=0,size=sizeof(current);bool selected=RegGetValueW(system,L"Select",L"Current",RRF_RT_REG_DWORD,nullptr,&current,&size)==ERROR_SUCCESS;wchar_t path[100]{};swprintf_s(path,L"ControlSet%03lu\\Control\\MUI\\UILanguages",current);
  if(selected)out=FactsFromKeys(software,L"Microsoft\\Windows NT\\CurrentVersion",system,path);
- RegCloseKey(system);RegCloseKey(software);return out;
+ return out;
 }
 inline bool SourceSupports(const Image& target,const Image& source,const SourceFacts& t,const SourceFacts& s,std::wstring& error){
  if(!t.known||!s.known){error=L"Repair-source edition, cumulative-update level or installed languages could not be verified from the read-only hives.";return false;}

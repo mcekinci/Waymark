@@ -15,7 +15,9 @@
 #include <winsock2.h>
 #include <iphlpapi.h>
 #pragma comment(lib,"iphlpapi.lib")
+#include <shlobj.h>
 #pragma comment(lib,"shell32.lib")
+#pragma comment(lib,"ole32.lib")
 #pragma comment(lib,"user32.lib")
 #pragma comment(lib,"advapi32.lib")
 struct Tool {const wchar_t* name;const wchar_t* description;const wchar_t* path;int icon;};
@@ -159,5 +161,13 @@ static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted
  case WM_SETTINGCHANGE:if(!ui::settingsChanged(a,b))return 0;[[fallthrough]];case WM_THEMECHANGED:case WM_SYSCOLORCHANGE:ui::changeDpi(w,MAKELONG(ui::dpi,ui::dpi),0);for(int i=0;i<ToolCount;++i)SetPropW(buttons[i],L"WaymarkTileIcon",ui::icon(tools[i].icon,40));layoutHub(w);return 0;
  case WM_DESTROY:ui::cleanup();PostQuitMessage(0);return 0;
  }return DefWindowProcW(w,m,a,b);}
-int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show){int n{};auto args=CommandLineToArgvW(GetCommandLineW(),&n);if(args&&n==3&&!wcscmp(args[1],L"--self-test")){FILE* f{};if(_wfopen_s(&f,args[2],L"wb")){LocalFree(args);return 2;}int failures=0,checked=0;for(auto& t:tools){if(!t.path){fprintf(f,"SKIP %ls (no native payload)\n",t.name);continue;}++checked;bool ok=exists(root()+t.path);if(!ok)++failures;fprintf(f,"%s %ls\n",ok?"PASS":"FAIL",t.name);}fprintf(f,"%d payload routes, %d failures; no tools launched.\n",checked,failures);fclose(f);LocalFree(args);return failures?1:0;}if(args)LocalFree(args);SetEnvironmentVariableW(L"WAYMARK_OWNER_EXE",nullptr);SetEnvironmentVariableW(L"WAYMARK_RUNTIME_ROOT",nullptr);ui::awareness();INITCOMMONCONTROLSEX c{sizeof(c),ICC_STANDARD_CLASSES};InitCommonControlsEx(&c);WNDCLASSW wc{};wc.hInstance=instance;wc.lpszClassName=L"WaymarkPEHub";wc.lpfnWndProc=proc;wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);RegisterClassW(&wc);HWND w=CreateWindowExW(WS_EX_COMPOSITED,wc.lpszClassName,L"Waymark - Recovery Hub",WS_OVERLAPPEDWINDOW|WS_VSCROLL|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,900,720,nullptr,nullptr,instance,nullptr);if(!w)return 1;ui::initialSize(w,1040,720);ShowWindow(w,show);MSG msg;while(GetMessageW(&msg,nullptr,0,0)>0){if(!IsDialogMessageW(w,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}}return(int)msg.wParam;}
+// Windows PE starts the hub as SYSTEM with no LOCALAPPDATA variable, so %LOCALAPPDATA%\Waymark (hive copies, reports,
+// settings) was unavailable to every tool. The hub sets it once; the tools it starts inherit it.
+static void localAppData(){
+ if(GetEnvironmentVariableW(L"LOCALAPPDATA",nullptr,0))return;
+ PWSTR path=nullptr;
+ if(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_CREATE,nullptr,&path)))SetEnvironmentVariableW(L"LOCALAPPDATA",path);
+ CoTaskMemFree(path);
+}
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show){int n{};auto args=CommandLineToArgvW(GetCommandLineW(),&n);if(args&&n==3&&!wcscmp(args[1],L"--self-test")){FILE* f{};if(_wfopen_s(&f,args[2],L"wb")){LocalFree(args);return 2;}int failures=0,checked=0;for(auto& t:tools){if(!t.path){fprintf(f,"SKIP %ls (no native payload)\n",t.name);continue;}++checked;bool ok=exists(root()+t.path);if(!ok)++failures;fprintf(f,"%s %ls\n",ok?"PASS":"FAIL",t.name);}fprintf(f,"%d payload routes, %d failures; no tools launched.\n",checked,failures);fclose(f);LocalFree(args);return failures?1:0;}if(args)LocalFree(args);localAppData();SetEnvironmentVariableW(L"WAYMARK_OWNER_EXE",nullptr);SetEnvironmentVariableW(L"WAYMARK_RUNTIME_ROOT",nullptr);ui::awareness();INITCOMMONCONTROLSEX c{sizeof(c),ICC_STANDARD_CLASSES};InitCommonControlsEx(&c);WNDCLASSW wc{};wc.hInstance=instance;wc.lpszClassName=L"WaymarkPEHub";wc.lpfnWndProc=proc;wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);RegisterClassW(&wc);HWND w=CreateWindowExW(WS_EX_COMPOSITED,wc.lpszClassName,L"Waymark - Recovery Hub",WS_OVERLAPPEDWINDOW|WS_VSCROLL|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,900,720,nullptr,nullptr,instance,nullptr);if(!w)return 1;ui::initialSize(w,1040,720);ShowWindow(w,show);MSG msg;while(GetMessageW(&msg,nullptr,0,0)>0){if(!IsDialogMessageW(w,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}}return(int)msg.wParam;}
 

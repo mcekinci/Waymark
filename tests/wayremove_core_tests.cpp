@@ -133,8 +133,23 @@ int main() {
     child.parentKey = L"Atlas";
     check(visiblePrograms({mirror, atlas, user, update, system, minor, child, Program{}}, false).size() == 2,
           "default rules and cross-view duplicate");
-    check(visiblePrograms({mirror, atlas, user, update, system, minor, child, Program{}}, true).size() == 6,
-          "show system and updates but never nameless");
+    check(visiblePrograms({mirror, atlas, user, update, system, minor, child, Program{}}, true).size() == 4,
+          "System apps view: only system entries and updates, never nameless");
+    {
+        Program tool;
+        tool.name = L"Atlas Viewer 2.1";
+        tool.publisher = L"Atlas Labs";
+        tool.version = L"2.1";
+        const std::vector<std::wstring> roots{L"C:\\Program Files", L"C:\\Program Files (x86)"};
+        check(guessedLocation(tool, {L"C:\\Program Files\\Atlas Labs\\Atlas Viewer\\bin\\viewer.exe"}, roots) ==
+              L"C:\\Program Files\\Atlas Labs\\Atlas Viewer", "install folder from the icon path");
+        check(guessedLocation(tool, {L"C:\\Program Files\\Atlas Labs\\viewer.exe"}, roots).empty(),
+              "publisher folder is never guessed");
+        check(guessedLocation(tool, {L"D:\\Tools\\Atlas Viewer\\viewer.exe", L""}, roots).empty(),
+              "only below Program Files");
+        check(guessedLocation(tool, {L"C:\\Program Files\\Atlas Viewer\\a\\b\\c\\viewer.exe"}, roots).empty(),
+              "at most three levels up");
+    }
     check(visiblePrograms({mirror, atlas}, false).front().source == Source::HKLM64, "prefer native product row");
     auto renamed = atlas;
     renamed.key += L"-independent";
@@ -154,6 +169,113 @@ int main() {
     check(parseCommand(L"msiexec.exe /i" + code + L" /x {55555555-5555-5555-5555-555555555555}").executable.empty(),
           "second MSI operation refused");
     check(parseCommand(L"").executable.empty() && parseCommand(L"\"bad.exe /S").executable.empty(), "missing and malformed commands");
+    check(quietMsi(bareMsi).arguments == L"/X " + code + L" /qn", "an MSI product without a quiet command gets /qn");
+    check(quietMsi(msi).arguments == msi.arguments, "an MSI command that is already quiet or passive is kept");
+    check(quietMsi(parseCommand(L"MsiExec.exe /X" + code + L" /quiet")).arguments == L"/X " + code + L" /quiet", "/quiet is kept");
+    check(quietMsi(quoted).executable.empty(), "an EXE uninstaller has no quiet MSI form");
+    {
+        Program trial; trial.name = L"McAfee LiveSafe"; trial.publisher = L"McAfee, LLC";
+        check(!unwantedReason(trial).empty(), "a McAfee trial is suggested");
+        trial.systemComponent = true;
+        check(unwantedReason(trial).empty(), "a hidden entry is never suggested");
+        Program norton; norton.name = L"Norton Security"; norton.publisher = L"Gen Digital Inc.";
+        check(!unwantedReason(norton).empty(), "Norton from its own publisher is suggested");
+        norton.publisher = L"Acme";
+        check(unwantedReason(norton).empty(), "a Norton-named product from someone else is not suggested");
+        Program bar; bar.name = L"Ask Toolbar";
+        check(unwantedReason(bar) == L"Browser toolbar", "a toolbar is suggested");
+        for (const auto* name : {L"Dell SupportAssist", L"Lenovo Vantage Service", L"HP Support Assistant", L"Realtek Audio Driver",
+                                 L"Mozilla Firefox", L"Dropbox"})
+        {
+            Program keep; keep.name = name;
+            check(unwantedReason(keep).empty(), "makers' tools, drivers and normal programs are not suggested");
+        }
+        Program game; game.store = true; game.name = L"Candy Crush Saga";
+        game.key = L"Store\\king.com.CandyCrushSaga_1.0.0.0_x86__kgqvnymyfvs32";
+        check(unwantedReason(game) == L"Preinstalled game", "a King Store game is suggested");
+        Program solitaire = game; solitaire.key = L"Store\\Microsoft.MicrosoftSolitaireCollection_4.0.0.0_x64__8wekyb3d8bbwe";
+        check(!unwantedReason(solitaire).empty(), "the Solitaire package is suggested");
+        solitaire.key = L"Store\\Microsoft.MicrosoftSolitaireCollectionPlus_1.0.0.0_x64__8wekyb3d8bbwe";
+        check(unwantedReason(solitaire).empty(), "a Store package name must match exactly unless it is a prefix rule");
+        Program named = game; named.key = L"Store\\Contoso.Notes_1.0.0.0_x64__abc"; named.name = L"McAfee Notes";
+        check(unwantedReason(named).empty(), "Store apps match on the package, never on the display name");
+        Program desktop; desktop.name = L"king.com.CandyCrushSaga";
+        check(unwantedReason(desktop).empty(), "Store rules never match a desktop entry");
+    }
+    {
+        check(civilDay(L"20000101") == 10957 && civilDay(L"19700101") == -1 && civilDay(L"20261216") - civilDay(L"20261116") == 30 &&
+              civilDay(L"20240301") - civilDay(L"20240228") == 2 && civilDay(L"2026121") == -1 && civilDay(L"20261332") == -1,
+              "civil days");
+        check(rot13(L"P:\\Cebtenz Svyrf\\Npzr.rkr") == L"C:\\Program Files\\Acme.exe", "UserAssist ROT13");
+        check(officeLanguage(L"Microsoft 365 - fr-fr") == L"fr-fr" && officeLanguage(L"Microsoft OneNote - en-us") == L"en-us" &&
+              officeLanguage(L"Acme Suite - fr-fr").empty() && officeLanguage(L"Microsoft Teams - Meeting add-in").empty(),
+              "Office culture suffixes");
+        Facts facts;
+        facts.today = civilDay(L"20261216");
+        facts.setupDay = civilDay(L"20250310");
+        facts.openedKnown = true;
+        facts.provisioned = {L"spotifyab.spotifymusic"};
+        facts.languages = {L"en"};
+        facts.opened = {{L"c:\\program files\\photo tool\\photo.exe", facts.today - 3},
+                        {L"spotifyab.spotifymusic_zpdnekdrzrea0!spotify", facts.today - 400}};
+        facts.antivirus = {{L"mcafee livesafe", L"expired"}};
+
+        Program oem; oem.name = L"Acme Photo Deluxe"; oem.publisher = L"Acme Media"; oem.installDate = L"20250310";
+        oem.location = L"C:\\Program Files\\Acme Photo";
+        auto s = signalsFor(oem, facts, {});
+        check(s.cameWithPc && s.openedDaysAgo == -1, "installed on the setup day and never opened");
+        auto v = judge(oem, s);
+        check(v.level == Level::Look && !v.tickable && v.reason == L"Came with the PC and never opened" &&
+              v.context.find(L"Came with the PC.") != std::wstring::npos, "came with the PC and unused is worth a look, never ticked");
+        Program used = oem; used.location = L"C:\\Program Files\\Photo Tool";
+        s = signalsFor(used, facts, {});
+        check(s.openedDaysAgo == 3 && judge(used, s).level == Level::None &&
+              judge(used, s).context.find(L"Last opened 3 days ago.") != std::wstring::npos, "a program opened this week is fine");
+        Program later = oem; later.installDate = L"20260801";
+        s = signalsFor(later, facts, {});
+        check(!s.cameWithPc && judge(later, s).level == Level::None, "installed later and unused for under 6 months is fine");
+        later.installDate = L"20250601";
+        check(judge(later, signalsFor(later, facts, {})).level == Level::None,
+              "software the owner installed is never called unused without a last-opened date (CLI tools, services)");
+        Program noPlace = oem; noPlace.location.clear();
+        check(signalsFor(noPlace, facts, {}).openedDaysAgo == -2, "no install folder: last opened unknown, no claim");
+        Facts blind = facts; blind.openedKnown = false;
+        check(judge(oem, signalsFor(oem, blind, {})).level == Level::None, "without a run history nothing is called unused");
+        Program driver = oem; driver.name = L"Realtek Audio Console";
+        check(judge(driver, signalsFor(driver, facts, {})).level == Level::None, "drivers are never worth a look");
+        Program trial = later; trial.name = L"Acme Studio Trial"; trial.installDate = L"20261210";
+        check(judge(trial, signalsFor(trial, facts, {})).reason == L"Trial version", "trial wording");
+
+        Program spotify; spotify.store = true; spotify.name = L"Spotify"; spotify.publisher = L"Spotify AB";
+        spotify.key = L"Store\\SpotifyAB.SpotifyMusic_1.0.0.0_x86__zpdnekdrzrea0";
+        s = signalsFor(spotify, facts, {});
+        check(s.cameWithPc && s.openedDaysAgo == 400 && judge(spotify, s).reason == L"Not opened for over a year",
+              "a provisioned Store app matched by package family");
+        Program photos = spotify; photos.name = L"Photos"; photos.publisher = L"Microsoft Corporation";
+        photos.key = L"Store\\Microsoft.Windows.Photos_1.0.0.0_x64__8wekyb3d8bbwe";
+        check(judge(photos, signalsFor(photos, facts, {})).level == Level::None, "Microsoft's own Store apps are never worth a look");
+
+        Program av; av.name = L"McAfee LiveSafe";
+        check(judge(av, signalsFor(av, facts, {})).tickable, "a rule match is ticked by Tick suggested");
+        Program other; other.name = L"Contoso Antivirus Pro";
+        facts.antivirus.push_back({L"contoso antivirus pro", L"turned off"});
+        v = judge(other, signalsFor(other, facts, {}));
+        check(v.level == Level::Unwanted && v.tickable && v.reason.find(L"turned off") != std::wstring::npos,
+              "an antivirus Windows Security reports off is often unwanted");
+
+        Program french; french.name = L"Microsoft 365 - fr-fr";
+        Program english; english.name = L"Microsoft 365 - en-us";
+        v = judge(french, signalsFor(french, facts, {french, english}));
+        check(v.level == Level::Look && !v.tickable, "an extra Office language is only worth a look");
+        check(judge(english, signalsFor(english, facts, {french, english})).level == Level::None, "the display language stays");
+        check(judge(french, signalsFor(french, facts, {french})).level == Level::None, "the only Office language is never extra");
+
+        Program broken; broken.name = L"Gone Tool"; broken.uninstallerMissing = true;
+        v = judge(broken, signalsFor(broken, facts, {}));
+        check(v.level == Level::Unwanted && !v.tickable, "a broken entry is flagged but left to Forced removal");
+        broken.systemComponent = true;
+        check(judge(broken, signalsFor(broken, facts, {})).level == Level::None, "hidden entries are never judged");
+    }
 
     const std::vector<std::wstring> roots{L"C:\\Program Files", L"C:\\Program Files (x86)", L"C:\\ProgramData",
         L"C:\\Windows", usersDirectory, usersDirectory + L"\\Tech", usersDirectory + L"\\Tech\\AppData\\Local"};
@@ -183,6 +305,12 @@ int main() {
     check(matches.size() == 9, "exact product folders, registration keys and executable-backed candidates only");
     check(matches[0].checked && !matches[1].checked, "exact install path ticked, inferred folder left for review");
     for (const auto& match : matches) check(!match.reason.empty(), "every row explains why it matched");
+    auto guessed = atlas;
+    guessed.locationGuessed = true;
+    const auto guessedMatches = matchLeftovers({guessed}, {guessed}, {{Kind::Folder, atlas.location}}, roots);
+    check(guessedMatches.size() == 1 && !guessedMatches[0].checked &&
+          guessedMatches[0].reason.find(L"found from the program's own files") != std::wstring::npos,
+          "a folder found from the icon path is offered but not ticked");
     for (const auto& match : matches)
         if (match.item.kind == Kind::Startup || match.item.kind == Kind::Shortcut)
             check(match.checked, "startup entries and shortcuts into the install folder start ticked");

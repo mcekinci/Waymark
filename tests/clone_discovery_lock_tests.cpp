@@ -62,7 +62,7 @@ static void checkGrow(){
     *got=sizeof(layout);
    }else if(code==IOCTL_DISK_GROW_PARTITION)grown=true;
    else if(code==FSCTL_GET_NTFS_VOLUME_DATA){
-    auto& fs=*static_cast<NTFS_VOLUME_DATA_BUFFER*>(output);fs.BytesPerSector=512;fs.NumberSectors.QuadPart=(63ull<<20)/512;*got=sizeof(fs);
+    auto& fs=*static_cast<NTFS_VOLUME_DATA_BUFFER*>(output);fs.BytesPerSector=512;fs.NumberSectors.QuadPart=(63ull<<20)/512-1;*got=sizeof(fs);
    }
    return TRUE;
   };

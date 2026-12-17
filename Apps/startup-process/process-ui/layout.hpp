@@ -28,7 +28,7 @@ using Layout=std::array<Box,ControlCount>;
 // rows) and the selected-process rail (identity, history graphs, detail view), right of the list when wide and under it when narrow.
 struct Surface {Layout boxes;Box listCard,railCard;int bar=0;bool header=false,wide=false;};
 inline constexpr Control resourceCards[]={TabAll,TabCpu,TabMemory,TabDisk,TabGpu,TabNetwork,AttentionCard};
-inline Surface surface(int w,int h,int latency=120,int history=98,int key=90){Surface s;auto& g=s.boxes;const int pad=16,gap=8,row=30;
+inline Surface surface(int w,int h,int latency=120,int history=98){Surface s;auto& g=s.boxes;const int pad=16,gap=8,row=30;
  const auto at=[&](Control id,int x,int top,int cw,int ch){g[id]={x,top,std::max(1,cw),std::max(1,ch),true};};
  s.wide=w>=900;s.header=h>=560;
  const bool shortWindow=h<500,tight=!s.wide&&h<430;
@@ -67,11 +67,13 @@ inline Surface surface(int w,int h,int latency=120,int history=98,int key=90){Su
  top+=viewHeight+(tight?3:4);
  const int settings=shortWindow?28:row;
  at(ShowExited,left+4,top,126,settings);at(RateCombo,left+136,top,96,settings);
- at(StatusLegend,left+238,top,key,settings);
  at(ClearHistory,right-106,top,106,settings);
  at(Reset,right-234,top,120,settings);
  top+=settings+(tight?3:6);
- at(Entries,left,top,right-left,s.listCard.y+s.listCard.h-8-top);
+ // The Status legend sits under the list when the list keeps room for a few rows; otherwise the list gets the space.
+ const int listBottom=s.listCard.y+s.listCard.h-8,legend=listBottom-top>=160?24:0;
+ at(Entries,left,top,right-left,listBottom-(legend?legend+4:0)-top);
+ at(StatusLegend,left+6,listBottom-legend,right-left-12,legend);s.boxes[StatusLegend].shown=legend>0;
  s.railCard=s.wide?Box{w-pad-rail,y,rail,bottom-y,true}:Box{pad,s.listCard.y+s.listCard.h+10,w-2*pad,bottom-(s.listCard.y+s.listCard.h+10),true};
  const int rl=s.railCard.x+10,rr=s.railCard.x+s.railCard.w-10,rb=s.railCard.y+s.railCard.h-10;int ty=s.railCard.y+10;
  if(s.wide||s.header){at(Selected,rl,ty,rr-rl,46);ty+=52;}

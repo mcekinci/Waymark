@@ -1,4 +1,5 @@
-#include "../src/windows_events.hpp"
+#include "../src/finding_steps.hpp"
+#include "../src/windows_fixes_core.hpp"
 #include <cassert>
 #include <iostream>
 using namespace win_events;
@@ -294,4 +295,38 @@ int wmain(int argc,wchar_t**){
   // local-time words around a pinned UTC "now"; the 2-hour offsets stay inside the same local day for any time zone at noon UTC +-10 h
   assert(whenText(now,now).rfind(L"Today ",0)==0||whenText(now,now).rfind(L"Yesterday ",0)==0||whenText(now,now).find(L"Nov")!=std::wstring::npos);
   assert(whenText(now-day,now).rfind(L"Yesterday ",0)==0&&whenText(now-3*day,now).find(L" Nov ")!=std::wstring::npos&&whenText(now,now).rfind(L"Today ",0)==0);}
- std::cout<<"PASS Windows events: grouping, hints, summary wording\n";return 0;}
+ {const auto titled=[](std::wstring drive,std::wstring detail=L""){Finding f;f.label=L"Windows reported file-system problems"+std::wstring(unnamedDrive);f.driveName=drive;
+   std::vector<Event> all(1);all[0].driveDetail=detail;f.members={0};nameDrive(f,all);return f;};
+  assert(titled(L"Probably JMicron Generic").label==L"Windows reported file-system problems, probably on JMicron Generic");
+  assert(titled(L"Kingston DataTraveler 3.0").label==L"Windows reported file-system problems on Kingston DataTraveler 3.0");
+  assert(titled(L"Possible drives").label==L"Windows reported file-system problems (several possible drives)");
+  const auto none=titled(L"",L"Drive unknown.");assert(none.label==L"Windows reported file-system problems (drive not recorded by Windows)"&&none.driveDetail==L"Drive unknown.");}
+ {using namespace finding_steps;
+  const auto first=[](Finding f,std::vector<Event> all){f.members.clear();for(std::size_t i=0;i<all.size();++i)f.members.push_back(i);return steps(facts(f,all));};
+  Event write{1,2,50,L"System",L"Ntfs",L"{Delayed Write Failed}"};
+  Finding usbGone;usbGone.driveName=L"Probably JMicron Generic";
+  auto s=first(usbGone,{write});assert(s.size()==3&&std::wstring(s[0].what).find(L"Copy again")==0&&std::wstring(s[1].what).find(L"Safely Remove")!=std::wstring::npos);
+  Finding internal;internal.driveDetail=L"Internal, NVMe, 512 GB.";
+  s=first(internal,{write});assert(std::wstring(s[0].what).find(L"Back up")==0&&std::wstring(s[2].what).find(L"Reseat")==0);
+  Finding usbStill;usbStill.driveDetail=L"Kingston DataTraveler 3.0, USB, 32 GB, serial ...1234.";
+  assert(std::wstring(first(usbStill,{write})[2].what).find(L"USB port")!=std::wstring::npos);
+  Event reset{1,2,129,L"System",L"stornvme",L"Reset to device"};assert(std::wstring(first({},{reset})[0].why).find(L"129")!=std::wstring::npos);
+  Event bad{1,2,7,L"System",L"disk",L"bad block"};assert(std::wstring(first({},{bad})[2].what).find(L"Replace")==0);
+  Finding blue;blue.label=L"Windows recorded blue-screen reports";assert(first(blue,{}).size()==2);blue.related={L"x"};assert(first(blue,{}).size()==3);
+  {// Every quoted WayFix name in a step is a real fix title, so a technician can find it.
+   finding_steps::Facts every;every.update=every.diskSpace=every.componentStore=true;
+   std::vector<finding_steps::Step> all=finding_steps::steps(every);
+   every={};every.shutdown=true;for(auto step:finding_steps::steps(every))all.push_back(step);
+   every={};every.program=every.systemModule=true;for(auto step:finding_steps::steps(every))all.push_back(step);
+   int quoted=0;
+   for(const auto& step:all){const std::wstring what=step.what;const auto a=what.find(L'"');if(a==what.npos)continue;
+    const auto name=what.substr(a+1,what.find(L'"',a+1)-a-1);++quoted;
+    assert(std::any_of(fixes::catalog().begin(),fixes::catalog().end(),[&](const fixes::Fix& x){return name==x.name;}));}
+   assert(quoted==4);
+  }
+  Finding off;off.label=L"Windows recorded unexpected-shutdown entries";assert(std::wstring(first(off,{})[1].what).find(L"Crash Dump Setup")!=std::wstring::npos);
+  Event crash{1,2,1000,L"Application",L"Application Error",L"Faulting application name: demo.exe, faulting module name: ntdll.dll"};
+  assert(first({},{crash}).size()==2);
+  assert(finding_steps::advice({},{}).empty());
+  usbGone.members={0};const auto text=finding_steps::advice(usbGone,{write});assert(text.rfind(L"1. Copy again",0)==0&&text.find(L"\r\n3. ")!=std::wstring::npos&&text.find(L"Why: ")!=std::wstring::npos);}
+ std::cout<<"PASS Windows events: grouping, hints, summary wording, unnamed drives, What to try steps\n";return 0;}

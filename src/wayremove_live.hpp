@@ -6,8 +6,11 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <taskschd.h>
+#include <iwscapi.h>
+#include <wscapi.h>
 #include <wrl/client.h>
 #include <array>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string_view>
@@ -119,9 +122,14 @@ template<class Visitor> void subkeys(HKEY key, Visitor visitor) {
     }
 }
 
+inline bool uninstallerMissing(const Program& program);
+
 inline std::vector<Program> programs() {
     std::vector<Program> rows;
     const auto nativeFiles = os64() ? known(FOLDERID_ProgramFilesX64) : L"";
+    std::vector<std::wstring> programRoots;
+    for (const auto* id : {&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX64, &FOLDERID_ProgramFilesX86})
+        if (auto path = known(*id); !path.empty()) programRoots.push_back(std::move(path));
     for (const auto source : {Source::HKLM64, Source::HKLM32, Source::HKCU}) {
         if (source == Source::HKLM64 && !os64()) continue;
         Key key(hive(source), uninstallKey, view(source));
@@ -151,6 +159,19 @@ inline std::vector<Program> programs() {
             row.minorUpgrade = readNumber(record.handle, L"IsMinorUpgrade") != 0;
             row.windowsInstaller = readNumber(record.handle, L"WindowsInstaller") != 0;
             if (row.windowsInstaller && productGuid(name)) row.productCode = name;
+            if (row.location.empty()) {
+                auto icon = expand(trim(row.icon));
+                const auto comma = icon.find_last_of(L',');
+                if (comma != std::wstring::npos && icon.find_first_not_of(L" -0123456789", comma + 1) == std::wstring::npos)
+                    icon.resize(comma);
+                const auto uninstaller = parseCommand(expand(row.uninstall));
+                const auto guessed = wayremove::guessedLocation(row, {icon, uninstaller.msi ? L"" : uninstaller.executable},
+                                                                programRoots);
+                const auto found = existingLongPath(guessed);
+                row.location = found.empty() ? guessed : found;
+                row.locationGuessed = !row.location.empty();
+            }
+            row.uninstallerMissing = uninstallerMissing(row);
             rows.push_back(std::move(row));
         });
     }
@@ -163,9 +184,12 @@ inline std::wstring systemExe(const wchar_t* name) {
     return n && n < std::size(directory) ? std::wstring(directory) + L"\\" + name : L"";
 }
 
+// quiet: the entry's QuietUninstallString, else msiexec /qn for an MSI product, else an empty command.
 inline Command command(const Program& program, bool quiet) {
-    const auto& text = quiet && !program.quietUninstall.empty() ? program.quietUninstall : program.uninstall;
-    auto cmd = parseCommand(text, program.productCode);
+    const bool msiOnly = quiet && program.quietUninstall.empty();
+    auto cmd = parseCommand(quiet && !msiOnly ? program.quietUninstall : program.uninstall, program.productCode);
+    if (msiOnly) cmd = quietMsi(std::move(cmd));
+    if (cmd.executable.empty()) return {};
     if (cmd.msi) {
         cmd.executable = systemExe(L"msiexec.exe");
         // A technician may handle the restart after the combined review.
@@ -186,6 +210,15 @@ inline bool available(const Command& cmd) {
     if (existingLongPath(cmd.executable).empty()) return false;
     const DWORD flags = GetFileAttributesW(cmd.executable.c_str());
     return flags != INVALID_FILE_ATTRIBUTES && !(flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
+// The entry names an EXE uninstaller that is gone, and its install folder is gone too (MSI entries never count).
+inline bool uninstallerMissing(const Program& program) {
+    if (program.store || program.windowsInstaller) return false;
+    const auto normal = command(program, false), quiet = command(program, true);
+    if ((normal.executable.empty() && quiet.executable.empty()) || normal.msi || quiet.msi) return false;
+    if (available(normal) || available(quiet)) return false;
+    return program.location.empty() || GetFileAttributesW(program.location.c_str()) == INVALID_FILE_ATTRIBUTES;
 }
 
 struct Handle {
@@ -247,8 +280,10 @@ inline std::wstring executableWarning(const Command& cmd, const LaunchPin& pin) 
            L"Run it with administrator rights only if you trust its source.";
 }
 
-inline std::wstring launchUninstaller(const Command& cmd, bool& completed, LaunchPin pinned) {
+// Runs the pinned command and waits for its whole process tree. Returns an error text, or empty with exitCode set.
+inline std::wstring launchTracked(const Command& cmd, LaunchPin pinned, DWORD& exitCode) {
     if (!pinned) return L"Could not keep the reviewed uninstaller available for launch.";
+    const DWORD flags = CREATE_SUSPENDED | (cmd.hidden ? CREATE_NO_WINDOW : 0);
     Handle job(CreateJobObjectW(nullptr, nullptr));
     if (!job.value) return L"Could not create the uninstaller tracking job.";
     const auto& executable = pinned->path;
@@ -263,19 +298,30 @@ inline std::wstring launchUninstaller(const Command& cmd, bool& completed, Launc
         HANDLE rawToken = nullptr;
         if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken)) return L"Could not check standard-user rights.";
         Handle current(rawToken);
-        TOKEN_LINKED_TOKEN linked{};
         DWORD bytes = 0;
-        if (!GetTokenInformation(current.value, TokenLinkedToken, &linked, sizeof(linked), &bytes))
-            return L"No linked standard-user token is available for this per-user uninstaller.";
-        Handle limited(linked.LinkedToken);
-        TOKEN_ELEVATION elevation{};
-        if (!GetTokenInformation(limited.value, TokenElevation, &elevation, sizeof(elevation), &bytes) ||
-            elevation.TokenIsElevated)
-            return L"The linked token does not provide standard-user rights.";
-        started = CreateProcessWithTokenW(limited.value, 0, executable.c_str(), line.data(),
-                                          CREATE_SUSPENDED, nullptr, work.c_str(), &start, &info);
+        TOKEN_ELEVATION_TYPE type{};
+        // No split token (UAC off, built-in Administrator, Windows Sandbox): this is the desktop account's only token.
+        // Store removal is System32 PowerShell for the same account (runUninstaller checks it), so it runs as is.
+        const bool single = cmd.store &&
+            GetTokenInformation(current.value, TokenElevationType, &type, sizeof(type), &bytes) &&
+            type == TokenElevationTypeDefault;
+        if (single) {
+            started = CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, FALSE, flags,
+                                     nullptr, work.c_str(), &start, &info);
+        } else {
+            TOKEN_LINKED_TOKEN linked{};
+            if (!GetTokenInformation(current.value, TokenLinkedToken, &linked, sizeof(linked), &bytes))
+                return L"No linked standard-user token is available for this per-user uninstaller.";
+            Handle limited(linked.LinkedToken);
+            TOKEN_ELEVATION elevation{};
+            if (!GetTokenInformation(limited.value, TokenElevation, &elevation, sizeof(elevation), &bytes) ||
+                elevation.TokenIsElevated)
+                return L"The linked token does not provide standard-user rights.";
+            started = CreateProcessWithTokenW(limited.value, 0, executable.c_str(), line.data(),
+                                              flags, nullptr, work.c_str(), &start, &info);
+        }
     } else {
-        started = CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED,
+        started = CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, FALSE, flags,
                                  nullptr, work.c_str(), &start, &info);
     }
     if (!started)
@@ -298,8 +344,13 @@ inline std::wstring launchUninstaller(const Command& cmd, bool& completed, Launc
             return L"The uninstaller still has active processes after 30 minutes. No cleanup was started.";
         Sleep(250);
     }
-    DWORD exitCode = 0;
     if (!GetExitCodeProcess(process.value, &exitCode)) return L"Could not read the uninstaller result.";
+    return {};
+}
+
+inline std::wstring launchUninstaller(const Command& cmd, bool& completed, LaunchPin pinned) {
+    DWORD exitCode = 0;
+    if (auto failure = launchTracked(cmd, std::move(pinned), exitCode); !failure.empty()) return failure;
     completed = exitCode == ERROR_SUCCESS;
     if (exitCode == ERROR_SUCCESS_REBOOT_REQUIRED || exitCode == ERROR_SUCCESS_REBOOT_INITIATED)
         return L"The uninstaller requires a restart (exit " + std::to_wstring(exitCode) + L"). Review leftovers after restarting.";
@@ -319,6 +370,123 @@ inline std::wstring runUninstaller(const Command& cmd, bool& completed, LaunchPi
 
 inline std::wstring runUninstaller(const Command& cmd, bool& completed) {
     return runUninstaller(cmd, completed, reviewExecutable(cmd));
+}
+
+// A System Restore point before a batch. Windows makes at most one a day, so a point from the last 24 hours counts.
+// Exit codes of the script: 0 made, 3 a recent one kept, 2 none made, 1 System Restore refused.
+inline std::wstring restorePoint(bool& ready) {
+    ready = false;
+    Command cmd{systemExe(L"WindowsPowerShell\\v1.0\\powershell.exe"),
+        L"-NoProfile -NonInteractive -Command \"$ErrorActionPreference='Stop';try{"
+        L"$b=(Get-ComputerRestorePoint|Measure-Object SequenceNumber -Maximum).Maximum;"
+        L"Checkpoint-Computer -Description 'WayRemove batch removal' -RestorePointType APPLICATION_UNINSTALL -WarningAction SilentlyContinue;"
+        L"$r=Get-ComputerRestorePoint|Sort-Object SequenceNumber|Select-Object -Last 1;"
+        L"if($r -and $r.SequenceNumber -gt $b){exit 0};"
+        L"if($r -and [Management.ManagementDateTimeConverter]::ToDateTime($r.CreationTime) -gt (Get-Date).AddDays(-1)){exit 3};exit 2"
+        L"}catch{exit 1}\""};
+    cmd.hidden = true;
+    DWORD code = 0;
+    if (auto failure = launchTracked(cmd, reviewExecutable(cmd), code); !failure.empty()) return failure;
+    ready = code == 0 || code == 3;
+    return code == 0 ? L"Made a new restore point."
+         : code == 3 ? L"Windows kept the restore point from the last 24 hours instead of making a new one."
+         : L"No restore point could be made. System Restore may be turned off for the Windows drive.";
+}
+
+// Read-only facts for the "often unwanted" and "worth a look" signals. Call with COM initialised (any apartment).
+inline Facts facts() {
+    Facts f;
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    wchar_t today[16]{};
+    swprintf_s(today, L"%04u%02u%02u", now.wYear, now.wMonth, now.wDay);
+    f.today = civilDay(today);
+
+    // Feature updates reset InstallDate; each earlier Windows keeps its own under SYSTEM\Setup\Source OS (...).
+    const auto setup = [&](HKEY key) {
+        if (const DWORD seconds = readNumber(key, L"InstallDate")) {
+            const int day = static_cast<int>(seconds / 86400);
+            if (f.setupDay < 0 || day < f.setupDay) f.setupDay = day;
+        }
+    };
+    { Key key(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", KEY_WOW64_64KEY); setup(key.handle); }
+    {
+        Key key(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", KEY_WOW64_64KEY);
+        subkeys(key.handle, [&](const std::wstring& name) {
+            if (name.compare(0, 10, L"Source OS ") != 0) return;
+            Key old(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup\\" + name, KEY_WOW64_64KEY);
+            setup(old.handle);
+        });
+    }
+
+    {
+        Key key(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\Applications", KEY_WOW64_64KEY);
+        subkeys(key.handle, [&](const std::wstring& name) { f.provisioned.push_back(lower(name.substr(0, name.find(L'_')))); });
+    }
+
+    // UserAssist: ROT13 names, last run as a FILETIME at offset 60 of each 72-byte record.
+    {
+        Key key(HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist\\{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}\\Count",
+                KEY_WOW64_64KEY);
+        wchar_t name[1024];
+        BYTE data[128];
+        for (DWORD i = 0; key.handle; ++i) {
+            DWORD chars = static_cast<DWORD>(std::size(name)), bytes = sizeof(data), type = 0;
+            const LONG status = RegEnumValueW(key.handle, i, name, &chars, nullptr, &type, data, &bytes);
+            if (status == ERROR_NO_MORE_ITEMS) break;
+            if (status != ERROR_SUCCESS || type != REG_BINARY || bytes < 68) continue;
+            f.openedKnown = true;
+            FILETIME last{};
+            std::memcpy(&last, data + 60, sizeof(last));
+            const auto ticks = (static_cast<unsigned long long>(last.dwHighDateTime) << 32) | last.dwLowDateTime;
+            if (ticks < 116444736000000000ull) continue; // never run
+            auto path = rot13(std::wstring(name, chars));
+            // Known-folder prefixes such as {6D809377-...}\7-Zip\7zFM.exe become real paths.
+            if (path.size() > 38 && path[0] == L'{' && path[37] == L'}') {
+                GUID folder{};
+                if (SUCCEEDED(CLSIDFromString(path.substr(0, 38).c_str(), &folder)))
+                    if (auto root = known(folder); !root.empty()) path = root + path.substr(38);
+            }
+            f.opened.emplace_back(lower(path), static_cast<int>((ticks - 116444736000000000ull) / 10000000ull / 86400ull));
+        }
+    }
+
+    // Windows Security Center: third-party antivirus that is off, expired or out of date.
+    ComPtr<IWSCProductList> list;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(WSCProductList), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&list))) &&
+        SUCCEEDED(list->Initialize(WSC_SECURITY_PROVIDER_ANTIVIRUS))) {
+        LONG count = 0;
+        list->get_Count(&count);
+        for (LONG i = 0; i < count; ++i) {
+            ComPtr<IWscProduct> product;
+            BSTR productName = nullptr;
+            WSC_SECURITY_PRODUCT_STATE state{};
+            WSC_SECURITY_SIGNATURE_STATUS signatures = WSC_SECURITY_PRODUCT_UP_TO_DATE;
+            if (FAILED(list->get_Item(static_cast<ULONG>(i), &product)) || !product ||
+                FAILED(product->get_ProductName(&productName)) || !productName) continue;
+            const auto title = lower(trim(productName));
+            SysFreeString(productName);
+            if (FAILED(product->get_ProductState(&state))) continue;
+            product->get_SignatureStatus(&signatures);
+            if (title.find(L"defender") != std::wstring::npos) continue; // built into Windows, not an installed program
+            const wchar_t* text = state == WSC_SECURITY_PRODUCT_STATE_EXPIRED ? L"expired"
+                                : state == WSC_SECURITY_PRODUCT_STATE_OFF ? L"turned off"
+                                : signatures == WSC_SECURITY_PRODUCT_OUT_OF_DATE ? L"out of date" : nullptr;
+            if (text) f.antivirus.emplace_back(title, text);
+        }
+    }
+
+    ULONG languages = 0, chars = 0;
+    if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &languages, nullptr, &chars) && chars) {
+        std::wstring buffer(chars, L'\0');
+        if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &languages, buffer.data(), &chars))
+            for (const wchar_t* item = buffer.c_str(); *item; item += std::wcslen(item) + 1) {
+                const std::wstring culture = lower(item);
+                f.languages.push_back(culture.substr(0, culture.find(L'-')));
+            }
+    }
+    return f;
 }
 
 inline std::vector<std::wstring> protectedRoots() {
@@ -628,6 +796,16 @@ inline std::vector<Match> scan(const std::vector<Program>& chosen, const std::ve
         const auto path = filePath(known(*id));
         if (!path.empty()) folderRoots.push_back(path);
     }
+    // Exact product names are also looked for directly under Program Files, in Documents and in the Start Menu;
+    // none of these is ticked by default.
+    auto bareRoots = folderRoots;
+    const auto documents = lower(filePath(known(FOLDERID_Documents)));
+    for (const auto* id : {&FOLDERID_Documents, &FOLDERID_Programs, &FOLDERID_CommonPrograms}) {
+        const auto path = filePath(known(*id));
+        if (path.empty()) continue;
+        folderRoots.push_back(path);
+        bareRoots.push_back(path);
+    }
     const auto windows = lower(filePath(known(FOLDERID_Windows)));
     const auto profile = lower(filePath(known(FOLDERID_Profile)));
     auto addFolder = [&](const std::wstring& raw) {
@@ -665,7 +843,7 @@ inline std::vector<Match> scan(const std::vector<Program>& chosen, const std::ve
             addRegistry(relative);
         }
         for (const auto& relative : paths.bare) {
-            for (const auto& root : dataRoots) addFolder(root + L"\\" + relative);
+            for (const auto& root : bareRoots) addFolder(root + L"\\" + relative);
             addRegistry(relative);
         }
     }
@@ -680,7 +858,12 @@ inline std::vector<Match> scan(const std::vector<Program>& chosen, const std::ve
     // Keep pre-uninstall registrations in the inventory only for sharing checks.
     for (const auto& older : inventory)
         if (!selectedProduct(older, targets) && !selectedProduct(older, installed)) installed.push_back(older);
-    std::vector<Match> matched = matchLeftovers(targets, installed, candidates, roots, dataRoots);
+    std::vector<Match> matched = matchLeftovers(targets, installed, candidates, roots, bareRoots);
+    for (auto& match : matched)
+        if (match.item.kind == Kind::Folder && within(lower(filePath(match.item.path)), documents)) {
+            match.reason += L" (in Documents: may hold the user's own files)";
+            match.checked = false;
+        }
     matched.erase(std::remove_if(matched.begin(), matched.end(), [](Match& match) {
         auto& item = match.item;
         if (item.kind != Kind::RegistryKey && item.kind != Kind::Association) return false;
@@ -695,9 +878,18 @@ inline wayremove_journal::Outcome apply(const std::vector<Match>& matches, const
     std::vector<wayremove_journal::Target> targets;
     wayremove_journal::Outcome kept;
     const auto installed = programs();
+    std::vector<std::wstring> folders;
+    for (const auto& match : matches)
+        if (match.checked && match.item.kind == Kind::Folder) folders.push_back(lower(filePath(match.item.path)));
     for (const auto& match : matches) {
         if (!match.checked) continue;
         const auto& item = match.item;
+        // A ticked item inside a ticked folder goes with the folder (a Start Menu folder and its shortcut).
+        const auto own = lower(filePath(item.path));
+        if (item.kind != Kind::RegistryKey && item.kind != Kind::Association && item.kind != Kind::Service &&
+            item.kind != Kind::Task && !own.empty() && std::any_of(folders.begin(), folders.end(), [&](const auto& folder) {
+                return own != folder && within(own, folder);
+            })) continue;
         if (item.kind == Kind::Folder) {
             const auto path = lower(filePath(item.path));
             const bool nowShared = std::any_of(installed.begin(), installed.end(), [&](const Program& program) {

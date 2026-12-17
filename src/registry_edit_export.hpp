@@ -211,11 +211,11 @@ inline DWORD prepare(const Change& change,offline_windows::HiveCopy& copy,declty
   error=flush(parent.key);
   if(error)return error;
  }
- auto error=RegCloseKey(copy.key);copy.key=nullptr;
+ auto error=copy.unload();
  if(error)return error;
  const auto state=offline_windows::hive(copy.copy);
  if(!state.valid||state.dirty)return ERROR_REGISTRY_CORRUPT;
- error=RegLoadAppKeyW(copy.copy.c_str(),&copy.key,KEY_READ,REG_PROCESS_APPKEY,0);
+ copy.load(KEY_READ);error=copy.error;
  if(error)return error;
  {
   CloseKey check{};
@@ -223,9 +223,7 @@ inline DWORD prepare(const Change& change,offline_windows::HiveCopy& copy,declty
   if(error)return error;
   if(!matches(check.key,change,true))return ERROR_INVALID_DATA;
  }
- error=RegCloseKey(copy.key);copy.key=nullptr;
- if(error)return error;
- return ERROR_SUCCESS;
+ return copy.unload();
 }
 inline DWORD exportChange(const Change& change,decltype(&RegFlushKey) flush=RegFlushKey,const HiveCheck& checkHive={}){
  if(!validChange(change))return ERROR_INVALID_DATA;

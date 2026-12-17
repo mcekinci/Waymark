@@ -6,6 +6,7 @@
 #include "native_ui.hpp"
 #include "grouped_list.hpp"
 #include "drive_history.hpp"
+#include "finding_steps.hpp"
 #include "report_privacy.hpp"
 #include "job_findings.hpp"
 #include <functional>
@@ -578,7 +579,7 @@ inline std::wstring exportText(bool all,std::size_t& count){
  if(!all)if(const auto* finding=timelineSelection()){
   out=finding->label+L"\r\n"+finding->meaning+L"\r\n"+finding->advice+L"\r\n\r\nTimeline\r\n";
   if(finding->lines.empty())out=finding->label+L"\r\n"+findingFacts(*finding)+L"\r\n"+
-   win_events::help(events[finding->members.front()]).meaning+L"\r\n"+win_events::help(events[finding->members.front()]).advice+L"\r\n";
+   win_events::help(events[finding->members.front()]).meaning+L"\r\n"+(finding->advice.empty()?std::wstring(win_events::help(events[finding->members.front()]).advice):finding->advice)+L"\r\n";
   if(!finding->driveDetail.empty())out.insert(finding->label.size()+2,finding->driveDetail+L"\r\n");
   for(const auto& line:finding->lines)out+=line+L"\r\n";
   if(!finding->related.empty()){
@@ -623,6 +624,7 @@ template<class Say> bool poll(Say say){if(!busy||work.wait_for(std::chrono::mill
  shown.clear(); // Invalidate old ListView indices before selection notifications can read the new snapshot.
  events=std::move(out);clearTimeline();
  findings=win_events::incidents(events,win_events::findings(events));
+ for(auto& f:findings)if(auto steps=finding_steps::advice(f,events);!steps.empty())f.advice=std::move(steps);
  if(programFilter&&!loaded&&app&&findings.empty())browsing=true;
  timelineMembers.assign(events.size(),false);
  for(const auto& finding:findings)if(!finding.lines.empty())for(auto i:finding.members)timelineMembers[i]=true;

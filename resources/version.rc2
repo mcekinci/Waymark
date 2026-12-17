@@ -3,8 +3,8 @@
 // Keep the numbers equal to WAYMARK_VERSION_TEXT in build_version.hpp; tools\release\release.ps1 compares them.
 #include <winver.h>
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,9,9,3
- PRODUCTVERSION 0,9,9,3
+ FILEVERSION 0,9,9,4
+ PRODUCTVERSION 0,9,9,4
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0
  FILEOS VOS_NT_WINDOWS32
@@ -23,9 +23,9 @@ BEGIN
    VALUE "FileDescription", "Uninstall Waymark"
    VALUE "OriginalFilename", "Uninstall Waymark.exe"
 #endif
-   VALUE "FileVersion", "0.9.9.3"
+   VALUE "FileVersion", "0.9.9.4"
    VALUE "ProductName", "Waymark"
-   VALUE "ProductVersion", "0.9.9.3"
+   VALUE "ProductVersion", "0.9.9.4"
    VALUE "LegalCopyright", WAYMARK_PUBLISHER_TEXT
   END
  END

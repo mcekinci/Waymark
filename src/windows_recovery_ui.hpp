@@ -169,15 +169,51 @@ static void chooseInstall(HWND w){auto n=SendMessageW(installList,LB_GETCURSEL,0
 // The source field offers what Waymark already found, so nobody has to browse: another Windows for a DISM repair, the system
 // partitions that have a drive letter for a boot repair, the backup copies this Windows keeps for a registry restore. Another
 // location (a folder) stays last. The usual checks still run before anything starts.
-static void chooseSource(HWND w){std::vector<std::pair<std::wstring,std::wstring>> items;const auto target=text(targetEdit);
- if(bootChoice()){DWORD previousMode=0;SetThreadErrorMode(SEM_FAILCRITICALERRORS,&previousMode);for(wchar_t d=L'C';d<=L'Z';++d){const std::wstring root{d,L':',L'\\'};if(target.size()>=3&&!_wcsnicmp(root.c_str(),target.c_str(),3))continue;if(fs.File(root+L"EFI\\Microsoft\\Boot\\BCD")||fs.File(root+L"Boot\\BCD"))items.push_back({L"System partition "+root,root});}SetThreadErrorMode(previousMode,nullptr);}
+// Boot partitions on one disk: GPT EFI System Partitions and active MBR partitions, lettered or not (in WinPE the EFI
+// partition usually has no letter). root is empty for an unlettered one.
+struct BootVolume {std::wstring volume,root;bool uefi=false;};
+static std::vector<BootVolume> bootVolumes(DWORD disk){
+ std::vector<BootVolume> out;wchar_t name[64]{};
+ const GUID esp={0xc12a7328,0xf81f,0x11d2,{0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b}};
+ HANDLE find=FindFirstVolumeW(name,_countof(name));if(find==INVALID_HANDLE_VALUE)return out;
+ do{
+  const std::wstring volume=name;
+  offline_windows::FileHandle device{CreateFileW(volume.substr(0,volume.size()-1).c_str(),0,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr)};
+  VOLUME_DISK_EXTENTS extents{};PARTITION_INFORMATION_EX part{};DWORD got=0;
+  if(device.handle==INVALID_HANDLE_VALUE||!DeviceIoControl(device.handle,IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,nullptr,0,&extents,sizeof(extents),&got,nullptr)||
+     extents.NumberOfDiskExtents!=1||extents.Extents[0].DiskNumber!=disk||
+     !DeviceIoControl(device.handle,IOCTL_DISK_GET_PARTITION_INFO_EX,nullptr,0,&part,sizeof(part),&got,nullptr))continue;
+  const bool uefi=part.PartitionStyle==PARTITION_STYLE_GPT&&IsEqualGUID(part.Gpt.PartitionType,esp);
+  if(!uefi&&!(part.PartitionStyle==PARTITION_STYLE_MBR&&part.Mbr.BootIndicator))continue;
+  wchar_t paths[512]{};DWORD length=0;std::wstring root;
+  if(GetVolumePathNamesForVolumeNameW(name,paths,_countof(paths),&length))for(const wchar_t* at=paths;*at;at+=wcslen(at)+1)if(wcslen(at)==3){root=at;break;}
+  out.push_back({volume,root,uefi});
+ }while(FindNextVolumeW(find,name,_countof(name)));
+ FindVolumeClose(find);return out;
+}
+// WinPE only: the first free letter from S: for an unlettered boot partition. It lasts for this PE session.
+static std::wstring giveLetter(const std::wstring& volume){
+ const DWORD used=GetLogicalDrives();
+ for(const wchar_t d:std::wstring(L"STUVWRQPONMLKJIHG"))if(!(used&(1u<<(d-L'A')))){const std::wstring root{d,L':',L'\\'};if(SetVolumeMountPointW(root.c_str(),volume.c_str()))return root;}
+ return {};
+}
+static void chooseSource(HWND w){std::vector<std::pair<std::wstring,std::wstring>> items;std::vector<std::wstring> unlettered;const auto target=text(targetEdit);
+ if(bootChoice()){DWORD previousMode=0;SetThreadErrorMode(SEM_FAILCRITICALERRORS,&previousMode);for(wchar_t d=L'C';d<=L'Z';++d){const std::wstring root{d,L':',L'\\'};if(target.size()>=3&&!_wcsnicmp(root.c_str(),target.c_str(),3))continue;if(fs.File(root+L"EFI\\Microsoft\\Boot\\BCD")||fs.File(root+L"Boot\\BCD"))items.push_back({L"System partition "+root,root});}SetThreadErrorMode(previousMode,nullptr);
+  DWORD disk=0;const int o=chosen();const bool either=bcdEditChoice(),uefi=o==-1||o==-4; // plus this Windows' disk: boot partitions without a store or a letter
+  if(RecoveryDiskNumber(target,disk))for(const auto& v:bootVolumes(disk)){
+   if(!either&&v.uefi!=uefi)continue;const std::wstring kind=v.uefi?L"EFI system partition":L"Active system partition";
+   if(!v.root.empty()){if(_wcsnicmp(v.root.c_str(),target.c_str(),3)&&std::none_of(items.begin(),items.end(),[&](const auto& i){return i.second==v.root;}))items.push_back({kind+L" "+v.root,v.root});}
+   else if(fs.WinPE()){items.push_back({kind+L" (no letter yet: Waymark gives it one)",L""});unlettered.resize(items.size());unlettered.back()=v.volume;}}}
  else if(registryChoice()){if(!target.empty()&&fs.File(target+L"\\System32\\config\\RegBack\\SYSTEM"))items.push_back({L"The backup copies this Windows keeps",L""});}
  else for(auto&i:installs)if(!i.locked&&_wcsicmp(i.windows.c_str(),target.c_str()))items.push_back({L"Windows in "+i.windows,i.windows});
  HMENU m=CreatePopupMenu();for(size_t k=0;k<items.size();++k)AppendMenuW(m,MF_STRING,UINT(k+1),items[k].first.c_str());
- if(items.empty())AppendMenuW(m,MF_STRING|MF_GRAYED,0,bootChoice()?L"No system partition with a drive letter was found":registryChoice()?L"This Windows keeps no backup copies":L"No other Windows was found");
+ if(items.empty())AppendMenuW(m,MF_STRING|MF_GRAYED,0,bootChoice()?L"No system partition was found":registryChoice()?L"This Windows keeps no backup copies":L"No other Windows was found");
  AppendMenuW(m,MF_SEPARATOR,0,nullptr);AppendMenuW(m,MF_STRING,1000,L"Another location...");
  RECT r{};GetWindowRect(GetDlgItem(w,21),&r);const UINT pick=UINT(TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,r.left,r.bottom,0,w,nullptr));DestroyMenu(m);
- if(pick==1000)browse(w,sourceEdit);else if(pick&&pick<=items.size())SetWindowTextW(sourceEdit,items[pick-1].second.c_str());}
+ if(pick==1000){browse(w,sourceEdit);return;}if(!pick||pick>items.size())return;
+ if(pick<=unlettered.size()&&!unlettered[pick-1].empty()){const auto root=giveLetter(unlettered[pick-1]);
+  if(root.empty()){say(3,L"The system partition could not be given a drive letter.");return;}SetWindowTextW(sourceEdit,root.c_str());return;}
+ SetWindowTextW(sourceEdit,items[pick-1].second.c_str());}
 static void addBrowsed(HWND w){if(!targetChangeAllowed(w,L""))return;std::wstring before=text(targetEdit);browse(w,targetEdit);auto chosen=text(targetEdit);if(chosen.empty()||chosen==before)return;Target target;std::wstring error;
  if(!ValidateWindows(fs,chosen,target,error)){SetWindowTextW(targetEdit,before.c_str());say(3,error);return;}for(size_t i=0;i<installs.size();++i)if(!_wcsicmp(installs[i].windows.c_str(),target.windows.c_str())){SendMessageW(installList,LB_SETCURSEL,i,0);chooseInstall(w);return;}
  installs.insert(installs.begin(),describe(target.windows,false));fillInstalls();SendMessageW(installList,LB_SETCURSEL,0,0);chooseInstall(w);}

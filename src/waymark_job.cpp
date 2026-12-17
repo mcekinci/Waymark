@@ -19,8 +19,9 @@
 #pragma comment(lib,"user32.lib")
 namespace job {
 enum Page {InvalidPage=-1,LogPage=0,SettingsPage=1,AboutPage=2};
-enum : int {StatusId=3,NavFirst=120,FolderEdit=401,FolderBrowse=402,PrefsSave=403,Notices=404,AboutText=405,CopyDetails=407};
-HWND window,title,subtitle,status,nav[3],folderEdit,prefButtons[4],aboutText,folderLabel,aboutLabel;
+enum : int {StatusId=3,NavFirst=120,FolderEdit=401,FolderBrowse=402,PrefsSave=403,Notices=404,AboutText=405,CopyDetails=407,ProjectPage=408,ReportProblem=409};
+constexpr const wchar_t* projectUrl=L"https://github.com/mcekinci/Waymark";
+HWND window,title,subtitle,status,nav[3],folderEdit,prefButtons[4],aboutText,folderLabel,aboutLabel,aboutLinks[2];
 Page page=LogPage;int scroll=0,content=0,viewH=0,glideTarget=0;bool gliding=false;home::Wheel wheel; // glideTarget: where the wheel glide is heading (DIP)
 struct IO {
  bool real=false;
@@ -79,20 +80,11 @@ void pollEventSave(){if(!eventsSaving||eventWrite.wait_for(std::chrono::millisec
 // Yes / No (/ Cancel) as a house TaskDialog. IDCANCEL when it cannot be shown, which every caller treats as "keep things as they are".
 int askYesNo(const wchar_t* instruction,const wchar_t* body,bool cancel){TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=window;c.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;c.dwCommonButtons=TDCBF_YES_BUTTON|TDCBF_NO_BUTTON|(cancel?TDCBF_CANCEL_BUTTON:0);c.nDefaultButton=cancel?IDCANCEL:IDNO;c.pszWindowTitle=L"Waymark Preferences";c.pszMainIcon=TD_INFORMATION_ICON;c.pszMainInstruction=instruction;if(body&&*body)c.pszContent=body;return ui::askConfig(c);}
 // ---------- Preferences / About ----------
-enum : int {PcRepair=630,PcRemove=631,DesktopMore=632,SharedRemove=633};
-enum : int {PrefsApply=620,PrefsReload,PrefsIcons,PrefsPriority,PrefsPrompt,PrefsDesktop,PrefsUpdates,PrefsDesktopFirst=640,PrefsCleanerFirst=660};
-HWND pcLabel,pcHelp,pcRepair,pcRemove,sharedRemove,sharedHelp,desktopMore;bool desktopOpen=false;
-HWND prefsFooter,generalLabels[6],generalHelp[3],generalStatus,generalSave,generalReload,prefsIcons,prefsUpdates,prefsPriority,prefsPrompt,prefsDesktop,desktopHelp,desktopExtraLabel,desktopFields[13],cleanerFields[12];
+enum : int {PcRepair=630,PcRemove=631,SharedRemove=633};
+enum : int {PrefsApply=620,PrefsReload,PrefsIcons,PrefsPriority,PrefsPrompt,PrefsUpdates=626,PrefsCleanerFirst=660};
+HWND pcLabel,pcHelp,pcRepair,pcRemove,sharedRemove,sharedHelp;
+HWND prefsFooter,generalLabels[4],generalHelp[3],generalStatus,generalSave,generalReload,prefsIcons,prefsUpdates,prefsPriority,prefsPrompt,cleanerFields[12];
 // Display order is independent of the persisted bit identities (including schema1).
-struct DesktopOption {std::uint32_t mask;const wchar_t* label;};
-constexpr DesktopOption desktopOptions[]={
- {app_preferences::Windows,L"Windows version"},{app_preferences::ServicePack,L"Service pack"},
- {app_preferences::BootMode,L"System boot mode"},{app_preferences::RunningProcesses,L"Running processes"},
- {app_preferences::ComputerName,L"Computer name"},{app_preferences::Workgroup,L"Workgroup name"},
- {app_preferences::User,L"User name"},{app_preferences::Network,L"Network / IP addresses"},
- {app_preferences::IEProxyStatus,L"IE proxy status"},{app_preferences::CPU,L"Processor"},
- {app_preferences::Memory,L"System RAM"},{app_preferences::Storage,L"System-volume storage"},
- {app_preferences::ModelSerial,L"Model / serial (firmware)"}};
 struct PreferenceHooks {
  std::function<DWORD(app_preferences::Snapshot&)> load;
  std::function<app_preferences::SaveResult(const app_preferences::Snapshot&,const app_preferences::Config&,app_preferences::Snapshot&)> save;
@@ -112,10 +104,10 @@ bool autoSavePreferences=false;
 void preferencesSay(const std::wstring& message){preferenceMessage=message;SetWindowTextW(generalStatus,message.c_str());if(status&&page==SettingsPage)layout();}
 app_preferences::Config preferencesFromControls(){auto c=preferencesSnapshot.config;c.largeWorkspaceIcons=checked(prefsIcons);c.processPriority=static_cast<app_preferences::ProcessPriority>(SendMessageW(prefsPriority,CB_GETCURSEL,0,0));
  // The unavailable process prompt remains the verified saved value.
- c.desktopOnStartup=checked(prefsDesktop);c.desktopFields=0;for(unsigned i=0;i<_countof(desktopOptions);++i)if(checked(desktopFields[i]))c.desktopFields|=desktopOptions[i].mask;return c;}
-void preferencesEnable(){const bool ready=preferencesReady&&!preferencesBusy;for(auto c:{prefsIcons,prefsPriority,prefsDesktop,generalSave})EnableWindow(c,ready);EnableWindow(prefsPrompt,FALSE);for(auto c:desktopFields)EnableWindow(c,ready);for(auto c:cleanerFields)EnableWindow(c,ready);EnableWindow(generalReload,!preferencesBusy);}
-void preferencesToControls(const app_preferences::Config& c){checkControl(prefsIcons,c.largeWorkspaceIcons);SendMessageW(prefsPriority,CB_SETCURSEL,WPARAM(c.processPriority),0);checkControl(prefsPrompt,c.promptBeforeEndingNoncritical);checkControl(prefsDesktop,c.desktopOnStartup);
- for(unsigned i=0;i<_countof(desktopOptions);++i)checkControl(desktopFields[i],(c.desktopFields&desktopOptions[i].mask)!=0);for(unsigned i=0;i<12;++i)checkControl(cleanerFields[i],(c.selectedCleanerLocationIDs&(1u<<i))!=0);}
+ return c;}
+void preferencesEnable(){const bool ready=preferencesReady&&!preferencesBusy;for(auto c:{prefsIcons,prefsPriority,generalSave})EnableWindow(c,ready);EnableWindow(prefsPrompt,FALSE);for(auto c:cleanerFields)EnableWindow(c,ready);EnableWindow(generalReload,!preferencesBusy);}
+void preferencesToControls(const app_preferences::Config& c){checkControl(prefsIcons,c.largeWorkspaceIcons);SendMessageW(prefsPriority,CB_SETCURSEL,WPARAM(c.processPriority),0);checkControl(prefsPrompt,c.promptBeforeEndingNoncritical);
+ for(unsigned i=0;i<12;++i)checkControl(cleanerFields[i],(c.selectedCleanerLocationIDs&(1u<<i))!=0);}
 void loadPreferences(bool discard=false){if(preferencesBusy)return;if(discard&&preferencesDirty&&(!preferenceHooks.confirm||!preferenceHooks.confirm(L"Discard the unsaved preference edits and load the saved values?")))return;
  app_preferences::Snapshot loaded;DWORD error=ERROR_NOT_SUPPORTED;try{if(preferenceHooks.load)error=preferenceHooks.load(loaded);}catch(...){error=ERROR_UNHANDLED_EXCEPTION;}
  if(error){preferencesReady=false;preferencesSay(L"Preferences could not be read (Windows error "+std::to_wstring(error)+L"). Saved data was preserved. Reload saved to retry.");preferencesEnable();return;}
@@ -128,7 +120,7 @@ template<class Attempt> void retryPreferenceSave(Attempt attempt){
 }
 bool savePreferences(){if(preferencesBusy||!preferencesReady||!preferenceHooks.save){preferencesSay(L"Preferences are unavailable or need Reload saved before another save.");return false;}
  auto proposed=preferencesFromControls();
- if(!app_preferences::valid(proposed)){preferencesSay(L"Choose at least one Desktop information field when startup display is enabled.");return false;}
+ if(!app_preferences::valid(proposed)){preferencesSay(L"The saved preferences are not valid. Choose Reload saved, then change them again.");return false;}
  try{auto writer=preferenceHooks.save;auto expected=preferencesSnapshot;preferenceWork=std::async(std::launch::async,[writer,expected,proposed,retry=autoSavePreferences](){
   PreferenceCompletion done;
   try{
@@ -156,9 +148,8 @@ void enableProductionPreferences(){autoSavePreferences=true;preferenceHooks.load
  preferenceHooks.confirm=[](const std::wstring& question){return askYesNo(question.c_str(),nullptr,false)==IDYES;};
  preferenceHooks.closeChoice=[](){return askYesNo(L"Save the unsaved preferences before closing?",L"Yes saves them, No discards them, Cancel keeps this window open.",true);};}
 void createPreferences(HWND w){auto box=[&](const wchar_t* label,int id){auto c=CreateWindowExW(0,L"BUTTON",label,WS_CHILD|WS_TABSTOP|BS_AUTOCHECKBOX|BS_NOTIFY|BS_MULTILINE,0,0,1,1,w,(HMENU)INT_PTR(id),nullptr,nullptr);ui::toggle(c);return c;}; // every Preferences choice is a house switch, like Larger Home icons
- const wchar_t* sections[]={L"General",L"Workspace CPU priority",L"WayClean locations",L"Desktop information",L"Reports",L"Information fields"};for(unsigned i=0;i<6;++i)if(i!=1)generalLabels[i]=ui::text(w,sections[i],0,i==5?ui::strong:ui::section);
+ const wchar_t* sections[]={L"General",L"Workspace CPU priority",L"WayClean locations",L"Reports"};for(unsigned i=0;i<4;++i)if(i!=1)generalLabels[i]=ui::text(w,sections[i],0,ui::section);
  const wchar_t* help[]={L"High priority can slow other work. Applies only to this workspace when you save.",L"Current user only. Browser selections clean cache; cookies and history stay untouched.",L"Process controls are unavailable in this build. Confirmation remains required."};for(unsigned i=0;i<3;++i){generalHelp[i]=ui::text(w,help[i],0);ui::secondary(generalHelp[i]);}
- desktopHelp=ui::text(w,L"In Waymark Home, open the More menu (the dots at the top right) and choose Desktop Information to show or hide the read-only panel. Refresh updates selected fields; some values may require permission or be unavailable.",0);ui::secondary(desktopHelp);desktopExtraLabel=ui::text(w,L"This PC",0,ui::strong);
  generalSave=ui::button(w,L"Save preferences",PrefsApply,true);generalReload=ui::button(w,L"Reload saved",PrefsReload);generalStatus=ui::text(w,L"",0,ui::captionFont,SS_OWNERDRAW);prefsFooter=CreateWindowW(L"STATIC",L"",WS_CHILD|SS_OWNERDRAW,0,0,1,1,w,(HMENU)406,nullptr,nullptr);
  prefsIcons=box(L"Larger Home icons",PrefsIcons);ui::toggle(prefsIcons);
  prefsUpdates=box(L"Check for updates automatically",PrefsUpdates);
@@ -172,7 +163,7 @@ void createPreferences(HWND w){auto box=[&](const wchar_t* label,int id){auto c=
  sharedHelp=ui::text(w,L"Shared WayNet drivers stay on this PC after Waymark cleanup. Removal affects all technicians and requires administrator permission.",0);
  sharedRemove=ui::button(w,L"Remove shared driver pack",SharedRemove);
  pcLabel=ui::text(w,L"Waymark on this PC",0,ui::section);pcHelp=ui::text(w,L"The portable edition unpacks its tools to this PC once. Repair checks them against the package; Remove deletes Waymark's copy and settings from this PC (your reports and images stay).",0);pcRepair=ui::button(w,L"Repair Waymark files",PcRepair);pcRemove=ui::button(w,L"Remove from this PC",PcRemove);
- desktopMore=ui::button(w,L"Show options",DesktopMore);prefsDesktop=box(L"Display when Waymark Home starts",PrefsDesktop);ui::toggle(prefsDesktop);for(unsigned i=0;i<_countof(desktopOptions);++i)desktopFields[i]=box(desktopOptions[i].label,PrefsDesktopFirst+int(i));preferencesToControls(app_preferences::Config{});loadPreferences();}
+ preferencesToControls(app_preferences::Config{});loadPreferences();}
 std::wstring runtimeRoot(){return moduleDir()+L"..\\..\\..\\";}
 // These buttons open the relevant tool for a technician to review.
 void openEventTool(win_events::Action action,const win_events::Event* event){
@@ -253,8 +244,8 @@ void layout(){RECT r{};GetClientRect(window,&r);const int w=MulDiv(r.right,96,in
   for(auto c:{sharedHelp,sharedRemove})show(c,prefsPage);
   for(auto c:{pcRepair,pcRemove})show(c,prefsPage&&PackedMaintenance());
   if(PlainEdition())SetWindowTextW(pcHelp,L"Re-extract the complete package to replace its files. To remove the portable tools, delete the folder you extracted.");}
- for(auto c:generalLabels)show(c,prefsPage);show(generalLabels[1],false);show(generalLabels[2],false);for(int i:{0,1})show(generalHelp[i],false);show(generalHelp[2],false);show(prefsPrompt,false);const bool options=prefsPage&&desktopOpen;show(desktopMore,prefsPage);show(generalLabels[5],options);for(unsigned i=0;i<_countof(desktopOptions);++i)show(desktopFields[i],options&&desktopOptions[i].mask!=app_preferences::ServicePack&&desktopOptions[i].mask!=app_preferences::IEProxyStatus);for(auto c:cleanerFields)show(c,false);for(auto c:{generalSave,prefsPriority,prefsFooter})show(c,false);show(generalReload,prefsPage&&!preferencesReady);/* the way out after a failed read */for(auto c:{generalStatus,prefsIcons,prefsUpdates})show(c,prefsPage);for(auto c:{prefsDesktop,desktopHelp})show(c,options);show(desktopExtraLabel,false);
- for(auto c:{folderEdit,folderLabel})show(c,prefsPage);for(auto c:{aboutText,aboutLabel,prefButtons[2],prefButtons[3]})show(c,aboutPage);show(prefButtons[0],prefsPage);show(prefButtons[1],prefsPage);
+ for(auto c:generalLabels)show(c,prefsPage);show(generalLabels[1],false);show(generalLabels[2],false);for(int i:{0,1})show(generalHelp[i],false);show(generalHelp[2],false);show(prefsPrompt,false);for(auto c:cleanerFields)show(c,false);for(auto c:{generalSave,prefsPriority,prefsFooter})show(c,false);show(generalReload,prefsPage&&!preferencesReady);/* the way out after a failed read */for(auto c:{generalStatus,prefsIcons,prefsUpdates})show(c,prefsPage);
+ for(auto c:{folderEdit,folderLabel})show(c,prefsPage);for(auto c:{aboutText,aboutLabel,prefButtons[2],prefButtons[3],aboutLinks[0],aboutLinks[1]})show(c,aboutPage);show(prefButtons[0],prefsPage);show(prefButtons[1],prefsPage);
  if(eventsPage){
   using namespace job_events;
   at(buttons[0],w-158,22,134,34);
@@ -277,15 +268,17 @@ void layout(){RECT r{};GetClientRect(window,&r);const int w=MulDiv(r.right,96,in
   int dy=top+(compact?8:16);
   const bool showDetails=detailsVisible()&&(browsing||timelineSelection());
   if(showDetails){
-   const auto block=[&](HWND c,int minimum,int after){
-    const int height=wrappedHeight(c,iw,minimum,2000)+2;
+   const auto block=[&](HWND c,int minimum,int after,int most=2000){
+    const int height=std::min(wrappedHeight(c,iw,minimum,2000)+2,std::max(minimum,most));
     at(c,ix,dy,iw,height);dy+=height+after;
    };
    block(detailTitle,26,6);
    at(detailChips,ix,dy,iw,24);dy+=compact?25:narrow?32:40;
    if(explained){
     block(meaningTitle,20,3);block(detailMeaning,18,compact?3:narrow?8:16);
-    block(adviceTitle,20,3);block(detailAdvice,18,compact?3:narrow?8:16);
+    block(adviceTitle,20,3);
+    // A short window keeps Evidence and Related visible; the steps stay complete in Copy finding and the report.
+    block(detailAdvice,18,compact?3:narrow?8:16,compact?h-64-dy-3-40-(actionRow?46:0):2000);
    }
    if(compact){
     at(evidence,ix,dy,iw/2-4,34);at(related,ix+iw/2+4,dy,iw/2-4,34);dy+=40;
@@ -323,16 +316,15 @@ void layout(){RECT r{};GetClientRect(window,&r);const int w=MulDiv(r.right,96,in
   at(closeLog,w-124,y,100,34);y+=50;
   RECT inside{};GetClientRect(job_events::list,&inside);const int cw=inside.right-ui::scrollbarWidth(job_events::list),lv=ui::fitColumn(job_events::list,L"Level",{L"Warning",L"Information"}),tm=ui::fitColumn(job_events::list,L"Count",{L"999"}),ls=ui::fitColumn(job_events::list,L"Last seen",{L"Wed 30 Nov 23:59",L"Yesterday 23:59"}),src=cw*18/100;const int widths[]={std::max(ui::d(120),cw-lv-tm-ls-src),lv,tm,ls,src};for(int c=0;c<5;++c)ListView_SetColumnWidth(job_events::list,c,widths[c]);}
  else if(prefsPage){int top=y; // the report folder comes first
-  y+=18;at(generalLabels[4],40,y,w-80,28);y+=36;{const int choose=std::max(128,ui::fitButton(prefButtons[0])),clear=std::max(128,ui::fitButton(prefButtons[1]));at(folderLabel,40,y+6,180,22);at(folderEdit,230,y,std::max(160,w-270-choose-12),30);at(prefButtons[0],w-40-choose,y,choose,34);y+=48;at(prefButtons[1],w-40-clear,y,clear,36);y+=52;}ui::card(window,24,top-scroll,w-48,y-top);y+=14;
+  y+=18;at(generalLabels[3],40,y,w-80,28);y+=36;{const int choose=std::max(128,ui::fitButton(prefButtons[0])),clear=std::max(128,ui::fitButton(prefButtons[1]));at(folderLabel,40,y+6,180,22);at(folderEdit,230,y,std::max(160,w-270-choose-12),30);at(prefButtons[0],w-40-choose,y,choose,34);y+=48;at(prefButtons[1],w-40-clear,y,clear,36);y+=52;}ui::card(window,24,top-scroll,w-48,y-top);y+=14;
   top=y;y+=18;at(generalLabels[0],40,y,180,28);y+=34;
-  at(prefsIcons,40,y,w-80,32);y+=38;at(prefsUpdates,40,y,w-80,32);y+=38;{const int sh=wrappedHeight(generalStatus,w-80,22,40);at(generalStatus,40,y,w-80,sh);y+=sh+10;if(!preferencesReady){at(generalReload,40,y,170,32);y+=42;}}ui::card(window,24,top-scroll,w-48,y-top);y+=14;const int column=(w-96)/2;
-  top=y;y+=18;at(generalLabels[3],40,y,w-232,28);at(desktopMore,w-40-144,y-4,144,34);y+=34;if(desktopOpen){const int helpHeight=wrappedHeight(desktopHelp,w-80,36,96);at(desktopHelp,40,y,w-80,helpHeight);y+=helpHeight+8;at(prefsDesktop,40,y,w-80,32);y+=40;at(generalLabels[5],40,y,w-80,24);y+=28;int slot=0;for(unsigned i=0;i<_countof(desktopOptions);++i){if(desktopOptions[i].mask==app_preferences::ServicePack||desktopOptions[i].mask==app_preferences::IEProxyStatus)continue; /* retired: still saved, no longer shown */at(desktopFields[i],40+(slot%2)*(column+16),y+(slot/2)*34,column,30);++slot;}y+=(slot+1)/2*34+8;}y+=12;ui::card(window,24,top-scroll,w-48,y-top);y+=14;
+  at(prefsIcons,40,y,w-80,32);y+=38;at(prefsUpdates,40,y,w-80,32);y+=38;{const int sh=wrappedHeight(generalStatus,w-80,22,40);at(generalStatus,40,y,w-80,sh);y+=sh+10;if(!preferencesReady){at(generalReload,40,y,170,32);y+=42;}}ui::card(window,24,top-scroll,w-48,y-top);y+=14;
   top=y;y+=16;const int sharedHeight=wrappedHeight(sharedHelp,w-80,24,92);
   at(sharedHelp,40,y,w-80,sharedHeight);y+=sharedHeight+10;
   at(sharedRemove,40,y,std::max(240,ui::fitButton(sharedRemove)),34);y+=50;
   ui::card(window,24,top-scroll,w-48,y-top);y+=10;
   if(PortableEdition()){y+=4;top=y;y+=18;at(pcLabel,40,y,w-80,28);y+=34;const int ph=wrappedHeight(pcHelp,w-80,22,80);at(pcHelp,40,y,w-80,ph);y+=ph+10;if(PackedMaintenance()){at(pcRepair,40,y,200,34);at(pcRemove,248,y,200,34);y+=50;}ui::card(window,24,top-scroll,w-48,y-top);y+=10;}}
- else if(aboutPage){const int about=y;y+=18;at(aboutLabel,40,y,w-80,26);y+=34;const int aboutH=wrappedHeight(aboutText,w-106,60,360)+16;ui::card(window,40,y-scroll,w-80,aboutH);at(aboutText,40,y,w-80,aboutH);y+=aboutH+12;at(prefButtons[2],40,y,190,34);at(prefButtons[3],238,y,150,34);y+=50;ui::card(window,24,about-scroll,w-48,y-about);y+=10;}
+ else if(aboutPage){const int about=y;y+=18;at(aboutLabel,40,y,w-80,26);y+=34;const int aboutH=wrappedHeight(aboutText,w-106,60,360)+16;ui::card(window,40,y-scroll,w-80,aboutH);at(aboutText,40,y,w-80,aboutH);y+=aboutH+12;at(prefButtons[2],40,y,190,34);at(prefButtons[3],238,y,150,34);y+=42;{const int a=ui::fitButton(aboutLinks[0])+8,b=ui::fitButton(aboutLinks[1])+8;at(aboutLinks[0],34,y,a,30);at(aboutLinks[1],34+a+8,y,b,30);}y+=40;ui::card(window,24,about-scroll,w-48,y-about);y+=10;}
  if(!eventsPage)at(status,24,y,w-48,40);content=y+(eventsPage?0:48);const int view=h;viewH=view;const int clamped=std::clamp(scroll,0,std::max(0,content-view));if(scroll!=clamped){scroll=clamped;layout();return;}SCROLLINFO si{sizeof(si),SIF_RANGE|SIF_PAGE|SIF_POS,0,content-1,UINT(std::max(1,view)),scroll,0};SetScrollInfo(window,SB_VERT,&si,TRUE);ui::laidOut(window);}
 // Moves the page without a layout pass (ui::scrollBy); layout() still places everything at y-scroll on size, DPI and content changes.
 bool pinnedPrefs(HWND c){return c==prefsFooter||c==generalSave;} /* Reload saved sits in the General card and scrolls with it */
@@ -345,7 +337,7 @@ void setPage(Page p){page=p;windowIcon();ui::composite(window,p!=LogPage);SetPro
 void fonts(){SendMessageW(sharedHelp,WM_SETFONT,WPARAM(ui::body),TRUE);SendMessageW(pcLabel,WM_SETFONT,WPARAM(ui::section),TRUE);SendMessageW(pcHelp,WM_SETFONT,WPARAM(ui::body),TRUE);for(HWND c:{subtitle,status})SendMessageW(c,WM_SETFONT,WPARAM(c==status?ui::captionFont:ui::body),TRUE);SendMessageW(title,WM_SETFONT,WPARAM(ui::title),TRUE);
  for(HWND c:{folderEdit,aboutText})SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);SendMessageW(folderLabel,WM_SETFONT,WPARAM(ui::strong),TRUE);SendMessageW(aboutLabel,WM_SETFONT,WPARAM(ui::section),TRUE);
  for(auto c:nav)SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);job_events::fonts();
- for(auto c:generalLabels)SendMessageW(c,WM_SETFONT,WPARAM(ui::section),TRUE);for(auto c:generalHelp)SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);SendMessageW(desktopHelp,WM_SETFONT,WPARAM(ui::body),TRUE);SendMessageW(desktopExtraLabel,WM_SETFONT,WPARAM(ui::strong),TRUE);for(auto c:desktopFields)SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);for(auto c:cleanerFields)SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);for(auto c:{prefsIcons,prefsUpdates,prefsPriority,prefsPrompt,prefsDesktop})SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);SendMessageW(generalStatus,WM_SETFONT,WPARAM(ui::captionFont),TRUE);
+ for(auto c:generalLabels)SendMessageW(c,WM_SETFONT,WPARAM(ui::section),TRUE);for(auto c:generalHelp)SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);for(auto c:cleanerFields)SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);for(auto c:{prefsIcons,prefsUpdates,prefsPriority,prefsPrompt})SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);SendMessageW(generalStatus,WM_SETFONT,WPARAM(ui::captionFont),TRUE);
 }
 LRESULT CALLBACK inertEditClipboard(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR){
  if(!io.real){if(m==WM_COPY||m==WM_CUT||m==WM_PASTE)return 0;
@@ -360,7 +352,7 @@ void create(HWND w){window=w;ui::init(w);ui::surface(w);title=ui::text(w,L"WayLo
  createPreferences(w);
  // The folder is shown read-only and saved as soon as it is chosen or cleared, like every other preference (one save model).
  folderLabel=ui::text(w,L"Report folder",0,ui::strong);folderEdit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL|ES_READONLY,0,0,1,1,w,(HMENU)FolderEdit,nullptr,nullptr);ui::field(folderEdit);
- const wchar_t*prefActions[]={L"Choose folder...",L"Clear folder",L"Third-party notices"};for(int i=0;i<3;++i)prefButtons[i]=ui::button(w,prefActions[i],FolderBrowse+i,i==0);prefButtons[3]=ui::button(w,L"Copy details",CopyDetails);
+ const wchar_t*prefActions[]={L"Choose folder...",L"Clear folder",L"Third-party notices"};for(int i=0;i<3;++i)prefButtons[i]=ui::button(w,prefActions[i],FolderBrowse+i,i==0);prefButtons[3]=ui::button(w,L"Copy details",CopyDetails);aboutLinks[0]=ui::button(w,L"Project page on GitHub",ProjectPage);aboutLinks[1]=ui::button(w,L"Report a problem",ReportProblem);for(HWND l:aboutLinks)SetPropW(l,L"WaymarkLink",(HANDLE)1);
 #if defined(_M_ARM64)
  const wchar_t* architecture=L"64-bit (ARM64)";
 #elif defined(_WIN64)
@@ -368,7 +360,7 @@ void create(HWND w){window=w;ui::init(w);ui::surface(w);title=ui::text(w,L"WayLo
 #else
  const wchar_t* architecture=L"32-bit (x86)";
 #endif
- aboutLabel=ui::text(w,L"About Waymark",0,ui::section);const std::wstring about=L"Version: Waymark " WAYMARK_VERSION_TEXT L", "+std::wstring(architecture)+L"\r\n"+windowsLine()+L"\r\nLocation: "+moduleDir()+L"\r\n\r\nTechnician toolkit for PC, laptop and system repair, in Windows and Waymark PE."; /* one labelled fact per line */aboutText=CreateWindowExW(0,L"EDIT",about.c_str(),WS_CHILD|WS_TABSTOP|ES_READONLY|ES_MULTILINE|ES_AUTOVSCROLL,0,0,1,1,w,(HMENU)AboutText,nullptr,nullptr);ui::plain(aboutText);ui::autoScroll(aboutText);
+ aboutLabel=ui::text(w,L"About Waymark",0,ui::section);const std::wstring about=L"Version: Waymark " WAYMARK_VERSION_TEXT L", "+std::wstring(architecture)+L"\r\n"+windowsLine()+L"\r\nLocation: "+report_privacy::redact(moduleDir())+L"\r\nAuthor: mcekinci\r\nProject: "+projectUrl+L"\r\n\r\nTechnician toolkit for PC, laptop and system repair, in Windows and Waymark PE."; /* one labelled fact per line */aboutText=CreateWindowExW(0,L"EDIT",about.c_str(),WS_CHILD|WS_TABSTOP|ES_READONLY|ES_MULTILINE|ES_AUTOVSCROLL,0,0,1,1,w,(HMENU)AboutText,nullptr,nullptr);ui::plain(aboutText);ui::autoScroll(aboutText);
  status=ui::text(w,L"",StatusId,ui::captionFont);ui::secondary(status);fonts();
  for(HWND c:{folderEdit,aboutText})SetWindowSubclass(c,inertEditClipboard,92,0);
 }
@@ -426,7 +418,7 @@ LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::
    }else preferencesSay(L"Saved.");
    return 0;
   }
-  if((id==PrefsPriority&&event==CBN_SELCHANGE)||((id==PrefsIcons||id==PrefsPrompt||id==PrefsDesktop||(id>=PrefsDesktopFirst&&id<PrefsDesktopFirst+13)||(id>=PrefsCleanerFirst&&id<PrefsCleanerFirst+12))&&event==BN_CLICKED)){preferencesDirty=app_preferences::encode(preferencesFromControls())!=app_preferences::encode(preferencesSnapshot.config);if(preferencesDirty&&autoSavePreferences)savePreferences();return 0;}
+  if((id==PrefsPriority&&event==CBN_SELCHANGE)||((id==PrefsIcons||id==PrefsPrompt||(id>=PrefsCleanerFirst&&id<PrefsCleanerFirst+12))&&event==BN_CLICKED)){preferencesDirty=app_preferences::encode(preferencesFromControls())!=app_preferences::encode(preferencesSnapshot.config);if(preferencesDirty&&autoSavePreferences)savePreferences();return 0;}
   if(id==job_events::Query&&event==EN_CHANGE){
    const auto value=text(job_events::query);
    if(value!=job_events::filter){job_events::filter=value;job_events::rebuild();job_events::fill();job_events::selectFirst();}
@@ -449,7 +441,6 @@ LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::
    }
    if(id==CloseLog){requestClose();return 0;}
   }
-  if(id==DesktopMore){desktopOpen=!desktopOpen;SetWindowTextW(desktopMore,desktopOpen?L"Hide options":L"Show options");layout();InvalidateRect(window,nullptr,TRUE);return 0;}
   if(id==SharedRemove&&page==SettingsPage){
    if(!io.real)return 0;
    std::vector<secure_launch::Pin> held;std::wstring image;
@@ -488,6 +479,7 @@ LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::
   switch(id){
 case FolderBrowse:{std::wstring f;if(pickFolder(f)){SetWindowTextW(folderEdit,f.c_str());savePrefs();}break;}
    case PrefsSave:SetWindowTextW(folderEdit,L"");savePrefs();break; /* Clear folder: tools ask for a folder again */
+   case ProjectPage:case ReportProblem:{if(!io.real)break;const std::wstring url=std::wstring(projectUrl)+(id==ReportProblem?L"/issues":L"");if(INT_PTR(ShellExecuteW(w,L"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)say(L"The browser could not open. The address is in the details above.");break;}
    case CopyDetails:say(toClipboard(text(aboutText))?L"Details copied.":L"The details could not be copied. Try again.");break;
    case Notices:{if(!io.real)break;const auto p=runtimeRoot()+L"THIRD-PARTY-NOTICES.txt";if(GetFileAttributesW(p.c_str())==INVALID_FILE_ATTRIBUTES||INT_PTR(ShellExecuteW(w,L"open",p.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)say(L"The notices file is not in this Waymark folder.");break;}}
   return 0;}

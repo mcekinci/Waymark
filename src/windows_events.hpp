@@ -22,6 +22,7 @@ inline bool appGroup(int g){return g==ProgramCrashes||g==Apps||g==Other;}
 inline const wchar_t* groupName(int g){static const wchar_t* n[]={L"Windows crashes and unexpected shutdowns",L"Program crashes",L"Disks and storage",L"Hardware and drivers",L"Windows Update",L"Network",L"Services",L"Apps",L"Other"};return n[std::clamp(g,0,GroupCount-1)];}
 struct Event {std::int64_t time=0;int level=0;unsigned id=0;std::wstring log,provider,message;unsigned times=1;std::wstring bugcheckCode,classGuid,installResult,updateName,updateCode,updateGuid,corruptionState,appName,dumpName;std::array<std::uint64_t,4> parameters{};std::wstring storageXml,driveName,driveDetail;}; // time: FILETIME ticks (UTC), the newest when times>1
 
+inline constexpr std::wstring_view unnamedDrive=L" (disk or volume not named)"; // replaced by nameDrive before display
 inline std::wstring lower(std::wstring s){for(auto& c:s)c=wchar_t(std::towlower(c));return s;}
 inline bool has(const std::wstring& s,const wchar_t* part){return lower(s).find(lower(part))!=std::wstring::npos;}
 inline bool is(const std::wstring& s,const wchar_t* name){return _wcsicmp(s.c_str(),name)==0;}
@@ -680,7 +681,7 @@ inline std::vector<Finding> findings(const std::vector<Event>& all){
    kind=has(e.provider,L"Ntfs")||delayedWrite(e)?FileSystem:Disk;
    key=storageTarget(e.message).label;
    label=kind==FileSystem?L"Windows reported file-system problems":L"Windows reported storage problems";
-   label+=key.empty()?L" (disk or volume not named)":L" on "+volumeName(key);
+   label+=key.empty()?std::wstring(unnamedDrive):L" on "+volumeName(key);
    action=kind==FileSystem?Action::Recovery:Action::DriveHealth;
   }else continue;
   auto [at,added]=found.try_emplace({kind,lower(key)},Finding{label,action,0,e.time,e.time,{},{},{},{}});
@@ -689,6 +690,19 @@ inline std::vector<Finding> findings(const std::vector<Event>& all){
  auto result=timelineFindings(all);
  for(auto& entry:found)if(entry.first.first!=Program||entry.second.times>1)result.push_back(std::move(entry.second));
  return result;
+}
+// A storage finding whose events named no disk or volume: title it by the drive matched from history, or say plainly
+// that Windows did not record the drive (with the reason from the first event) instead of "disk or volume not named".
+inline void nameDrive(Finding& f,const std::vector<Event>& all){
+ if(f.label.size()<unnamedDrive.size()||f.label.compare(f.label.size()-unnamedDrive.size(),unnamedDrive.size(),unnamedDrive))return;
+ f.label.resize(f.label.size()-unnamedDrive.size());
+ if(f.driveName.rfind(L"Probably ",0)==0)f.label+=L", probably on "+f.driveName.substr(9);
+ else if(f.driveName==L"Possible drives"||f.driveName==L"Multiple drive records")f.label+=L" (several possible drives)";
+ else if(!f.driveName.empty())f.label+=L" on "+f.driveName;
+ else{
+  f.label+=L" (drive not recorded by Windows)";
+  for(auto m:f.members)if(!all[m].driveDetail.empty()){f.driveDetail=all[m].driveDetail;break;}
+ }
 }
 // A broad weekly summary can span several incidents. Only timeline evidence
 // joins incidents. Leave any unmatched records on a separate summary card.
@@ -740,6 +754,7 @@ inline std::vector<Finding> incidents(const std::vector<Event>& all,std::vector<
    }
    if(timeline)f.lines.push_back(timeText(all[m].time)+L"  "+eventLine(all[m]));
   }
+  nameDrive(f,all);
   result.push_back(std::move(f));
  }
  return result;

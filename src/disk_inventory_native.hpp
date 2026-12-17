@@ -243,7 +243,8 @@ template<class StillReviewed,class Open,class Filesystem,class Ioctl> inline std
      got<sizeof(data)||data.BytesPerSector!=sector||data.NumberSectors.QuadPart<=0)
    return grown+L". Windows accepted the NTFS extension, but WayDisk could not verify the new file-system size.";
   const auto observed=uint64_t(data.NumberSectors.QuadPart);
-  if(observed!=uint64_t(sectors))return grown+L". NTFS reported "+std::to_wstring(observed)+L" sectors after extension; the requested size was "+std::to_wstring(sectors)+L" sectors.";
+  // NTFS keeps its backup boot sector in the partition's last sector and does not count it.
+  if(observed+1!=uint64_t(sectors))return grown+L". NTFS reported "+std::to_wstring(observed)+L" sectors after extension; the requested size was "+std::to_wstring(sectors)+L" sectors.";
   if(incomplete)*incomplete=false;
   return grown+L". NTFS size verified at "+image::sizeLabel(length)+L".";
  }
@@ -251,6 +252,8 @@ template<class StillReviewed,class Open,class Filesystem,class Ioctl> inline std
 }
 template<class StillReviewed> inline std::wstring growLastPartition(HANDLE disk,DWORD number,uint64_t diskBytes,uint32_t sector,StillReviewed stillReviewed,bool* incomplete=nullptr){
  const auto open=[](DWORD diskNumber,uint64_t start,uint64_t length,const std::wstring& expected,std::wstring& name){
+  // The restored partition's volume arrives a moment after the layout refresh: the first lookup waits up to 10 s for it.
+  for(int attempt=0;expected.empty()&&attempt<20&&!openGrowthVolume(diskNumber,start,length,expected,name).valid();++attempt)Sleep(500);
   return openGrowthVolume(diskNumber,start,length,expected,name);
  };
  return growLastPartition(disk,number,diskBytes,sector,stillReviewed,open,[](HANDLE volume){

@@ -161,7 +161,7 @@ static secure_launch::Handle createInstallLog(const fs::path& local,const fs::pa
        &attributes,CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
 }
 struct Match {size_t device,package;};
-struct Inventory {FILETIME checkedAt{};std::vector<Device>devices;std::vector<Package>packages;std::vector<Match>matches;std::vector<network_catalog::PackEntry>pack;size_t searched=0;unsigned rejected=0,longPaths=0;bool complete=true;std::wstring note;};
+struct Inventory {FILETIME checkedAt{};std::vector<Device>devices;std::vector<Package>packages;std::vector<Match>matches;std::vector<network_catalog::PackEntry>pack;size_t searched=0;unsigned rejected=0,longPaths=0;bool complete=true;std::wstring note;ULONGLONG adaptersMs=0,packMs=0;};
 static bool compatible(HDEVINFO h,SP_DEVINFO_DATA&d,const fs::path&inf,const std::vector<std::wstring>&hw={},bool* hasExact=nullptr,Package* detail=nullptr){
  if(hasExact)*hasExact=false;
  if(!net_windows::singleInf(h,&d,inf.wstring())||!SetupDiBuildDriverInfoList(h,&d,SPDIT_COMPATDRIVER))return false;
@@ -219,7 +219,7 @@ static Inventory scan(const fs::path& selectedPeInf={},fs::path* peInf=nullptr,
    if(row.arch!=utf8(nativeArch()))continue;
    const auto folder=shared/network_catalog::packagePath(row);
    std::set<std::wstring,install_plan::PathLess> files;
-   if(network_catalog::installed(folder,row,cancel,&files))
+   if(network_catalog::checkedPackage(folder,row,cancel,false,&files))
     for(const auto& file:files)verifiedInfs.insert(folder/file);
   }
  }
@@ -306,10 +306,10 @@ static Inventory scan(const fs::path& selectedPeInf={},fs::path* peInf=nullptr,
 }
 static std::string utf8(const std::wstring&s){int n=WideCharToMultiByte(CP_UTF8,0,s.data(),(int)s.size(),nullptr,0,nullptr,nullptr);std::string r(n,'\0');if(n)WideCharToMultiByte(CP_UTF8,0,s.data(),(int)s.size(),r.data(),n,nullptr,nullptr);return r;}
 static std::string json(const std::wstring&s){std::string r="\"";for(unsigned char c:utf8(s)){if(c=='"'||c=='\\'){r+='\\';r+=c;}else if(c<32){char b[7];sprintf_s(b,"\\u%04x",c);r+=b;}else r+=c;}return r+"\"";}
-static std::string report(const Inventory&s){std::ostringstream o;o<<"{\"mode\":\"read-only\",\"native_architecture\":"<<json(nativeArch())<<",\"driver_root\":"<<json(driverRoot().wstring())<<",\"validated_packages\":"<<s.searched<<",\"rejected_packages\":"<<s.rejected<<",\"complete\":"<<(s.complete?"true":"false")<<",\"note\":"<<json(s.note)<<",\"devices\":[";for(size_t i=0;i<s.devices.size();++i){auto&d=s.devices[i];if(i)o<<',';o<<"{\"name\":"<<json(d.name)<<",\"instance\":"<<json(d.instance)<<",\"problem\":"<<d.problem<<",\"network_class\":"<<(d.network?"true":"false")<<",\"hardware_ids\":[";for(size_t j=0;j<d.hardware.size();++j){if(j)o<<',';o<<json(d.hardware[j]);}o<<"]}";}o<<"],\"matches\":[";for(size_t i=0;i<s.matches.size();++i){auto&m=s.matches[i];if(i)o<<',';o<<"{\"device\":"<<m.device<<",\"inf\":"<<json(s.packages[m.package].inf.wstring())<<",\"healthy_compatible_devices\":"<<s.packages[m.package].healthyCompatible<<'}';}return o.str()+"]}\n";}
+static std::string report(const Inventory&s){std::ostringstream o;o<<"{\"mode\":\"read-only\",\"native_architecture\":"<<json(nativeArch())<<",\"driver_root\":"<<json(driverRoot().wstring())<<",\"validated_packages\":"<<s.searched<<",\"rejected_packages\":"<<s.rejected<<",\"complete\":"<<(s.complete?"true":"false")<<",\"timings_ms\":{\"devices_and_drivers\":"<<s.adaptersMs<<",\"pack\":"<<s.packMs<<"},\"note\":"<<json(s.note)<<",\"devices\":[";for(size_t i=0;i<s.devices.size();++i){auto&d=s.devices[i];if(i)o<<',';o<<"{\"name\":"<<json(d.name)<<",\"instance\":"<<json(d.instance)<<",\"problem\":"<<d.problem<<",\"network_class\":"<<(d.network?"true":"false")<<",\"hardware_ids\":[";for(size_t j=0;j<d.hardware.size();++j){if(j)o<<',';o<<json(d.hardware[j]);}o<<"]}";}o<<"],\"matches\":[";for(size_t i=0;i<s.matches.size();++i){auto&m=s.matches[i];if(i)o<<',';o<<"{\"device\":"<<m.device<<",\"inf\":"<<json(s.packages[m.package].inf.wstring())<<",\"healthy_compatible_devices\":"<<s.packages[m.package].healthyCompatible<<'}';}return o.str()+"]}\n";}
 
 static int scanExit(const Inventory& result){return result.complete?0:2;}
-static Inventory scanForReport(){try{return scan();}catch(...){Inventory failed;failed.complete=false;failed.note=L"The scan did not finish.";return failed;}}
+static Inventory scanForReport(){try{const auto start=GetTickCount64();auto out=scan();out.adaptersMs=GetTickCount64()-start;return out;}catch(...){Inventory failed;failed.complete=false;failed.note=L"The scan did not finish.";return failed;}}
 
 
 static HWND listBox,statusBox,installButton,scanButton,importButton,filterButton,virtualButton,summaryLabel,emptyLabel,noticeLabel,detailsLabel,networkTitle,networkSubtitle,progressCard,folderButton;
@@ -561,11 +561,15 @@ static DWORD WINAPI scanWorker(LPVOID context){
 #endif
   }
   else{
+   network_catalog::beginScanChecks();
+   const auto start=GetTickCount64();
    result->value=scan(request->peInf,&result->peInf,&result->peSnapshot);
+   result->value.adaptersMs=GetTickCount64()-start;
    if(!peSession()){
     network_catalog::Cancel cancel{false};
     result->value.pack=network_catalog::inspectPack(network_catalog::loadInventory(runtimeRoot()),
         network_catalog::packRoot(network_catalog::portableData()),network_catalog::packRoot(network_catalog::localData()),cancel,network_catalog::sharedSource());
+    result->value.packMs=GetTickCount64()-start-result->value.adaptersMs;
     GetSystemTimeAsFileTime(&result->value.checkedAt);
    }
   }
@@ -1398,6 +1402,7 @@ static void catalogPackTests(){
  using namespace network_catalog;
  Staging scratch(fs::temp_directory_path());
  Cancel cancel{false};
+ checkMemo().file=scratch.root/L"pack-checks.txt"; // never the real %LOCALAPPDATA%
  const auto portable=scratch.root/L"USB",local=scratch.root/L"PC";
  Row row;
  row.arch="X64";row.name="Intel-BE211-24.40.0.4";row.version="24.40.0.4";row.digest=std::string(64,'a');
@@ -1418,13 +1423,22 @@ static void catalogPackTests(){
  fixture(local/packagePath(row),row);
  pack=inspectPack({row,x86},portable,local,cancel);
  assert(pack[0].state==PackState::Verified&&!pack[0].portable&&pack[1].state==PackState::Verified);
+ {// The status cache trusts unchanged size and write time; installs never use it.
+  const auto inf=local/packagePath(row)/L"driver.inf";
+  WIN32_FILE_ATTRIBUTE_DATA before{};assert(GetFileAttributesExW(inf.c_str(),GetFileExInfoStandard,&before));
+  const auto size=fs::file_size(inf);{std::ofstream(inf,std::ios::binary)<<std::string(size_t(size),'x');}
+  const HANDLE h=CreateFileW(inf.c_str(),FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+  assert(h!=INVALID_HANDLE_VALUE&&SetFileTime(h,nullptr,nullptr,&before.ftLastWriteTime));CloseHandle(h);
+  assert(inspectPackage(row,portable,local,cancel).state==PackState::Verified&&!installed(local/packagePath(row),row,cancel));
+  assert(readBounded(checkMemo().file,1<<20).find("Intel-BE211")!=std::string::npos);
+ }
  std::ofstream(local/packagePath(row)/L"driver.inf",std::ios::app)<<"damaged";
  assert(inspectPackage(row,portable,local,cancel).state==PackState::Damaged);
  Row previous=row;previous.version="24.30.0.0";previous.name="Intel-BE211-24.30.0.0";previous.digest=std::string(64,'b');
  fixture(portable/packagePath(previous),previous);
  pack=inspectPack({row,x86},portable,{},cancel);
  assert(pack[0].state==PackState::Older&&pack[1].state==PackState::Verified);
- std::cout<<"PASS: missing, partial, current, damaged, older and x86-only pack fixtures\n";
+ std::cout<<"PASS: missing, partial, current, damaged, older and x86-only pack fixtures, status cache\n";
 }
 static int catalogSignatureFixtures(const fs::path& oldCab,const fs::path& thirdParty){
  using namespace network_catalog;

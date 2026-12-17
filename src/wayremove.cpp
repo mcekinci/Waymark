@@ -24,6 +24,7 @@ using wayremove::Program;
 
 constexpr UINT WorkReady = WM_APP + 1;
 constexpr UINT StoreReady = WM_APP + 2; // lParam: a heap std::vector<Program> from the Store list thread
+constexpr UINT FactsReady = WM_APP + 3; // lParam: a heap wayremove::Facts from the facts thread
 constexpr int Proceed = 401;
 constexpr int Interactive = 402;
 constexpr int Quiet = 403;
@@ -31,7 +32,7 @@ constexpr const wchar_t* Caption = L"WayRemove";
 enum Control {
     Heading = 10, Subtitle, ProgramsTab, HistoryTab, Summary, Banner, SearchLabel, Search,
     Group, System, ListTitle, List, DetailTitle, Details, Remove, Forced, Batch, Restore, Delete, Back,
-    Save, Status, Close, StoreTab
+    Save, Status, Close, StoreTab, UserApps, Suggest, Unwanted
 };
 enum class Page { Programs, History, Review };
 enum class Work { Scan, Cleanup, Restore };
@@ -55,17 +56,20 @@ struct App {
     bool storeView = false, storeLoading = false, storeLoaded = false; // the Programs page shows Store apps instead of desktop programs
     std::vector<Program> storeApps;
     HWND summary = nullptr, banner = nullptr, searchLabel = nullptr, search = nullptr, group = nullptr;
-    HWND system = nullptr, listTitle = nullptr, list = nullptr, detailTitle = nullptr, details = nullptr, remove = nullptr;
-    HWND forced = nullptr, batch = nullptr, restore = nullptr, erase = nullptr, back = nullptr;
+    HWND userApps = nullptr, system = nullptr, unwantedView = nullptr, listTitle = nullptr, list = nullptr, detailTitle = nullptr, details = nullptr, remove = nullptr;
+    HWND forced = nullptr, batch = nullptr, suggest = nullptr, restore = nullptr, erase = nullptr, back = nullptr;
     HWND save = nullptr, status = nullptr, close = nullptr;
     HIMAGELIST checks = nullptr, icons = nullptr;
     bool preview = false, elevated = false, busy = false, updatingList = false;
-    bool groupByPublisher = false, showSystem = false, ascending = true;
+    bool groupByPublisher = false, systemApps = false, unwantedOnly = false, ascending = true; // unwantedOnly: the Often unwanted view
     Column sort = Name;
     Page page = Page::Programs;
     Work work = Work::Scan;
     std::vector<Program> inventory, programs;
-    std::set<size_t> ticks;
+    std::map<std::wstring, Program> ticks; // by entry, so Programs and Store apps share one batch
+    std::vector<wayremove::Verdict> verdicts; // one per row of programs: often unwanted, worth a look, or nothing
+    wayremove::Facts facts;                   // run history, setup day, antivirus states...; empty until the facts thread reports
+    bool factsLoading = false;
     size_t shown = 0;
     std::uint64_t totalKB = 0;
     std::map<std::wstring, int> iconIndices;
@@ -179,8 +183,10 @@ std::wstring cell(const Row& row, int column) {
     return match.reason;
 }
 
+std::wstring tickId(const Program& program) { return wayremove::entryId(program); }
+
 bool ticked(const Row& row) {
-    return app.page == Page::Programs ? app.ticks.count(row.index) != 0 : app.matches[row.index].checked;
+    return app.page == Page::Programs ? app.ticks.count(tickId(app.programs[row.index])) != 0 : app.matches[row.index].checked;
 }
 
 size_t countChecked() {
@@ -200,6 +206,16 @@ void say(const std::wstring& text) {
 void layout();
 std::wstring commandText(const Command& command);
 
+// Shown rows that Tick suggested would tick and that are not ticked yet.
+size_t untickedSuggestions() {
+    size_t count = 0;
+    for (const auto& row : app.rows)
+        if (row.group.empty() && app.verdicts[row.index].tickable && !app.ticks.count(tickId(app.programs[row.index]))) ++count;
+    return count;
+}
+
+bool canTick();
+
 void updateActions() {
     const auto* row = selected();
     const bool changing = canChange();
@@ -213,7 +229,8 @@ void updateActions() {
                  (!app.programs[row->index].uninstall.empty() || !app.programs[row->index].quietUninstall.empty() ||
                   app.programs[row->index].windowsInstaller));
     EnableWindow(app.forced, changing && programs && row && !app.programs[row->index].store);
-    EnableWindow(app.batch, canRemove && count != 0);
+    EnableWindow(app.batch, changing && programs && count != 0); // ticks can come from both tabs
+    EnableWindow(app.suggest, programs && canTick() && untickedSuggestions() != 0);
     EnableWindow(app.erase, changing && review && count != 0);
     EnableWindow(app.restore, changing && history && row);
     EnableWindow(app.back, !app.busy);
@@ -223,7 +240,9 @@ void updateActions() {
     EnableWindow(app.storeTab, !app.busy && !review);
     EnableWindow(app.search, !app.busy);
     EnableWindow(app.group, !app.busy);
+    EnableWindow(app.userApps, !app.busy);
     EnableWindow(app.system, !app.busy);
+    EnableWindow(app.unwantedView, !app.busy);
     EnableWindow(app.save, !app.busy && (!app.reportLines.empty() || (programs && !app.programs.empty())));
 
     const bool hadDetail = (GetWindowLongW(app.details, GWL_STYLE) & WS_VISIBLE) != 0;
@@ -231,15 +250,21 @@ void updateActions() {
     if (row && programs) {
         const auto& program = app.programs[row->index];
         const auto value = [](const std::wstring& text) -> std::wstring { return text.empty() ? L"Unknown" : text; };
-        const auto quiet = program.quietUninstall.empty() ? Command{} : wayremove_live::command(program, true);
+        const auto quiet = wayremove_live::command(program, true);
         const auto interactive = wayremove_live::command(program, false);
         const auto& command = interactive.executable.empty() ? quiet : interactive;
         title = program.name;
-        detail = L"Publisher: " + value(program.publisher) +
+        const auto& verdict = app.verdicts[row->index];
+        if (verdict.level != wayremove::Level::None)
+            detail = (verdict.level == wayremove::Level::Unwanted ? L"Often unwanted: " : L"Worth a look: ") + verdict.reason +
+                     L". Remove it only if the owner does not use it.\r\n";
+        if (!verdict.context.empty()) detail += verdict.context + L"\r\n";
+        detail += L"Publisher: " + value(program.publisher) +
                  L"\r\nVersion: " + value(program.version) + L"    Size: " + value(programCell(program, Size)) +
                  L"\r\nInstalled: " + value(programCell(program, Date)) +
                  L"    Quiet available: " + (wayremove_live::available(quiet) ? L"Yes" : L"No") +
-                 L"\r\nLocation: " + value(program.location) + L"\r\nUninstall command:\r\n" +
+                 L"\r\nLocation: " + value(program.location) +
+                 (program.locationGuessed ? L" (not registered: found from its files)" : L"") + L"\r\nUninstall command:\r\n" +
                  (command.executable.empty() ? value(program.uninstall.empty() ? program.quietUninstall : program.uninstall)
                                              : commandText(command));
     } else if (row && review) {
@@ -252,7 +277,8 @@ void updateActions() {
     } else if (programs && app.storeView && !app.storeLoaded) {
         title = L"Listing Store apps…";
     } else if (programs) {
-        title = app.shown ? L"Select a program to see its details." : L"No programs match the current filters.";
+        title = app.shown ? L"Select a program to see its details." :
+                app.unwantedOnly && app.programs.empty() ? L"Nothing often unwanted or worth a look found." : L"No programs match the current filters.";
     } else if (review) {
         title = L"Select a leftover to see its full path and matching reason.";
     } else {
@@ -287,6 +313,8 @@ void displayRows(bool keepSelection = true) {
                 const int group = compare(a.publisher, b.publisher);
                 if (group) return group < 0;
             }
+            if (app.unwantedOnly && app.verdicts[lhs.index].level != app.verdicts[rhs.index].level)
+                return app.verdicts[lhs.index].level > app.verdicts[rhs.index].level; // strongest first
             int order = 0;
             if (app.sort == Size) order = (a.sizeKB > b.sizeKB) - (a.sizeKB < b.sizeKB);
             else order = compare(programCell(a, app.sort), programCell(b, app.sort));
@@ -332,10 +360,29 @@ void displayRows(bool keepSelection = true) {
 }
 
 void filterInventory() {
-    app.programs = wayremove::visiblePrograms(app.storeView ? app.storeApps : app.inventory, app.showSystem);
-    app.ticks.clear();
+    app.programs.clear();
+    app.verdicts.clear();
     app.totalKB = 0;
-    for (const auto& program : app.programs) app.totalKB += program.sizeKB;
+    const auto& source = app.storeView ? app.storeApps : app.inventory;
+    for (auto& program : wayremove::visiblePrograms(source, app.systemApps)) {
+        auto verdict = wayremove::judge(program, wayremove::signalsFor(program, app.facts, source));
+        if (app.unwantedOnly && verdict.level == wayremove::Level::None) continue;
+        app.totalKB += program.sizeKB;
+        app.verdicts.push_back(std::move(verdict));
+        app.programs.push_back(std::move(program));
+    }
+}
+
+// Drops ticks of entries that are gone and refreshes the rest; Store ticks wait until the Store list is current.
+void pruneTicks() {
+    for (auto tick = app.ticks.begin(); tick != app.ticks.end();) {
+        const bool store = tick->second.store;
+        if (store && (!app.storeLoaded || app.storeLoading)) { ++tick; continue; }
+        const auto& list = store ? app.storeApps : app.inventory;
+        const auto found = std::find_if(list.begin(), list.end(), [&](const Program& p) { return tickId(p) == tick->first; });
+        if (found == list.end()) tick = app.ticks.erase(tick);
+        else { tick->second = *found; ++tick; }
+    }
 }
 
 void loadStore() {
@@ -355,9 +402,28 @@ void loadStore() {
     }
 }
 
+// Facts change slowly; read them off the window thread so a slow Security Center never blocks the list.
+void loadFacts() {
+    if (app.factsLoading) return;
+    app.factsLoading = true;
+    const HWND target = app.window;
+    try {
+        std::thread([target] {
+            const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            auto* found = new wayremove::Facts(wayremove_live::facts());
+            if (SUCCEEDED(apartment)) CoUninitialize();
+            if (!PostMessageW(target, FactsReady, 0, reinterpret_cast<LPARAM>(found))) delete found;
+        }).detach();
+    } catch (const std::system_error&) {
+        app.factsLoading = false;
+    }
+}
+
 void refreshPrograms() {
+    loadFacts();
     app.inventory = wayremove_live::programs();
     if (app.storeLoaded) loadStore(); // a removed Store app leaves the list when the new one arrives
+    pruneTicks();
     filterInventory();
 }
 
@@ -372,6 +438,31 @@ void drawWords(HDC dc, const std::wstring& text, RECT rect, HFONT font, COLORREF
 bool canTick() {
     return !app.busy && ((app.page == Page::Programs && (!app.storeView || app.storeAccount.canRemove())) ||
                          (app.page == Page::Review && canChange()));
+}
+
+// A pill right after the program name: amber "Often unwanted" or blue "Worth a look"; a small glyph at the column end
+// when the name leaves no room.
+void drawChip(HDC dc, int item, const std::wstring& program, bool strong) {
+    RECT name{};
+    ListView_GetSubItemRect(app.list, item, 0, LVIR_LABEL, &name);
+    const wchar_t* text = strong ? L"Often unwanted" : L"Worth a look";
+    SIZE size{}, used{};
+    auto old = SelectObject(dc, ui::captionFont);
+    GetTextExtentPoint32W(dc, text, static_cast<int>(std::wcslen(text)), &size);
+    SelectObject(dc, ui::body);
+    GetTextExtentPoint32W(dc, program.c_str(), static_cast<int>(program.size()), &used);
+    SelectObject(dc, old);
+    const int height = ui::d(18), pill = size.cx + ui::d(16);
+    const int after = name.left + ui::d(6) + used.cx + ui::d(8);
+    const bool narrow = after + pill > name.right - ui::d(4);
+    const int left = narrow ? name.right - ui::d(4) - height : after;
+    const int top = (name.top + name.bottom - height) / 2;
+    const RECT chip{left, top, left + (narrow ? height : pill), top + height};
+    COLORREF tint, ink;
+    ui::tone(strong ? 2 : 0, tint, ink);
+    ui::roundRect(dc, chip, height / 2, tint, ui::highContrast ? ink : CLR_NONE);
+    if (narrow) ui::glyph(dc, chip, strong ? 0xE7C1 : 0xE946, ink, 10);
+    else drawWords(dc, text, {chip.left + ui::d(8), chip.top, chip.right - ui::d(4), chip.bottom}, ui::captionFont, ink);
 }
 
 LRESULT drawRow(NMLVCUSTOMDRAW& draw) {
@@ -404,6 +495,8 @@ LRESULT drawRow(NMLVCUSTOMDRAW& draw) {
     const COLORREF fill = checked ? (ui::highContrast ? GetSysColor(COLOR_HIGHLIGHT) : ui::accent) : ui::white;
     ui::roundRect(dc, box, ui::d(3), fill, checked ? fill : edge);
     if (checked) ui::glyph(dc, box, 0xE73E, ui::highContrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : ui::white, 10);
+    if (app.page == Page::Programs && app.verdicts[row->index].level != wayremove::Level::None)
+        drawChip(dc, item, app.programs[row->index].name, app.verdicts[row->index].level == wayremove::Level::Unwanted);
     return CDRF_DODEFAULT;
 }
 
@@ -422,6 +515,8 @@ void drawSummary(HDC dc, RECT area) {
     const auto checked = countChecked();
     const Card programCards[] = {
         {0xE74C, std::to_wstring(app.programs.size()) + (knownSize.empty() ? L"" : L"  \u00B7  " + knownSize),
+         app.unwantedOnly ? L"Flagged to review" :
+         app.systemApps ? (app.storeView ? L"Frameworks and system apps" : L"System components and updates") :
          app.storeView ? L"Store apps" : L"Installed programs", 0},
         {0xE71C, std::to_wstring(app.shown), L"Shown by filter", 0},
         {0xE73A, std::to_wstring(checked), L"Ticked for batch", checked ? 1 : 0}
@@ -474,6 +569,13 @@ void drawBanner(HDC dc, RECT area) {
     } else if (app.page == Page::History) {
         headline = L"Cleanup history";
         detail = L"Select a cleanup record to restore its backed-up entries.";
+    } else if (const auto strong = std::count_if(app.verdicts.begin(), app.verdicts.end(),
+                   [](const wayremove::Verdict& v) { return v.level == wayremove::Level::Unwanted; }),
+               look = std::count_if(app.verdicts.begin(), app.verdicts.end(),
+                   [](const wayremove::Verdict& v) { return v.level == wayremove::Level::Look; }); strong || look) {
+        level = strong ? 2 : 1;
+        headline = std::to_wstring(strong) + L" often unwanted, " + std::to_wstring(look) + L" worth a look";
+        detail = L"Tick suggested ticks the often-unwanted ones for Batch remove; ask the owner before removing.";
     } else {
         level = 1;
         headline = L"Select a program, then choose Remove";
@@ -496,7 +598,8 @@ void layout() {
     const bool compact = w < 640;
     const bool rail = programs && w >= 1030;
     const bool hasDetail = (GetWindowLongW(app.details, GWL_STYLE) & WS_VISIBLE) != 0;
-    const int footer = h - (compact && (programs || review) ? 91 : 57), bottom = footer - 10;
+    const bool wrapFooter = (compact && review) || (programs && w < 900); // the Programs actions need two rows below 900
+    const int footer = h - (wrapFooter ? 91 : 57), bottom = footer - 10;
     ui::place(ui::brandControl, 16, 11, 28, 28);
     ui::place(app.heading, 52, 10, 124, 30);
     ShowWindow(app.subtitle, compact ? SW_HIDE : SW_SHOWNA);
@@ -513,21 +616,24 @@ void layout() {
     const int listCardWidth = rail ? contentWidth - railWidth - 10 : contentWidth;
     const int stripHeight = hasDetail ? (programs ? 148 : 82) : 36;
     const int listBottom = rail ? bottom : bottom - stripHeight - 8;
-    const int listTop = top + (programs ? (compact ? 111 : 77) : 35);
+    const bool stacked = compact || listCardWidth - 539 < 220; // the view switch gets its own row when search would be too narrow
+    const int listTop = top + (programs ? (stacked ? 111 : 77) : 35);
     ui::card(app.window, pad, top, listCardWidth, listBottom - top);
     ui::place(app.listTitle, pad + 14, listTop - 29, listCardWidth - 28, 25);
 
     if (programs) {
         const int x = pad + 12, y = top + 12;
-        const int searchWidth = listCardWidth - (compact ? 24 : 442);
+        const int searchWidth = listCardWidth - (stacked ? 24 : 563);
         ui::place(app.search, x, y, searchWidth, 30);
         ui::placePx(app.search, ui::d(x) + ui::d(32), (ui::d(y) + ui::d(y + 30) - ui::d(20)) / 2,
                     ui::d(x + searchWidth) - ui::d(x) - ui::d(41), ui::d(20));
         ui::place(app.searchLabel, x + 7, y + 4, 22, 22);
-        const int groupX = compact ? x : x + searchWidth + 12;
-        const int switchesY = compact ? y + 35 : y;
+        const int groupX = stacked ? x : x + searchWidth + 12;
+        const int switchesY = stacked ? y + 35 : y;
         ui::place(app.group, groupX, switchesY, 178, 30);
-        ui::place(app.system, groupX + 183, switchesY, 225, 30);
+        ui::place(app.userApps, groupX + 183, switchesY, 100, 30);
+        ui::place(app.system, groupX + 287, switchesY, 112, 30);
+        ui::place(app.unwantedView, groupX + 403, switchesY, 124, 30);
     }
 
     ui::place(app.list, pad + 8, listTop, listCardWidth - 16, listBottom - listTop - 8);
@@ -563,12 +669,13 @@ void layout() {
     if (programs) {
         ui::place(app.remove, x, y, 86, 32); x += 94;
         ui::place(app.forced, x, y, 126, 32); x += 134;
-        ui::place(app.batch, x, y, 114, 32); x += 122;
-        if (compact) { x = pad; y += 36; }
+        ui::place(app.batch, x, y, 120, 32); x += 128;
+        ui::place(app.suggest, x, y, 118, 32); x += 126;
+        if (wrapFooter) { x = pad; y += 36; }
     } else if (review) {
         ui::place(app.erase, x, y, 140, 32); x += 148;
         ui::place(app.back, x, y, 102, 32); x += 110;
-        if (compact) { x = pad; y += 36; }
+        if (wrapFooter) { x = pad; y += 36; }
     } else {
         ui::place(app.restore, x, y, 110, 32); x += 118;
     }
@@ -609,7 +716,7 @@ void setPage(Page page) {
     const bool programs = page == Page::Programs, review = page == Page::Review;
     HWND tabs[] = {app.programsTab, app.storeTab, app.historyTab};
     ui::choose(tabs, 3, page == Page::History ? 2 : app.storeView ? 1 : 0);
-    for (HWND control : {app.searchLabel, app.search, app.group, app.system, app.remove, app.forced, app.batch}) {
+    for (HWND control : {app.searchLabel, app.search, app.group, app.userApps, app.system, app.unwantedView, app.remove, app.forced, app.batch, app.suggest}) {
         ShowWindow(control, programs ? SW_SHOWNA : SW_HIDE);
     }
     for (HWND control : {app.erase, app.back}) ShowWindow(control, review ? SW_SHOWNA : SW_HIDE);
@@ -621,7 +728,10 @@ void setPage(Page page) {
     if (programs) {
         columns({L"Program", L"Publisher", L"Version", L"Size", L"Installed", L"Install location"});
         sortArrow();
-        label(app.listTitle, app.storeView ? L"Store apps for " + app.storeAccount.name : L"Installed desktop programs");
+        label(app.listTitle, app.storeView ? (app.unwantedOnly ? L"Often unwanted Store apps for " :
+              app.systemApps ? L"Frameworks and system Store apps for " : L"Store apps for ") + app.storeAccount.name :
+              app.unwantedOnly ? L"Often unwanted desktop programs" :
+              app.systemApps ? L"System components and updates" : L"Installed desktop programs");
     } else if (review) {
         columns({L"Leftover", L"Type", L"Reason"});
         label(app.listTitle, L"Leftovers found");
@@ -639,7 +749,8 @@ void toggleRow(int index) {
     const auto* row = rowAt(index);
     if (!canTick() || !row || !row->group.empty()) return;
     if (app.page == Page::Programs) {
-        if (!app.ticks.erase(row->index)) app.ticks.insert(row->index);
+        const auto& program = app.programs[row->index];
+        if (!app.ticks.erase(tickId(program))) app.ticks.emplace(tickId(program), program);
     } else {
         auto& match = app.matches[row->index];
         match.checked = !match.checked;
@@ -863,13 +974,23 @@ struct Removal {
 };
 
 void scanAfter(std::vector<Removal> removals, std::vector<Program> targets,
-               std::vector<std::wstring> notes = {}) {
+               std::vector<std::wstring> notes = {}, bool restorePoint = false) {
     const bool forced = removals.empty();
-    startWork(Work::Scan, forced ? L"Scanning for leftovers…" : L"Waiting for the uninstaller and its child processes…",
+    startWork(Work::Scan, forced ? L"Scanning for leftovers…" : restorePoint ? L"Making a restore point, then running the uninstallers…" :
+              L"Waiting for the uninstaller and its child processes…",
               [removals = std::move(removals), targets = std::move(targets), notes = std::move(notes),
-               inventory = app.inventory]() mutable {
+               inventory = app.inventory, restorePoint]() mutable {
         WorkResult result;
         result.lines = std::move(notes);
+        if (restorePoint) {
+            bool ready = false;
+            result.lines.push_back(L"Restore point — " + wayremove_live::restorePoint(ready));
+            if (!ready) {
+                result.message = L"No uninstaller was started without the restore point. Turn System Restore on, or untick the restore point.";
+                result.lines.push_back(result.message);
+                return result;
+            }
+        }
         for (auto& removal : removals) {
             bool completed = false;
             const auto outcome = wayremove_live::runUninstaller(removal.command, completed, std::move(removal.pin));
@@ -892,8 +1013,7 @@ void removeOne() {
     const Program program = app.programs[row->index];
     if (program.store && !app.storeAccount.canRemove()) { say(app.storeAccount.blockedReason()); return; }
     auto interactive = wayremove_live::command(program, false);
-    Command quiet;
-    if (!program.quietUninstall.empty()) quiet = wayremove_live::command(program, true);
+    auto quiet = wayremove_live::command(program, true);
     auto normalPin = wayremove_live::reviewExecutable(interactive);
     auto quietPin = wayremove_live::reviewExecutable(quiet);
     const auto normalOk = static_cast<bool>(normalPin), quietOk = static_cast<bool>(quietPin);
@@ -948,45 +1068,95 @@ void forceOne() {
     }
 }
 
+void tickSuggested() {
+    if (!canTick() || app.page != Page::Programs) return;
+    size_t added = 0;
+    for (const auto& row : app.rows) {
+        if (!row.group.empty() || !app.verdicts[row.index].tickable) continue;
+        const auto& program = app.programs[row.index];
+        added += app.ticks.emplace(tickId(program), program).second ? 1 : 0;
+    }
+    InvalidateRect(app.list, nullptr, FALSE);
+    say(L"Ticked " + std::to_wstring(added) + L" suggested program(s). Untick any the owner still uses.");
+    updateActions();
+}
+
+// Every ticked entry, from Programs and Store apps: quiet uninstallers first, then the ones that need their own window.
 void removeBatch() {
     if (!canChange() || app.page != Page::Programs || app.ticks.empty()) return;
-    if (app.storeView && !app.storeAccount.canRemove()) { say(app.storeAccount.blockedReason()); return; }
-    std::vector<Removal> removals;
+    std::vector<Removal> quiet, windowed;
     std::vector<std::wstring> notes;
     std::wstring details;
     bool writableFolders = false;
-    for (size_t index : app.ticks) {
-        const auto& program = app.programs[index];
-        Command command;
-        if (!program.quietUninstall.empty()) command = wayremove_live::command(program, true);
-        if (auto pinned = wayremove_live::reviewExecutable(command)) {
-            details += program.name + L"\r\n" + commandText(command) + L"\r\n";
-            const auto warning = wayremove_live::executableWarning(command, pinned);
-            if (!warning.empty()) {
-                writableFolders = true;
-                details += warning + L"\r\n";
-            }
-            details += L"\r\n";
-            removals.push_back({program, std::move(command), std::move(pinned)});
-        } else {
-            notes.push_back(L"Kept " + program.name + L" — quiet uninstaller unavailable.");
-            details += notes.back() + L"\r\n\r\n";
+    for (const auto& [id, program] : app.ticks) {
+        if (program.store && !app.storeAccount.canRemove()) {
+            notes.push_back(L"Kept " + program.name + L" — " + app.storeAccount.blockedReason());
+            continue;
         }
+        auto command = wayremove_live::command(program, true);
+        auto pinned = wayremove_live::reviewExecutable(command);
+        auto* list = &quiet;
+        if (!pinned) {
+            command = wayremove_live::command(program, false);
+            pinned = wayremove_live::reviewExecutable(command);
+            list = &windowed;
+        }
+        if (!pinned) {
+            notes.push_back(L"Kept " + program.name + L" — no available uninstaller. Use Forced removal for its leftovers.");
+            continue;
+        }
+        details += program.name + (list == &windowed ? L" (opens its own window)" : L"") + L"\r\n" + commandText(command) + L"\r\n";
+        const auto warning = wayremove_live::executableWarning(command, pinned);
+        if (!warning.empty()) {
+            writableFolders = true;
+            details += warning + L"\r\n";
+        }
+        details += L"\r\n";
+        list->push_back({program, std::move(command), std::move(pinned)});
     }
-    if (removals.empty()) {
+    for (const auto& note : notes) details += note + L"\r\n";
+    if (quiet.empty() && windowed.empty()) {
         app.reportLines = std::move(notes);
-        say(L"None of the checked programs supplies an available quiet uninstaller.");
+        say(L"None of the ticked programs has an available uninstaller.");
         updateActions();
         return;
     }
-    auto content = std::to_wstring(removals.size()) +
-        L" quiet uninstall command(s) will run in sequence. Machine-wide commands run with administrator rights. "
-        L"Per-user commands run with standard-user rights. Open the details to review the commands.";
+
+    std::wstring content;
+    if (!quiet.empty()) content = std::to_wstring(quiet.size()) + L" quiet uninstaller(s) run first, without windows.";
+    if (!windowed.empty())
+        content += (content.empty() ? L"" : L" ") + std::to_wstring(windowed.size()) +
+                   L" program(s) have no quiet uninstaller: with Run all, their own uninstallers open one after another, so stay at the PC.";
+    content += L" Machine-wide uninstallers run with administrator rights, per-user ones with standard-user rights. "
+               L"One leftover review follows. Open the details to review the commands.";
     if (writableFolders) content += L" Review the warning for any folder a standard user may be able to change.";
     if (!notes.empty()) content += L" " + std::to_wstring(notes.size()) + L" program(s) will be kept.";
-    if (confirm(L"Uninstall the checked programs?", content, details, L"Run quiet uninstallers")) {
-        scanAfter(std::move(removals), {}, std::move(notes));
+    const auto all = L"Run all " + std::to_wstring(quiet.size() + windowed.size());
+    std::vector<TASKDIALOG_BUTTON> buttons{{Interactive, all.c_str()}};
+    if (!quiet.empty() && !windowed.empty()) buttons.push_back({Quiet, L"Quiet only"});
+    buttons.push_back({IDCANCEL, L"Cancel"});
+    TASKDIALOGCONFIG dialog{};
+    dialog.cbSize = sizeof(dialog);
+    dialog.hwndParent = app.window;
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT | TDF_VERIFICATION_FLAG_CHECKED;
+    dialog.pszWindowTitle = Caption;
+    dialog.pszMainIcon = TD_WARNING_ICON;
+    dialog.pszMainInstruction = L"Uninstall the ticked programs?";
+    dialog.pszContent = content.c_str();
+    dialog.pszExpandedInformation = details.c_str();
+    dialog.pszVerificationText = L"Create a restore point first";
+    dialog.cButtons = static_cast<UINT>(buttons.size());
+    dialog.pButtons = buttons.data();
+    dialog.nDefaultButton = IDCANCEL;
+    int choice = IDCANCEL;
+    BOOL restorePoint = TRUE;
+    if (FAILED(ui::taskDialog(&dialog, &choice, nullptr, &restorePoint)) || (choice != Interactive && choice != Quiet)) return;
+    if (choice == Quiet) {
+        for (const auto& removal : windowed) notes.push_back(L"Kept " + removal.program.name + L" — no quiet uninstaller; Quiet only was chosen.");
+        windowed.clear();
     }
+    for (auto& removal : windowed) quiet.push_back(std::move(removal));
+    scanAfter(std::move(quiet), {}, std::move(notes), restorePoint != FALSE);
 }
 
 WorkResult operationResult(const wayremove_journal::Outcome& outcome) {
@@ -1138,11 +1308,13 @@ void createWindow(HWND window) {
     ui::field(app.search);
     ui::cue(app.search, L"Search installed programs");
     app.group = makeControl(L"BUTTON", L"Group by publisher", BS_AUTOCHECKBOX | WS_TABSTOP, Group);
-    app.system = makeControl(L"BUTTON", L"Show system components", BS_AUTOCHECKBOX | WS_TABSTOP, System);
-    for (HWND control : {app.group, app.system}) {
-        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(ui::body), FALSE);
-        ui::toggle(control);
-    }
+    SendMessageW(app.group, WM_SETFONT, reinterpret_cast<WPARAM>(ui::body), FALSE);
+    ui::toggle(app.group);
+    app.userApps = ui::button(window, L"User apps", UserApps);
+    app.system = ui::button(window, L"System apps", System);
+    app.unwantedView = ui::button(window, L"Often unwanted", Unwanted);
+    HWND views[] = {app.userApps, app.system, app.unwantedView};
+    ui::choose(views, 3, 0);
     app.listTitle = ui::text(window, L"", ListTitle, ui::strong, SS_CENTERIMAGE);
     app.list = makeControl(WC_LISTVIEWW, L"Programs", WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL |
                            LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, List);
@@ -1162,7 +1334,8 @@ void createWindow(HWND window) {
     ui::autoScroll(app.details);
     app.remove = ui::button(window, L"Remove…", Remove, true);
     app.forced = ui::button(window, L"Forced removal…", Forced);
-    app.batch = ui::button(window, L"Quiet batch…", Batch);
+    app.batch = ui::button(window, L"Batch remove…", Batch);
+    app.suggest = ui::button(window, L"Tick suggested", Suggest);
     app.restore = ui::button(window, L"Restore…", Restore, true);
     app.erase = ui::button(window, L"Remove checked…", Delete, true);
     SetPropW(app.erase, L"WaymarkDanger", reinterpret_cast<HANDLE>(1));
@@ -1199,14 +1372,22 @@ void clicked(int id) {
         app.groupByPublisher = SendMessageW(app.group, BM_GETCHECK, 0, 0) == BST_CHECKED;
         displayRows();
         return;
+    case UserApps:
     case System:
-        app.showSystem = SendMessageW(app.system, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        filterInventory();
-        displayRows(false);
+    case Unwanted:
+        if (!app.busy && (app.systemApps != (id == System) || app.unwantedOnly != (id == Unwanted))) {
+            app.systemApps = id == System;
+            app.unwantedOnly = id == Unwanted;
+            HWND views[] = {app.userApps, app.system, app.unwantedView};
+            ui::choose(views, 3, app.systemApps ? 1 : app.unwantedOnly ? 2 : 0);
+            filterInventory();
+            setPage(Page::Programs);
+        }
         return;
     case Remove: removeOne(); return;
     case Forced: forceOne(); return;
     case Batch: removeBatch(); return;
+    case Suggest: tickSuggested(); return;
     case Restore: restoreOne(); return;
     case Delete: removeChecked(); return;
     case Back: keepLeftovers(); return;
@@ -1271,11 +1452,23 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         else if (LOWORD(wparam) == SearchLabel && HIWORD(wparam) == STN_CLICKED) SetFocus(app.search);
         else if (HIWORD(wparam) == BN_CLICKED) clicked(LOWORD(wparam));
         return 0;
+    case FactsReady: {
+        std::unique_ptr<wayremove::Facts> found(reinterpret_cast<wayremove::Facts*>(lparam));
+        app.facts = std::move(*found);
+        app.factsLoading = false;
+        if (app.page == Page::Programs && !app.busy) {
+            filterInventory();
+            displayRows(!app.unwantedOnly); // the view may gain or lose rows, so a kept index could point elsewhere
+        }
+        return 0;
+    }
     case StoreReady: {
         std::unique_ptr<std::vector<Program>> rows(reinterpret_cast<std::vector<Program>*>(lparam));
         app.storeApps = std::move(*rows);
         app.storeLoading = false;
         app.storeLoaded = true;
+        pruneTicks();
+        updateActions();
         if (app.storeView && app.page == Page::Programs) {
             filterInventory();
             displayRows(false);

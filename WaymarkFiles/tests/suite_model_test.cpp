@@ -7,6 +7,7 @@ int main() {
     assert(ParseEntryMode(L"\"C:\\My Tools\\WaymarkFileManager.exe\" --files")==E::Files);
     assert(ParseEntryMode(L"\"C:\\My Tools\\WaymarkFileManager.exe\" --toolkit")==E::Files);
     assert(ParseEntryMode(L"\"C:\\My Tools\\WaymarkFileManager.exe\" --profile-backup")==E::ProfileBackup);
+    assert(ParseEntryMode(L"WaymarkFileManager.exe --system-overview")==E::SystemOverview);
     assert(ParseEntryMode(L"\"C:\\--profile-backup\\WaymarkFileManager.exe\"")==E::Files);
     assert(ParseEntryMode(L"\"C:\\--profile-backup.exe\" \"text --self-test\" --files")==E::Files);
     assert(ParseEntryMode(L"app.exe --profile-backup --files")==E::Files);

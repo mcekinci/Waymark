@@ -4,6 +4,9 @@
 static TASKDIALOGCONFIG seen{};static int shown=0;static std::wstring seenContent;
 static HRESULT WINAPI probe(const TASKDIALOGCONFIG*c,int*pressed,int*,BOOL*){seen=*c;seenContent=c->pszContent?c->pszContent:L"";++shown;*pressed=IDOK;return S_OK;}
 int main(){static_assert(sizeof(tools)/sizeof(tools[0])==7);
+ {wchar_t before[MAX_PATH]{},after[MAX_PATH]{};GetEnvironmentVariableW(L"LOCALAPPDATA",before,MAX_PATH);SetEnvironmentVariableW(L"LOCALAPPDATA",nullptr);localAppData();
+  GetEnvironmentVariableW(L"LOCALAPPDATA",after,MAX_PATH);SetEnvironmentVariableW(L"LOCALAPPDATA",before);
+  if(!*after||_wcsicmp(before,after)){std::cerr<<"FAIL the hub sets LOCALAPPDATA when Windows PE leaves it unset\n";return 1;}}
  const auto routed=[](int at,const wchar_t* part){return !tools[at].path||wcsstr(tools[at].path,part)!=nullptr;}; // the strip and the menu open by index
  if(!routed(FilesTool,L"WaymarkFileManager")||!routed(CrashTool,L"WaymarkWayBSOD")||!routed(HardwareTool,L"Apps\\Legacy\\X64\\WaymarkWdiag.exe")||!routed(NetworkTool,L"NetworkRescue")||!routed(DiskTool,L"DiskImageClone")||!routed(RecoveryTool,L"WindowsRecovery")||!routed(SensorsTool,L"WaymarkWaySense.exe")){std::cerr<<"FAIL hub routes\n";return 1;}for(const auto& tool:tools)if(!wcscmp(tool.name,L"Data Recovery")||!wcscmp(tool.name,L"Partition Recovery"))return 1;
  ui::awareness();WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"WaymarkHubDpiFixture";if(!RegisterClassW(&c))return 1;

@@ -3846,6 +3846,20 @@ static void WriteGlyphSheet(const wchar_t* file) { // capture aid: every command
     if(f!=INVALID_HANDLE_VALUE){WriteFile(f,&fh,sizeof(fh),&n,nullptr);WriteFile(f,&bi.bmiHeader,sizeof(BITMAPINFOHEADER),&n,nullptr);WriteFile(f,bits,bytes,&n,nullptr);CloseHandle(f);}
     FreeGlyphFonts(); DeleteObject(bmp); DeleteDC(dc);
 }
+// Started from Home's "System overview": only the overview window, and WayFile ends when it closes.
+static int RunSystemOverview() {
+#ifdef WAYMARK_SYSTEM_OVERVIEW
+    app.instance=GetModuleHandleW(nullptr);
+    ShowSystemOverview(app.instance,nullptr);
+    MSG message;
+    while (SystemOverviewOpen() && GetMessageW(&message,nullptr,0,0)>0)
+        if (!RouteSystemOverviewMessage(message)) { TranslateMessage(&message); DispatchMessageW(&message); }
+    return 0;
+#else
+    MessageBoxW(nullptr,L"Computer and storage overview is not included in this build.",L"WayFile",MB_OK|MB_ICONINFORMATION);
+    return 1;
+#endif
+}
 extern "C" void WINAPI WaymarkEntry() {
     if(const wchar_t* sheet=wcsstr(GetCommandLineW(),L"--glyph-sheet ")) { // development capture hook: --glyph-sheet <file.bmp>
         std::wstring file=sheet+14; if(!file.empty()&&file[0]==L'"'){file.erase(0,1);} while(!file.empty()&&(file.back()==L'"'||file.back()==L' '))file.pop_back();
@@ -3854,6 +3868,7 @@ extern "C" void WINAPI WaymarkEntry() {
     EntryMode mode=ParseEntryMode(GetCommandLineW());
     int result=0;
     if (mode==EntryMode::SelfTest) result=RunSelfTests();
+    else if (mode==EntryMode::SystemOverview) result=RunSystemOverview();
     else { openProfileBackup=mode==EntryMode::ProfileBackup; result=RunApplication(); }
     ExitProcess(static_cast<UINT>(result));
 }

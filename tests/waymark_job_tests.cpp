@@ -188,6 +188,7 @@ int wmain(int argc,wchar_t** argv){
   setPage(p);if(!tidy()){printf("FAIL page %d at %d DIP\n",int(p),width);return 1;}}
  assert(text(title)==L"About Waymark");assert(text(subtitle)==L"Version details and third-party notices.");
  RECT aboutBounds{};GetClientRect(aboutText,&aboutBounds);assert(aboutBounds.bottom>=ui::d(60)&&aboutBounds.bottom<=ui::d(360));
+ assert(text(aboutText).find(L"Author: mcekinci")!=std::wstring::npos&&text(aboutText).find(L"https://github.com/mcekinci/Waymark")!=std::wstring::npos&&GetPropW(aboutLinks[0],L"WaymarkLink")&&GetPropW(aboutLinks[1],L"WaymarkLink"));
  assert(text(aboutText).find(L"GSL")==std::wstring::npos&&text(aboutText).find(L"journal")==std::wstring::npos);
  const auto aboutStyle=GetWindowLongW(aboutText,GWL_STYLE);assert((aboutStyle&(ES_MULTILINE|ES_READONLY|WS_TABSTOP|WS_VSCROLL))==(ES_MULTILINE|ES_READONLY|WS_TABSTOP)&&"About text is sized to its content, no scroll bar");assert(text(aboutText).find(L"Technician toolkit")!=std::wstring::npos&&text(aboutText).find(L"Windows:")!=std::wstring::npos&&text(aboutText).find(L"WayLog only reads")==std::wstring::npos);
  const auto savedAbout=text(aboutText);const std::wstring longAbout=L"Running from C:\\"+std::wstring(2000,L'x')+L"\r\nEND OF DETAILS";SetWindowTextW(aboutText,longAbout.c_str());assert(text(aboutText)==longAbout);SendMessageW(aboutText,EM_SETSEL,longAbout.size(),longAbout.size());SetWindowTextW(aboutText,savedAbout.c_str());

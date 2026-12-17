@@ -59,15 +59,85 @@ static void dumpRecycleBin() {
     else if (!count) line(L"  (empty)");
 }
 
+// Store mode: removes one removable, non-system Store app of the guest account; Store apps get no leftover scan and no History entry.
+static int storeRun(){
+ const auto before=wayremove_live::storeApps();const wayremove::Program* target=nullptr;
+ for(const auto& p:before){line(std::wstring(p.systemComponent?L"  system ":L"  app    ")+p.name+L" | "+p.key);if(!target&&!p.systemComponent)target=&p;}
+ if(!target){line(L"BLOCKED: no removable Store app in this guest.");line(L"RESULT: BLOCKED");fclose(out);return 5;}
+ const auto program=*target;line(L"Target: "+program.name+L" "+program.key);
+ check(wayremove_live::storeAccount().canRemove(),L"Store removal is allowed for the desktop account");
+ const auto cmd=wayremove_live::command(program,true);line(L"Command: "+cmd.executable+L" "+cmd.arguments);
+ check(wayremove_live::available(cmd),L"the Store removal command is available");
+ bool completed=false;line(L"Uninstaller: "+wayremove_live::runUninstaller(cmd,completed));check(completed,L"Remove-AppxPackage completed");
+ bool still=false;for(const auto& p:wayremove_live::storeApps())if(p.key==program.key)still=true;
+ check(!still,L"the Store app is gone for this account");
+ check(wayremove_live::scan({program},wayremove_live::programs()).empty(),L"no leftover scan is offered for a Store app");
+ line(failures?L"RESULT: FAIL ("+std::to_wstring(failures)+L")":std::wstring(L"RESULT: PASS"));fclose(out);CoUninitialize();return failures?1:0;}
+
+// MSI product (built in the guest by make-msi.ps1): WayRemove must hand it to msiexec /X with the product code and wait.
+// No-location mode: "Waymark Note Keeper" records no InstallLocation; its folder is found from the icon path, and
+// its Start Menu folder and Documents folder are offered too. Nothing of these is ticked except the shortcut.
+static int nolocRun(){
+ const auto pf=env(L"ProgramW6432").empty()?env(L"ProgramFiles"):env(L"ProgramW6432");
+ const auto folder=pf+L"\\Waymark Note Keeper";
+ wchar_t docs[MAX_PATH]{},menu[MAX_PATH]{};SHGetFolderPathW(nullptr,CSIDL_PERSONAL,nullptr,0,docs);SHGetFolderPathW(nullptr,CSIDL_PROGRAMS,nullptr,0,menu);
+ const std::wstring documents=std::wstring(docs)+L"\\Waymark Note Keeper",startMenu=std::wstring(menu)+L"\\Waymark Note Keeper";
+ const wayremove::Program* target=nullptr;auto inventory=wayremove_live::programs();
+ for(const auto& p:inventory)if(p.name==L"Waymark Note Keeper")target=&p;
+ check(target!=nullptr,L"the no-location program is in the inventory");if(!target){fclose(out);return 1;}
+ const auto program=*target;line(L"Location="+program.location+(program.locationGuessed?L" (guessed)":L""));
+ check(program.locationGuessed&&wayremove::lower(program.location)==wayremove::lower(folder),L"the install folder is found from the icon path");
+ bool completed=false;line(L"Uninstaller: "+wayremove_live::runUninstaller(wayremove_live::command(program,true),completed));check(completed,L"the uninstaller completed");
+ const auto matches=wayremove_live::scan({program},wayremove_live::programs());
+ int install=-1,menuFolder=-1,docsFolder=-1,shortcut=-1;
+ for(const auto& m:matches){line(std::wstring(m.checked?L"  [x] ":L"  [ ] ")+m.item.path+L"  <- "+m.reason);const auto p=wayremove::lower(m.item.path);
+  if(p==wayremove::lower(folder))install=m.checked;if(p==wayremove::lower(startMenu))menuFolder=m.checked;
+  if(p==wayremove::lower(documents))docsFolder=m.checked;if(p.find(L"note keeper.lnk")!=std::wstring::npos)shortcut=m.checked;
+  if(p==wayremove::lower(documents))check(m.reason.find(L"in Documents")!=std::wstring::npos,L"the Documents folder carries the own-files note");}
+ check(install==0,L"the guessed install folder is offered, not ticked");check(menuFolder==0,L"the Start Menu folder is offered, not ticked");
+ check(docsFolder==0,L"the Documents folder is offered, not ticked");check(shortcut==1,L"the Start Menu shortcut is ticked");
+ auto ticked=matches;for(auto& m:ticked)m.checked=true;
+ const auto applied=wayremove_live::apply(ticked,{program});for(const auto& l:applied.lines)line(L"  apply: "+l);
+ check(!exists(folder)&&!exists(startMenu)&&!exists(documents),L"every offered folder is gone once ticked");
+ check(applied.failed==0,L"a shortcut inside a removed folder goes with it, no failure line");
+ line(failures?L"RESULT: FAIL ("+std::to_wstring(failures)+L")":std::wstring(L"RESULT: PASS"));fclose(out);CoUninitialize();return failures?1:0;}
+
+static int msiRun(){
+ const wayremove::Program* target=nullptr;const auto before=wayremove_live::programs();
+ for(const auto& p:before)if(p.name==L"Waymark Test MSI")target=&p;
+ check(target!=nullptr,L"the MSI product is in the inventory");if(!target){fclose(out);return 1;}
+ const auto program=*target;line(L"Uninstall="+program.uninstall+L" Code="+program.productCode);
+ const auto cmd=wayremove_live::command(program,true);line(L"Command: "+cmd.executable+L" "+cmd.arguments);
+ const auto args=wayremove::lower(cmd.arguments);
+ check(cmd.msi&&wayremove::lower(cmd.executable)==wayremove::lower(wayremove_live::systemExe(L"msiexec.exe")),L"the command is the system msiexec");
+ check(args.find(L"/x ")==0&&args.find(L"/norestart")!=std::wstring::npos,L"the command is /X with /norestart");
+ check(program.quietUninstall.empty()&&args.find(L"/qn")!=std::wstring::npos,L"an MSI entry without a quiet command runs with /qn");
+ bool ready=false;line(L"Restore point: "+wayremove_live::restorePoint(ready)+(ready?L" (ready)":L" (not ready)"));
+ bool completed=false;line(L"Uninstaller: "+wayremove_live::runUninstaller(cmd,completed));check(completed,L"msiexec completed and WayRemove waited for it");
+ bool still=false;for(const auto& p:wayremove_live::programs())if(p.name==program.name)still=true;
+ check(!still,L"the MSI product is gone from the inventory");
+ const auto pf=env(L"ProgramW6432").empty()?env(L"ProgramFiles"):env(L"ProgramW6432");
+ check(!exists(pf+L"\\Waymark Test Co\\Test MSI"),L"the MSI install folder is gone");
+ check(!keyExists(HKEY_LOCAL_MACHINE,L"Software\\Waymark Test Co\\Test MSI",KEY_WOW64_64KEY),L"the MSI registry key is gone");
+ line(failures?L"RESULT: FAIL ("+std::to_wstring(failures)+L")":std::wstring(L"RESULT: PASS"));fclose(out);CoUninitialize();return failures?1:0;}
+
 int wmain(int argc,wchar_t** argv){
  if(argc<2)return 2;out=_wfopen(argv[1],L"w, ccs=UTF-8");if(!out)return 3;
  if(!exists(L"C:\\WaymarkInput\\sandbox-guest.txt")||_wcsicmp(env(L"USERNAME").c_str(),L"WDAGUtilityAccount")){line(L"Refused: not the Waymark Sandbox guest.");fclose(out);return 4;}
  CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+ if(argc>2&&!_wcsicmp(argv[2],L"store"))return storeRun();
+ if(argc>2&&!_wcsicmp(argv[2],L"msi"))return msiRun();
+ if(argc>2&&!_wcsicmp(argv[2],L"noloc"))return nolocRun();
  const auto pf=env(L"ProgramW6432").empty()?env(L"ProgramFiles"):env(L"ProgramW6432");
  show(L"Installed",look(pf));
  auto inventory=wayremove_live::programs();const wayremove::Program* target=nullptr;bool otherListed=false;
  for(const auto& p:inventory){if(p.name==L"Waymark Test Widget")target=&p;if(p.name==L"Waymark Other Product")otherListed=true;}
  check(target!=nullptr,L"the test program is in the inventory");check(otherListed,L"the other product of the same publisher is in the inventory");
+ for(const auto& p:inventory){if(p.name==L"Waymark Gone Tool")check(p.uninstallerMissing&&wayremove::judge(p,wayremove::signalsFor(p,{},inventory)).level==wayremove::Level::Unwanted,L"the broken entry is flagged");
+  if(p.name==L"Waymark Other Product")check(!p.uninstallerMissing,L"an entry with a working uninstaller is not broken");}
+ {const auto f=wayremove_live::facts();line(L"Facts: today="+std::to_wstring(f.today)+L" setup="+std::to_wstring(f.setupDay)+L" provisioned="+std::to_wstring(f.provisioned.size())+
+   L" opened="+std::to_wstring(f.opened.size())+L" antivirus="+std::to_wstring(f.antivirus.size())+L" languages="+std::to_wstring(f.languages.size()));
+  check(f.today>0&&f.setupDay>0&&f.setupDay<=f.today&&!f.languages.empty(),L"the facts read in the guest are sane");}
  if(!target){fclose(out);return 1;}
  const auto program=*target;line(L"Publisher="+program.publisher+L" Version="+program.version+L" Location="+program.location+L" Quiet="+program.quietUninstall);
  const auto cmd=wayremove_live::command(program,true);line(L"Command: "+cmd.executable+L" "+cmd.arguments);

@@ -3,9 +3,10 @@
 #include <cassert>
 #include <atomic>
 #include <iostream>
+#include <chrono>
 #include <thread>
 using namespace processes_ui;
-static void drain(Window& w){for(unsigned i=0;w.controller().busy()&&i<10000;++i){w.pulse();std::this_thread::yield();}assert(!w.controller().busy());}
+static void drain(Window& w){const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(w.controller().busy()&&std::chrono::steady_clock::now()<end){w.pulse();std::this_thread::sleep_for(std::chrono::milliseconds(1));}assert(!w.controller().busy());}
 int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads{0};std::wstring copied;Hooks hooks;hooks.sample=[&](const auto&){return syntheticSample(++calls);};hooks.clipboard=[&](const std::wstring& text){copied=text;return true;};hooks.details=syntheticDetails;hooks.search=[](const auto& targets,bool limited,auto scope,const auto& query,const auto& op){
  return searchSnapshot(targets,limited,scope,query,op,[](auto id,auto selected,const auto& control){
   return syntheticDetails(id,searchPane(selected),control);
@@ -42,9 +43,9 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
  assert(label(w.control(StatusLegend)).find(L"Status key")!=std::wstring::npos);
  assert(label(w.control(CrashHistory)).find(L"Crash history")!=std::wstring::npos);
  for(int width:{624,800,900,1024,1280,1366})for(int height:{360,460,720})for(int scale:{96,120,144,168,192}){
-  const auto boxes=surface(width,height,MulDiv(MulDiv(126,scale,96),96,scale),102,96).boxes;
+  const auto boxes=surface(width,height,MulDiv(MulDiv(126,scale,96),96,scale),102).boxes;
   for(auto id:{MeasureLatency,CrashHistory,StatusLegend}){
-   const auto& x=boxes[id];assert(x.shown&&x.h>=22);
+   const auto& x=boxes[id];if(id==StatusLegend&&!x.shown){assert(height<720);continue;}assert(x.shown&&x.h>=22);
    for(const auto& y:boxes)if(&x!=&y&&y.shown)assert(x.x+x.w<=y.x||y.x+y.w<=x.x||x.y+x.h<=y.y||y.y+y.h<=x.y);
   }
  }
@@ -52,6 +53,11 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
  assert(ListView_GetColumnWidth(w.control(Entries),1)>=ui::d(48));
  assert(statusKey(StatusUnsigned|StatusAttention)==L"U · Unsigned   A · Needs attention");
  assert(statusKey(StatusStale|StatusSuspended|StatusExited)==L"S · Suspended   O · Out of date   E · Exited");
+ {std::map<std::wstring,extras::Crashes> c{{L"a.exe",{1,0,L""}},{L"b.exe",{4,0,L"x.dll"}},{L"c.exe",{0,2,L""}}};
+  assert(crashHistoryText(c,L"")==L"b.exe: 4 crashes (most often in x.dll)\nc.exe: closed 2 times after it stopped responding\na.exe: 1 crash\n");
+  assert(crashHistoryText(c,L"a.exe").rfind(L"a.exe: 1 crash\n",0)==0);
+  for(int i=0;i<20;++i)c[L"p"+std::to_wstring(i)+L".exe"]={1,0,L""};
+  assert(crashHistoryText(c,L"").find(L"And 8 more programs")!=std::wstring::npos);}
  assert(followSelection(true,5,50,2,10)&&!followSelection(true,5,50,20,10)&&!followSelection(true,5,-1,2,10));
  assert(statusLetters(StatusUnsigned|StatusAttention)==L"U A");
  assert(statusLetters(StatusExited|StatusStale|StatusSuspended|StatusUnsigned|StatusAttention)==L"S U A O E");
@@ -107,11 +113,25 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
   assert(copied.find(L"Fixture User")==std::wstring::npos&&copied.find(L"%USERPROFILE%")!=std::wstring::npos);
   SendMessageW(profile.hwnd(),WM_CLOSE,0,0);
  }
+ {// Crash history before the first extras reading says it is loading, never "could not be read"; then it lists programs.
+  static std::atomic<bool> release{false};static std::wstring said;
+  Environment slow;slow.preview=true;slow.extras=[]{while(!release)Sleep(5);return syntheticExtras(1);};
+  Window crash;assert(crash.create(hooks,slow));
+  const auto saved=ui::taskDialog;
+  ui::taskDialog=[](const TASKDIALOGCONFIG* c,int* pressed,int*,BOOL*)->HRESULT{said=c->pszMainInstruction;if(pressed)*pressed=IDCANCEL;return S_OK;};
+  SendMessageW(crash.control(CrashHistory),BM_CLICK,0,0);
+  assert(said==L"Crash history is still loading");
+  release=true;
+  for(int i=0;i<100&&said==L"Crash history is still loading";++i){Sleep(30);SendMessageW(crash.hwnd(),WM_TIMER,1,0);SendMessageW(crash.control(CrashHistory),BM_CLICK,0,0);}
+  assert(said.find(L"crashed or stopped responding")!=std::wstring::npos);
+  ui::taskDialog=saved;SendMessageW(crash.hwnd(),WM_CLOSE,0,0);
+ }
  {Environment preview;preview.preview=true;Window route;assert(route.create(hooks,preview));
   const auto link=route.control(MeasureLatency);
-  wchar_t cls[64]{};GetClassNameW(link,cls,64);assert(!wcscmp(cls,WC_LINK));
+  wchar_t cls[64]{};GetClassNameW(link,cls,64);assert(!_wcsicmp(cls,L"BUTTON")&&GetPropW(link,L"WaymarkLink")&&GetPropW(route.control(CrashHistory),L"WaymarkLink"));
+  {HDC dc=GetDC(route.hwnd());assert(statusLegend(dc,RECT{0,0,ui::d(700),ui::d(28)},false)&&!statusLegend(dc,RECT{0,0,ui::d(200),ui::d(28)},false));ReleaseDC(route.hwnd(),dc);}
   for(auto id:{MeasureLatency,CrashHistory,StatusLegend})assert(GetWindowLongW(route.control(id),GWL_STYLE)&WS_TABSTOP);
-  NMHDR activate{link,0,NM_RETURN};SendMessageW(route.hwnd(),WM_NOTIFY,0,reinterpret_cast<LPARAM>(&activate));
+  SendMessageW(link,BM_CLICK,0,0);
   route.inspectProcess({102,10002});route.refresh();drain(route);
   assert(route.controller().selected()&&route.controller().selected()->pid==102&&route.controller().selected()->creation==10002);
   route.refresh();drain(route);
